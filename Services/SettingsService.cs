@@ -1,0 +1,403 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using LocalAiServer.Models;
+
+namespace LocalAiServer.Services;
+
+public sealed class SettingsService
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true
+    };
+
+    public static string SettingsDirectory => AppContext.BaseDirectory;
+
+    public static string SettingsFile => Path.Combine(SettingsDirectory, "LocalAiServer.json");
+
+    /// <summary>Default models folder name, next to the exe (the runtime directory).</summary>
+    public const string DefaultModelsFolderName = "AiModels";
+
+    /// <summary>Default reference-material folder name, next to the exe.</summary>
+    public const string DefaultResourcesFolderName = "Resources";
+
+    /// <summary>
+    /// Resolves a stored/UI folder value against the runtime directory (the exe
+    /// folder): relative values like "AiModels" or "Resources" become absolute
+    /// paths under <see cref="SettingsDirectory"/>, rooted values are kept as-is.
+    /// </summary>
+    public static string ResolveRuntimePath(string? path)
+    {
+        var trimmed = (path ?? "").Trim().Trim('"');
+        if (trimmed.Length == 0) return trimmed;
+
+        return Path.IsPathRooted(trimmed)
+            ? Path.GetFullPath(trimmed)
+            : Path.GetFullPath(Path.Combine(SettingsDirectory, trimmed));
+    }
+
+    /// <summary>
+    /// Form stored in the settings JSON: paths under the runtime directory are
+    /// stored relative ("AiModels", "Resources", …) so the settings file stays
+    /// portable when the app folder moves; custom paths elsewhere stay absolute.
+    /// </summary>
+    public static string ToStoredPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return path ?? "";
+
+        var full = Path.IsPathRooted(path) ? Path.GetFullPath(path) : null;
+        if (full is null) return path.Trim();
+
+        var relative = Path.GetRelativePath(SettingsDirectory, full);
+        if (relative == "." ||
+            relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+            relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+            Path.IsPathRooted(relative))
+        {
+            return full;
+        }
+
+        return relative;
+    }
+
+    /// <summary>
+    /// Form shown in the settings inputs: the runtime-relative name ("AiModels",
+    /// "Resources") for folders under the app folder, the full path otherwise.
+    /// </summary>
+    public static string DisplayPath(string? path) =>
+        string.IsNullOrWhiteSpace(path) ? path ?? "" : ToStoredPath(ResolveRuntimePath(path));
+
+    public AppSettings Settings { get; private set; } = new();
+
+    public AppSettings Load()
+    {
+        AppSettings? loaded = null;
+        try
+        {
+            if (File.Exists(SettingsFile))
+            {
+                loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsFile), JsonOptions);
+            }
+        }
+        catch
+        {
+            // Corrupt settings should never prevent the app from starting.
+            loaded = null;
+        }
+
+        var settings = loaded ?? new AppSettings();
+        var changed = loaded is null;
+
+        if (string.IsNullOrWhiteSpace(settings.ModelsFolder))
+        {
+            settings.ModelsFolder = DefaultModelsFolderName;
+            changed = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(settings.ResourcesFolder))
+        {
+            settings.ResourcesFolder = DefaultResourcesFolderName;
+            changed = true;
+        }
+
+        // Folder settings are stored relative to the runtime directory by default
+        // ("AiModels", "Resources") and resolved to absolute here so the whole app
+        // works with real paths; Save() writes the relative form back. An absolute
+        // path under the app folder migrates to the relative form on this load.
+        var modelsStored = settings.ModelsFolder.Trim();
+        settings.ModelsFolder = ResolveRuntimePath(settings.ModelsFolder);
+        if (!string.Equals(ToStoredPath(settings.ModelsFolder), modelsStored, StringComparison.OrdinalIgnoreCase))
+        {
+            changed = true;
+        }
+
+        var resourcesStored = settings.ResourcesFolder.Trim();
+        settings.ResourcesFolder = ResolveRuntimePath(settings.ResourcesFolder);
+        if (!string.Equals(ToStoredPath(settings.ResourcesFolder), resourcesStored, StringComparison.OrdinalIgnoreCase))
+        {
+            changed = true;
+        }
+
+        // A models folder that doesn't exist on this machine (the engine/models
+        // were moved into the runtime AiModels folder, or the old folder was
+        // deleted) can't anchor detection, so fall back to the runtime default
+        // BEFORE detecting, otherwise a Basalt install that moved into AiModels
+        // together with its models would be missed until a manual Re-check.
+        if (!Directory.Exists(settings.ModelsFolder))
+        {
+            settings.ModelsFolder = ResolveRuntimePath(DefaultModelsFolderName);
+            changed = true;
+        }
+
+        // Discover installed engines once (PATH / models folder / common locations);
+        // there is no executable picker in the UI. The persisted choice wins when installed.
+        var pathsBefore = (settings.BasaltExePath, settings.LlamaExePath, settings.OllamaExePath);
+        var detected = EngineCatalog.Detect(settings);
+        if (pathsBefore != (settings.BasaltExePath, settings.LlamaExePath, settings.OllamaExePath))
+        {
+            changed = true;
+        }
+
+        if (detected.Count > 0 &&
+            (!Enum.TryParse<EngineKind>(settings.EngineKind, out var selected) || !detected.Contains(selected)))
+        {
+            settings.EngineKind = detected[0].ToString();
+            changed = true;
+        }
+        else if (detected.Count == 0 && string.IsNullOrWhiteSpace(settings.EngineKind))
+        {
+            settings.EngineKind = EngineKind.Basalt.ToString();
+            changed = true;
+        }
+
+        // Cross-machine portability: the settings file travels with the exe between
+        // PCs (Basalt / RTX 5070 Ti <-> Ollama / RTX 3050), so persisted absolute
+        // paths from the other machine may not exist here. Paths that don't exist on
+        // this machine are reset instead of silently pointing at nothing, a folder
+        // that is not there cannot be in use (re-point it in Settings if it was on a
+        // removable drive). Engine exe paths are cleared too; Detect has already
+        // re-validated them above and re-discovers real installs on this machine.
+        if (!string.IsNullOrWhiteSpace(settings.BasaltExePath) && !File.Exists(settings.BasaltExePath))
+        {
+            settings.BasaltExePath = "";
+            changed = true;
+        }
+        if (!string.IsNullOrWhiteSpace(settings.LlamaExePath) && !File.Exists(settings.LlamaExePath))
+        {
+            settings.LlamaExePath = "";
+            changed = true;
+        }
+        if (!string.IsNullOrWhiteSpace(settings.OllamaExePath) && !File.Exists(settings.OllamaExePath))
+        {
+            settings.OllamaExePath = "";
+            changed = true;
+        }
+
+        if (!Directory.Exists(settings.ModelsFolder))
+        {
+            settings.ModelsFolder = ResolveRuntimePath(DefaultModelsFolderName);
+            changed = true;
+        }
+
+        if (!Directory.Exists(settings.ResourcesFolder))
+        {
+            settings.ResourcesFolder = ResolveRuntimePath(DefaultResourcesFolderName);
+            changed = true;
+        }
+
+        // Last model: a file-based engine keeps it only while the file exists here;
+        // Ollama keeps its tag, but a .basalt/.gguf path carried over from the
+        // Basalt machine is meaningless there.
+        if (!string.IsNullOrWhiteSpace(settings.LastModelPath))
+        {
+            var isFileModel =
+                settings.LastModelPath.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase) ||
+                settings.LastModelPath.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase);
+            if ((settings.EngineKindValue != EngineKind.Ollama && !File.Exists(settings.LastModelPath)) ||
+                (settings.EngineKindValue == EngineKind.Ollama && isFileModel))
+            {
+                settings.LastModelPath = "";
+                changed = true;
+            }
+        }
+
+        // Settings-reset recovery: when the settings JSON is lost (Clean deletes it),
+        // ModelsFolder falls back to the empty default AiModels next to the exe and the
+        // model picker comes up empty even though the .basalt model sits next to the
+        // Basalt install (e.g. C:\Development\AiModel). Adopt that folder in that
+        // case only, an explicitly configured, non-empty models folder is never moved.
+        if (detected.Contains(EngineKind.Basalt) &&
+            !string.IsNullOrWhiteSpace(settings.BasaltExePath))
+        {
+            var exeDir = Path.GetDirectoryName(settings.BasaltExePath) ?? "";
+            var installRoot = Path.GetFileName(exeDir).Equals("bin", StringComparison.OrdinalIgnoreCase)
+                ? Path.GetDirectoryName(exeDir) ?? exeDir
+                : exeDir;
+            var candidate = Path.GetDirectoryName(installRoot) ?? "";
+
+            var defaultModelsFolder = ResolveRuntimePath(DefaultModelsFolderName);
+            var currentIsDefaultOrMissing =
+                string.Equals(settings.ModelsFolder, defaultModelsFolder, StringComparison.OrdinalIgnoreCase) ||
+                !Directory.Exists(settings.ModelsFolder);
+
+            if (currentIsDefaultOrMissing &&
+                !string.IsNullOrWhiteSpace(candidate) &&
+                !HasTopLevelBasaltModel(settings.ModelsFolder) &&
+                HasTopLevelBasaltModel(candidate))
+            {
+                settings.ModelsFolder = candidate;
+                changed = true;
+            }
+        }
+
+        // A stored hotkey that no longer parses (hand-edited JSON) falls back to the default;
+        // an explicitly empty value means the user disabled it and is kept.
+        if (settings.QuickChatHotkey is null)
+        {
+            settings.QuickChatHotkey = HotkeyGesture.DefaultGesture;
+            changed = true;
+        }
+        else if (settings.QuickChatHotkey.Trim().Length > 0 &&
+                 !HotkeyGesture.TryParse(settings.QuickChatHotkey, out _, out _))
+        {
+            settings.QuickChatHotkey = HotkeyGesture.DefaultGesture;
+            changed = true;
+        }
+
+        // The port is auto-detected (no editable UI field): always the selected engine's
+        // default. A running Ollama server's actual port is picked up at Start via adoption.
+        var defaultPort = EngineCatalog.Get(settings.EngineKindValue).DefaultPort;
+        if (settings.Port != defaultPort)
+        {
+            settings.Port = defaultPort;
+            changed = true;
+        }
+
+        // Browser chat port: must be usable and must not clash with the engine port.
+        if (settings.WebChatPort is < 1 or > 65535)
+        {
+            settings.WebChatPort = 8081;
+            changed = true;
+        }
+        else if (settings.WebChatPort == defaultPort)
+        {
+            settings.WebChatPort = defaultPort + 1;
+            changed = true;
+        }
+
+        // Remote AI source: normalize the profile (unknown/hand-edited values fall back
+        // to Local + the Gemini preset). A stored base URL is kept as entered unless
+        // it is empty/missing, in which case the provider preset fills it.
+        if (!string.Equals(settings.AiSource, "Local", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(settings.AiSource, "Remote", StringComparison.OrdinalIgnoreCase))
+        {
+            settings.AiSource = "Local";
+            changed = true;
+        }
+        if (string.IsNullOrWhiteSpace(settings.RemoteProvider))
+        {
+            settings.RemoteProvider = "Gemini";
+            changed = true;
+        }
+        if (string.IsNullOrWhiteSpace(settings.RemoteBaseUrl))
+        {
+            settings.RemoteBaseUrl = RemoteProviderCatalog.DefaultBaseUrl(settings.RemoteProvider);
+            changed = true;
+        }
+        settings.RemoteModel = (settings.RemoteModel ?? "").Trim();
+        settings.RemoteModelCache ??= new System.Collections.Generic.List<string>();
+
+        // Keep a stock system prompt in step with Online mode; a custom prompt is left alone.
+        if (string.IsNullOrWhiteSpace(settings.SystemPrompt) || settings.SystemPromptIsDefault)
+        {
+            var expectedPrompt = AppSettings.DefaultSystemPrompt(settings.OnlineMode);
+            if (!string.Equals(settings.SystemPrompt, expectedPrompt, StringComparison.Ordinal))
+            {
+                settings.SystemPrompt = expectedPrompt;
+                changed = true;
+            }
+        }
+
+        // One-time migration: the old default quick-chat hotkey (Ctrl+Shift+S) becomes
+        // the new default (Ctrl+Win+Tab). Matching is by modifiers+key, so an equivalent
+        // spelling migrates too; an empty (disabled) or custom value is left alone.
+        const string OldDefaultGesture = "Ctrl+Shift+S";
+        if (HotkeyGesture.TryParse(OldDefaultGesture, out var oldHotkeyModifiers, out var oldHotkeyKey) &&
+            HotkeyGesture.TryParse(settings.QuickChatHotkey, out var storedHotkeyModifiers, out var storedHotkeyKey) &&
+            storedHotkeyModifiers == oldHotkeyModifiers && storedHotkeyKey == oldHotkeyKey)
+        {
+            settings.QuickChatHotkey = HotkeyGesture.DefaultGesture;
+            changed = true;
+        }
+
+        if (settings.ContextSize < 512) settings.ContextSize = 32768;
+        if (settings.Temperature is < 0 or > 2) settings.Temperature = 0.7;
+        if (settings.MaxTokens == 0 || settings.MaxTokens < -1) settings.MaxTokens = 16384;
+        if (settings.BasaltResidentBudgetGb < 0)
+        {
+            settings.BasaltResidentBudgetGb = 0;
+            changed = true;
+        }
+        else if (settings.BasaltResidentBudgetGb > 32)
+        {
+            settings.BasaltResidentBudgetGb = 32;
+            changed = true;
+        }
+        if (settings.AgentTaskTimeLimitSeconds < 0)
+        {
+            settings.AgentTaskTimeLimitSeconds = 0;
+            changed = true;
+        }
+        else if (settings.AgentTaskTimeLimitSeconds is > 0 and < 5)
+        {
+            settings.AgentTaskTimeLimitSeconds = 5;
+            changed = true;
+        }
+        else if (settings.AgentTaskTimeLimitSeconds == 300)
+        {
+            // Previous default (0.1.x) -> new default 60s; a deliberately set 300 is
+            // indistinguishable and migrates too (re-set it in Settings if wanted).
+            settings.AgentTaskTimeLimitSeconds = 60;
+            changed = true;
+        }
+
+        // The default runtime folders (AiModels, Resources) are deliberately NOT
+        // created on startup: a missing folder just shows as an empty picker
+        // (RefreshModels / ReloadAsync already handle that), and the models
+        // folder can be created on demand via its "Open folder" button.
+
+        Settings = settings;
+
+        if (changed)
+        {
+            Save();
+        }
+
+        return settings;
+    }
+
+    public void Save()
+    {
+        // Folder settings are kept absolute in memory but stored relative to the
+        // runtime directory when they live under it ("AiModels", "Resources"),
+        // so the settings file follows the app folder between PCs/locations.
+        var modelsFolder = Settings.ModelsFolder;
+        var resourcesFolder = Settings.ResourcesFolder;
+        try
+        {
+            Directory.CreateDirectory(SettingsDirectory);
+            Settings.ModelsFolder = ToStoredPath(modelsFolder);
+            Settings.ResourcesFolder = ToStoredPath(resourcesFolder);
+            var json = JsonSerializer.Serialize(Settings, JsonOptions);
+            var temp = SettingsFile + ".tmp";
+            File.WriteAllText(temp, json);
+            File.Move(temp, SettingsFile, overwrite: true);
+        }
+        catch
+        {
+            // Saving settings is best effort; the app keeps working with in-memory values.
+        }
+        finally
+        {
+            Settings.ModelsFolder = modelsFolder;
+            Settings.ResourcesFolder = resourcesFolder;
+        }
+    }
+
+    private static bool HasTopLevelBasaltModel(string? folder)
+    {
+        try
+        {
+            return !string.IsNullOrWhiteSpace(folder) &&
+                   Directory.Exists(folder) &&
+                   Directory.EnumerateFiles(folder, "*.basalt").Any();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+}

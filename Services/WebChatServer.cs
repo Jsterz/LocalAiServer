@@ -1,0 +1,1481 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using LocalAiServer.Models;
+
+namespace LocalAiServer.Services;
+
+/// <summary>
+/// Serves the basic browser chat (<see cref="HtmlPage"/>) on the LAN while the app is
+/// open, so any browser on the network can open
+/// <c>http://&lt;this PC's LAN IP&gt;:&lt;port&gt;</c>. Chat itself only works while the
+/// engine server is running; otherwise the page shows the same state messages
+/// as desktop chat ("Begin service to start chatting." / "Server starting, please wait...").
+///
+/// Deliberately a small hand-rolled HTTP server over <see cref="TcpListener"/>:
+/// <c>HttpListener</c> cannot bind a LAN address without an admin-granted URLACL,
+/// while a socket listener needs no elevation.
+///
+/// Browser chat is plain chat plus web_search/web_fetch (Online mode), the Resources
+/// tools, and - when Settings allows browser PC reads - the read-only PC tools
+/// (file/system reads and screenshots) via the desktop executor. Write/edit/delete/
+/// download/open/run/click tools are never offered or executed here. Each browser
+/// keeps its own conversation history client-side, requests are independent of the
+/// desktop chat; clearing the desktop chat bumps a clear epoch (see
+/// <see cref="AppStatusService.WebClearEpoch"/>) that makes open pages drop theirs.
+/// </summary>
+public sealed class WebChatServer : IDisposable
+{
+    // Body cap raised from 512 KB so camera photos (downscaled JPEG data URIs) fit:
+    // up to 2 images per message, ~1.5 MB decoded each.
+    private const int MaxBodyBytes = 8 * 1024 * 1024;
+    private const int MaxMessages = 200;
+    private const int MaxMessageChars = 100_000;
+    private const int MaxHistoryChars = 400_000;
+    private const int MaxImagesPerMessage = 2;
+    private const int MaxImageDataUriChars = 2_200_000;
+    private const long MaxTotalImageChars = 5_000_000;
+
+    private static readonly byte[] CrLfBytes = Encoding.ASCII.GetBytes("\r\n");
+    private static readonly byte[] FinalChunkBytes = Encoding.ASCII.GetBytes("0\r\n\r\n");
+
+    private readonly Func<AppSettings> _settingsProvider;
+    private readonly Func<ServerState> _stateProvider;
+    private readonly Func<ChatTarget> _chatTargetProvider;
+    private readonly Action<string> _log;
+    private readonly ResourceStore _resources;
+    private readonly ChatClient _chat;
+    private readonly Func<ToolCall, CancellationToken, Task<ToolResult>>? _readOnlyToolExecutor;
+    private readonly SemaphoreSlim _generationGate = new(1, 1);
+    private readonly HashSet<TcpClient> _clients = [];
+    private readonly object _clientsLock = new();
+
+    private TcpListener? _listener;
+    private CancellationTokenSource? _stopCts;
+    private X509Certificate2? _certificate;
+    private bool _useHttps;
+    private bool _disposed;
+
+    public WebChatServer(
+        Func<AppSettings> settingsProvider,
+        Func<ServerState> stateProvider,
+        Func<ChatTarget> chatTargetProvider,
+        ResourceStore resources,
+        Action<string> log,
+        Func<ToolCall, CancellationToken, Task<ToolResult>>? readOnlyToolExecutor = null)
+    {
+        _settingsProvider = settingsProvider;
+        _stateProvider = stateProvider;
+        _chatTargetProvider = chatTargetProvider;
+        _resources = resources;
+        _chat = new ChatClient(resources);
+        _log = log;
+        _readOnlyToolExecutor = readOnlyToolExecutor;
+    }
+
+    public bool IsRunning => _listener is not null;
+
+    public int Port { get; private set; }
+
+    public string? LanAddress { get; private set; }
+
+    /// <summary>The address to type into a browser on another LAN device, e.g. http://192.168.0.160:8081</summary>
+    public string? Url => LanAddress is null ? null : $"http{(_useHttps ? "s" : "")}://{LanAddress}:{Port}";
+
+    /// <summary>Starts listening on all interfaces at <paramref name="port"/> (no-op when already there).</summary>
+    public bool TryStart(int port, out string error)
+    {
+        error = "";
+        if (_disposed)
+        {
+            error = "The browser chat server has been disposed.";
+            return false;
+        }
+
+        var useHttps = _settingsProvider().WebChatUseHttps;
+        if (IsRunning && Port == port && _useHttps == useHttps) return true;
+        Stop();
+
+        if (port is < 1 or > 65535)
+        {
+            error = $"Invalid browser chat port {port}.";
+            return false;
+        }
+
+        // Clash check against the configured engine port (local mode only, in remote
+        // mode nothing local listens there unless the user started it manually).
+        if (!_settingsProvider().IsRemoteMode && port == _settingsProvider().Port)
+        {
+            error = $"Network chat port {port} is the same as the AI server port. Pick a different port in Settings.";
+            return false;
+        }
+
+        var listener = new TcpListener(IPAddress.Any, port);
+        try
+        {
+            listener.Start();
+        }
+        catch (SocketException ex)
+        {
+            error = $"Could not start browser chat on port {port}: {ex.Message} " +
+                    "(another app may already be using that port).";
+            listener.Stop();
+            return false;
+        }
+
+        _listener = listener;
+        Port = port;
+        LanAddress = GetLanAddress();
+        _useHttps = useHttps;
+        if (useHttps)
+        {
+            _certificate = CreateSelfSignedCertificate(LanAddress);
+        }
+
+        _stopCts = new CancellationTokenSource();
+        var token = _stopCts.Token;
+        _ = Task.Run(() => AcceptLoopAsync(listener, token));
+        _log($"[app] Network chat{(useHttps ? " (HTTPS, self-signed certificate, browsers warn once)" : "")}: {Url ?? $"http://<this PC IP>:{port}"}, open it in a browser on this network. " +
+             "The page shows the same state messages as desktop chat while the AI server is stopped/starting and connects automatically when it starts. " +
+             "If other devices cannot connect, allow this port through Windows Firewall (Settings → Allow through Windows Firewall).");
+        return true;
+    }
+
+    public void Stop()
+    {
+        _stopCts?.Cancel();
+        _stopCts?.Dispose();
+        _stopCts = null;
+
+        _listener?.Stop();
+        _listener = null;
+        Port = 0;
+        LanAddress = null;
+
+        lock (_clientsLock)
+        {
+            foreach (var client in _clients) client.Dispose();
+            _clients.Clear();
+        }
+
+        if (_certificate is not null)
+        {
+            // Remove the persisted self-signed cert from the CurrentUser store (see below).
+            try
+            {
+                using var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
+                store.Open(OpenFlags.ReadWrite);
+                foreach (var stored in store.Certificates.Find(
+                             X509FindType.FindByThumbprint, _certificate.Thumbprint, false))
+                {
+                    store.Remove(stored);
+                }
+
+                store.Close();
+            }
+            catch
+            {
+                // Best effort only.
+            }
+
+            _certificate.Dispose();
+            _certificate = null;
+        }
+
+        _useHttps = false;
+    }
+
+    /// <summary>
+    /// Runtime-generated self-signed certificate for this PC's LAN address (plus localhost),
+    /// for SslStream, no URL reservation or admin rights needed. Its key is persisted in the
+    /// CurrentUser store while HTTPS is on (removed in Stop) because Schannel rejects
+    /// ephemeral keys. Browsers warn about it once per device ("not secure" → Advanced → Continue).
+    /// </summary>
+    private static X509Certificate2 CreateSelfSignedCertificate(string? lanAddress)
+    {
+        // Schannel rejects certificates backed by ephemeral keys ("platform does not support
+        // ephemeral keys"), so the generated cert is exported to PFX and re-imported with
+        // PersistKeySet, which stores the private key persistently (removed again in Stop).
+        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var subject = string.IsNullOrWhiteSpace(lanAddress) ? "CN=localhost" : $"CN={lanAddress}";
+        var request = new CertificateRequest(subject, ecdsa, HashAlgorithmName.SHA256);
+
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName("localhost");
+        san.AddIpAddress(IPAddress.Loopback);
+        if (IPAddress.TryParse(lanAddress, out var lanIp)) san.AddIpAddress(lanIp);
+        request.CertificateExtensions.Add(san.Build());
+
+        var ephemeral = request.CreateSelfSigned(
+            DateTimeOffset.UtcNow.AddDays(-1),
+            DateTimeOffset.UtcNow.AddYears(1));
+        try
+        {
+            return X509CertificateLoader.LoadPkcs12(
+                ephemeral.Export(X509ContentType.Pfx),
+                (string?)null,
+                X509KeyStorageFlags.PersistKeySet | X509KeyStorageFlags.UserKeySet);
+        }
+        finally
+        {
+            ephemeral.Dispose();
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Stop();
+        _generationGate.Dispose();
+        _chat.Dispose();
+    }
+
+    /// <summary>This PC's preferred LAN IPv4 address (192.168.x.x first), or null when none is up.</summary>
+    public static string? GetLanAddress()
+    {
+        try
+        {
+            var candidates = new List<(int Score, IPAddress Address)>();
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
+
+                foreach (var unicast in nic.GetIPProperties().UnicastAddresses)
+                {
+                    var ip = unicast.Address;
+                    if (ip.AddressFamily != AddressFamily.InterNetwork) continue;
+                    if (IPAddress.IsLoopback(ip)) continue;
+
+                    var b = ip.GetAddressBytes();
+                    if (b[0] == 169 && b[1] == 254) continue; // link-local / APIPA
+                    if (b[0] == 0) continue;
+
+                    var score = (b[0], b[1]) switch
+                    {
+                        (192, 168) => 0,
+                        (10, _) => 1,
+                        (172, _) when b[1] is >= 16 and <= 31 => 2,
+                        _ => 3
+                    };
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Ethernet) score -= 10;
+                    if (nic.NetworkInterfaceType is NetworkInterfaceType.Wireless80211) score -= 9;
+
+                    candidates.Add((score, ip));
+                }
+            }
+
+            return candidates.OrderBy(c => c.Score).FirstOrDefault().Address?.ToString();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Accept / request handling
+    // ---------------------------------------------------------------------
+
+    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await listener.AcceptTcpClientAsync(token);
+            }
+            catch (OperationCanceledException) { return; }
+            catch (ObjectDisposedException) { return; }
+            catch (SocketException)
+            {
+                if (token.IsCancellationRequested) return;
+                try { await Task.Delay(250, token); } catch (OperationCanceledException) { return; }
+                continue;
+            }
+
+            lock (_clientsLock) _clients.Add(client);
+            _ = HandleClientSafelyAsync(client, token);
+        }
+    }
+
+    private async Task HandleClientSafelyAsync(TcpClient client, CancellationToken serverToken)
+    {
+        try
+        {
+            await HandleClientAsync(client, serverToken);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or SocketException)
+        {
+            // Client went away mid-request; nothing useful to do.
+        }
+        catch (Exception ex)
+        {
+            _log($"[app] Network chat request failed: {ex.Message}");
+        }
+        finally
+        {
+            lock (_clientsLock) _clients.Remove(client);
+            client.Dispose();
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient client, CancellationToken serverToken)
+    {
+        Stream stream = client.GetStream();
+        if (_useHttps && _certificate is not null)
+        {
+            var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
+            try
+            {
+                await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = _certificate,
+                    ClientCertificateRequired = false,
+                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                }, serverToken);
+            }
+            catch (Exception ex)
+            {
+                _log($"[app] Network chat TLS handshake failed: {ex.Message}");
+                ssl.Dispose();
+                return;
+            }
+
+            stream = ssl;
+        }
+
+        var reader = new BufferedNetworkReader(stream);
+
+        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
+        readCts.CancelAfter(TimeSpan.FromSeconds(30));
+        var readToken = readCts.Token;
+
+        var requestLine = await reader.ReadLineAsync(readToken);
+        if (string.IsNullOrWhiteSpace(requestLine)) return;
+
+        var parts = requestLine.Split(' ');
+        if (parts.Length < 2) return;
+        var method = parts[0].ToUpperInvariant();
+        var path = parts[1].Split('?', 2)[0];
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        string? headerLine;
+        while (!string.IsNullOrWhiteSpace(headerLine = await reader.ReadLineAsync(readToken)))
+        {
+            var colon = headerLine.IndexOf(':');
+            if (colon <= 0) continue;
+            headers[headerLine[..colon].Trim()] = headerLine[(colon + 1)..].Trim();
+        }
+
+        // LAN client identity for the Status tab (page sends a persistent X-Client-Id).
+        var clientIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString() ?? "";
+        var userAgent = headers.TryGetValue("User-Agent", out var ua) ? ua : "";
+        var clientId = headers.TryGetValue("X-Client-Id", out var cid) ? cid : "";
+        var session = AppStatusService.WebSessionSeen(clientId, clientIp, userAgent);
+
+        switch ((method, path.ToLowerInvariant()))
+        {
+            case ("GET", "/"):
+            case ("GET", "/index.html"):
+                await WriteResponseAsync(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(HtmlPage));
+                break;
+
+            case ("GET", "/api/status"):
+                await WriteJsonAsync(stream, 200, StatusPayload());
+                break;
+
+            case ("GET", "/health"):
+                await WriteJsonAsync(stream, 200, new { ok = true, running = IsChatAvailable(_settingsProvider()) });
+                break;
+
+            case ("POST", "/api/chat"):
+            {
+                byte[] body;
+                try
+                {
+                    body = await ReadBodyAsync(reader, headers, readToken);
+                }
+                catch (HttpStatusException ex)
+                {
+                    await WriteJsonErrorAsync(stream, ex.Status, ex.Message);
+                    break;
+                }
+
+                await HandleChatAsync(stream, body, serverToken, session.Id);
+                break;
+            }
+
+            case ("OPTIONS", _):
+                await WriteResponseAsync(stream, 204, "text/plain; charset=utf-8", []);
+                break;
+
+            default:
+                await WriteJsonErrorAsync(stream, 404, "Not found.");
+                break;
+        }
+    }
+
+    /// <summary>Whether chat can run for browser clients right now (local running, or remote configured).</summary>
+    private bool IsChatAvailable(AppSettings settings)
+    {
+        if (settings.IsRemoteMode)
+        {
+            return ChatTargetResolver.UnavailableReason(settings, localRunning: true) is null;
+        }
+        return _stateProvider() == ServerState.Running;
+    }
+
+    private ChatTarget SafeTarget()
+    {
+        try { return _chatTargetProvider(); }
+        catch { return new ChatTarget("http://127.0.0.1:0/v1", null, "local", false, "Local"); }
+    }
+
+    private object StatusPayload()
+    {
+        var settings = _settingsProvider();
+        var target = SafeTarget();
+        return new
+        {
+            running = IsChatAvailable(settings),
+            localRunning = _stateProvider() == ServerState.Running,
+            state = _stateProvider().ToString(),
+            remote = settings.IsRemoteMode,
+            provider = settings.IsRemoteMode ? target.ProviderName : "Local",
+            model = string.IsNullOrWhiteSpace(target.Model) ? "local" : target.Model,
+            onlineMode = settings.OnlineMode,
+            port = Port,
+            clients = AppStatusService.WebSessionCount,
+            active = AppStatusService.WebActiveGenerations,
+            pcRead = settings.AllowBrowserPcRead,
+            clearEpoch = AppStatusService.WebClearEpoch
+        };
+    }
+
+    /// <summary>Model name for display/chat; never let a provider failure drop the connection.</summary>
+    private string SafeModelName()
+    {
+        var target = SafeTarget();
+        return string.IsNullOrWhiteSpace(target.Model) ? "local" : target.Model;
+    }
+
+    private async Task HandleChatAsync(Stream stream, byte[] body, CancellationToken serverToken, string clientId)
+    {
+        List<ChatTurn> turns;
+        try
+        {
+            turns = ParseChatTurns(body);
+        }
+        catch (HttpStatusException ex)
+        {
+            await WriteJsonErrorAsync(stream, ex.Status, ex.Message);
+            return;
+        }
+
+        var settingsNow = _settingsProvider();
+        var target = SafeTarget();
+        var unavailable = ChatTargetResolver.UnavailableReason(settingsNow, _stateProvider() == ServerState.Running);
+        if (unavailable is not null)
+        {
+            await WriteJsonErrorAsync(stream, 409, unavailable);
+            return;
+        }
+
+        bool gateTaken;
+        try
+        {
+            gateTaken = await _generationGate.WaitAsync(0, serverToken);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (!gateTaken)
+        {
+            await WriteJsonErrorAsync(stream, 409,
+                "Another browser chat reply is already in progress. Wait for it to finish.");
+            return;
+        }
+
+        using var generationCts = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
+        AppStatusService.WebGenerationStarted(clientId);
+        AppStatusService.WebMessageSent(clientId, 0);
+        try
+        {
+            await WriteStreamingHeadersAsync(stream);
+
+            var settings = _settingsProvider();
+            var effectiveContext = settings.IsRemoteMode
+                ? settings.ContextSize
+                : settings.EngineKindValue == EngineKind.Ollama
+                    ? Math.Min(settings.ContextSize, 4096)
+                    : settings.ContextSize;
+
+            // A resource failure must degrade to chat without resource context, not drop
+            // the browser connection mid-stream.
+            string? resourceContext = null;
+            try
+            {
+                await _resources.EnsureLoadedAsync(settings.ResourcesFolder, _log);
+                var resourceQuery = string.Join("\n", turns.TakeLast(4).Select(t => t.Text));
+                resourceContext = await _resources.BuildPromptContextAsync(
+                    resourceQuery, Math.Clamp(effectiveContext / 2, 1500, 8000), generationCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _log($"[app] Resource context unavailable: {ex.Message}");
+            }
+
+            // Keep the newest turns within their share of the context budget (counted in
+            // tokens: text at chars-per-token, images at the fixed vision cost) so long
+            // browser conversations cannot push the system prompt out of the window.
+            var historyBudget = Math.Max(2000, (int)(effectiveContext * ChatClient.HistoryBudgetFraction));
+            var historyTokens = 0;
+            var keepFrom = turns.Count;
+            for (var i = turns.Count - 1; i >= 0; i--)
+            {
+                var cost = ChatClient.EstimateTurnTokens(turns[i].Text.Length, turns[i].Images.Count);
+                if (historyTokens + cost > historyBudget && i < turns.Count - 1) break;
+                historyTokens += cost;
+                keepFrom = i;
+            }
+
+            if (keepFrom > 0) turns.RemoveRange(0, keepFrom);
+            var wroteAny = false;
+            try
+            {
+                await foreach (var chunk in _chat.StreamBrowserChatAsync(
+                                   target, turns, settings, _log, generationCts.Token,
+                                   resourceContext: resourceContext,
+                                   readOnlyToolExecutor: _readOnlyToolExecutor,
+                                   contextTokens: effectiveContext))
+                {
+                    if (chunk.Length == 0) continue;
+
+                    try
+                    {
+                        await WriteChunkAsync(stream, Encoding.UTF8.GetBytes(chunk));
+                    }
+                    catch (IOException)
+                    {
+                        // Browser navigated away / pressed Stop: abort the generation.
+                        generationCts.Cancel();
+                        break;
+                    }
+
+                    wroteAny = true;
+                    AppStatusService.WebCharsAdded(clientId, chunk.Length);
+                }
+
+                if (!wroteAny && !generationCts.IsCancellationRequested)
+                {
+                    await WriteChunkAsync(stream, Encoding.UTF8.GetBytes("(empty response)"));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Stopped (server shutting down or client gone after a write failure).
+            }
+            catch (Exception ex)
+            {
+                _log($"[app] Network chat failed: {ex.Message}");
+                try
+                {
+                    await WriteChunkAsync(stream, Encoding.UTF8.GetBytes($"\n\n[Error: {ex.Message}]"));
+                }
+                catch (IOException)
+                {
+                    // Client already gone.
+                }
+            }
+
+            try
+            {
+                await stream.WriteAsync(FinalChunkBytes);
+                await stream.FlushAsync();
+            }
+            catch (IOException)
+            {
+                // Client already gone.
+            }
+        }
+        finally
+        {
+            AppStatusService.WebGenerationEnded(clientId);
+            _generationGate.Release();
+        }
+    }
+
+    private static List<ChatTurn> ParseChatTurns(byte[] body)
+    {
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(body);
+        }
+        catch (JsonException)
+        {
+            throw new HttpStatusException(400, "Request body is not valid JSON.");
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("messages", out var messages) ||
+                messages.ValueKind != JsonValueKind.Array ||
+                messages.GetArrayLength() == 0)
+            {
+                throw new HttpStatusException(400, "Expected { \"messages\": [...] }.");
+            }
+
+            if (messages.GetArrayLength() > MaxMessages)
+            {
+                throw new HttpStatusException(413, "Conversation is too long. Clear the chat and try again.");
+            }
+
+            var turns = new List<ChatTurn>();
+            var totalChars = 0;
+            long totalImageChars = 0;
+            foreach (var message in messages.EnumerateArray())
+            {
+                if (message.ValueKind != JsonValueKind.Object) continue;
+
+                var role = message.TryGetProperty("role", out var roleElement) &&
+                           roleElement.ValueKind == JsonValueKind.String
+                    ? roleElement.GetString()
+                    : null;
+                if (role is not ("user" or "assistant")) continue; // client-supplied system turns are ignored
+
+                var text = message.TryGetProperty("content", out var content)
+                    ? ExtractText(content)
+                    : "";
+
+                // Camera photos: OpenAI-style image_url parts in content, or a plain
+                // "images": ["data:image/…", …] array (what this page sends).
+                var images = new List<string>();
+                if (message.TryGetProperty("content", out var contentForImages))
+                {
+                    images.AddRange(ExtractImages(contentForImages));
+                }
+                if (message.TryGetProperty("images", out var imagesElement) &&
+                    imagesElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in imagesElement.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            images.Add(item.GetString() ?? "");
+                        }
+                    }
+                }
+                if (images.Count > MaxImagesPerMessage)
+                {
+                    throw new HttpStatusException(413, $"At most {MaxImagesPerMessage} photos per message.");
+                }
+                foreach (var image in images)
+                {
+                    if (!IsValidImageDataUri(image))
+                    {
+                        throw new HttpStatusException(400, "An attached photo is invalid or too large (max ~1.5 MB, JPEG/PNG/WebP/GIF).");
+                    }
+                    totalImageChars += image.Length;
+                }
+                if (totalImageChars > MaxTotalImageChars)
+                {
+                    throw new HttpStatusException(413, "Conversation photos are too large. Clear the chat and try again.");
+                }
+
+                if (string.IsNullOrWhiteSpace(text) && images.Count == 0) continue;
+                if (text.Length > MaxMessageChars)
+                {
+                    throw new HttpStatusException(413, "A message is too long.");
+                }
+
+                totalChars += text.Length;
+                if (totalChars > MaxHistoryChars)
+                {
+                    throw new HttpStatusException(413, "Conversation is too long. Clear the chat and try again.");
+                }
+
+                turns.Add(new ChatTurn(role, text, images));
+            }
+
+            if (turns.Count == 0 || turns[^1].Role != "user")
+            {
+                throw new HttpStatusException(400, "The last message must be from the user.");
+            }
+
+            return turns;
+        }
+    }
+
+    private static string ExtractText(JsonElement content)
+    {
+        switch (content.ValueKind)
+        {
+            case JsonValueKind.String:
+                return content.GetString() ?? "";
+            case JsonValueKind.Array:
+                var builder = new StringBuilder();
+                foreach (var part in content.EnumerateArray())
+                {
+                    if (part.ValueKind == JsonValueKind.Object &&
+                        part.TryGetProperty("text", out var text) &&
+                        text.ValueKind == JsonValueKind.String)
+                    {
+                        builder.Append(text.GetString());
+                    }
+                }
+
+                return builder.ToString();
+            default:
+                return "";
+        }
+    }
+
+    /// <summary>Extracts image_url parts (data URIs) from OpenAI-style content arrays.</summary>
+    private static List<string> ExtractImages(JsonElement content)
+    {
+        var images = new List<string>();
+        if (content.ValueKind != JsonValueKind.Array) return images;
+        foreach (var part in content.EnumerateArray())
+        {
+            if (part.ValueKind != JsonValueKind.Object) continue;
+            if (part.TryGetProperty("image_url", out var imageUrl) &&
+                imageUrl.ValueKind == JsonValueKind.Object &&
+                imageUrl.TryGetProperty("url", out var url) &&
+                url.ValueKind == JsonValueKind.String)
+            {
+                images.Add(url.GetString() ?? "");
+            }
+            else if (part.TryGetProperty("url", out var directUrl) &&
+                     directUrl.ValueKind == JsonValueKind.String &&
+                     (directUrl.GetString() ?? "").StartsWith("data:image/", StringComparison.OrdinalIgnoreCase))
+            {
+                images.Add(directUrl.GetString() ?? "");
+            }
+        }
+        return images;
+    }
+
+    private static bool IsValidImageDataUri(string? uri)
+    {
+        if (string.IsNullOrWhiteSpace(uri) || uri.Length > MaxImageDataUriChars) return false;
+        var lower = uri.ToLowerInvariant();
+        string[] prefixes =
+        [
+            "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/jpg;base64,",
+            "data:image/webp;base64,", "data:image/gif;base64,"
+        ];
+        var prefix = prefixes.FirstOrDefault(p => lower.StartsWith(p, StringComparison.Ordinal));
+        if (prefix is null) return false;
+        try
+        {
+            var bytes = Convert.FromBase64String(uri[prefix.Length..]);
+            return bytes.Length > 0 && bytes.Length <= 1_500_000;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // HTTP plumbing (Connection: close; chunked only for the chat stream)
+    // ---------------------------------------------------------------------
+
+    private sealed class HttpStatusException(int status, string message) : Exception(message)
+    {
+        public int Status { get; } = status;
+    }
+
+    private static async Task<byte[]> ReadBodyAsync(
+        BufferedNetworkReader reader,
+        Dictionary<string, string> headers,
+        CancellationToken token)
+    {
+        if (headers.TryGetValue("Transfer-Encoding", out var transferEncoding) &&
+            transferEncoding.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+        {
+            using var collected = new MemoryStream();
+            while (true)
+            {
+                var sizeLine = await reader.ReadLineAsync(token)
+                               ?? throw new IOException("Connection closed while reading the request body.");
+                var sizeText = sizeLine.Split(';', 2)[0].Trim();
+                if (!int.TryParse(sizeText, System.Globalization.NumberStyles.HexNumber,
+                        System.Globalization.CultureInfo.InvariantCulture, out var size) || size < 0)
+                {
+                    throw new HttpStatusException(400, "Invalid chunked request body.");
+                }
+
+                if (size == 0)
+                {
+                    // Trailers (if any) end at the first empty line.
+                    string? trailer;
+                    while (!string.IsNullOrEmpty(trailer = await reader.ReadLineAsync(token)))
+                    {
+                        // discard
+                    }
+
+                    break;
+                }
+
+                if (collected.Length + size > MaxBodyBytes)
+                {
+                    throw new HttpStatusException(413, "Request body is too large.");
+                }
+
+                var chunk = await reader.ReadExactAsync(size, token);
+                collected.Write(chunk, 0, chunk.Length);
+                await reader.ReadExactAsync(2, token); // trailing CRLF
+            }
+
+            return collected.ToArray();
+        }
+
+        var length = 0;
+        if (headers.TryGetValue("Content-Length", out var contentLength) &&
+            !int.TryParse(contentLength, out length))
+        {
+            throw new HttpStatusException(400, "Invalid Content-Length.");
+        }
+
+        if (length < 0)
+        {
+            throw new HttpStatusException(400, "Invalid Content-Length.");
+        }
+
+        if (length > MaxBodyBytes)
+        {
+            throw new HttpStatusException(413, "Request body is too large.");
+        }
+
+        return length == 0 ? [] : await reader.ReadExactAsync(length, token);
+    }
+
+    private static string ReasonPhrase(int status) => status switch
+    {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        _ => "Error"
+    };
+
+    private static async Task WriteResponseAsync(Stream stream, int status, string contentType, byte[] body)
+    {
+        var header =
+            $"HTTP/1.1 {status} {ReasonPhrase(status)}\r\n" +
+            $"Content-Type: {contentType}\r\n" +
+            $"Content-Length: {body.Length}\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Connection: close\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(header));
+        if (body.Length > 0) await stream.WriteAsync(body);
+        await stream.FlushAsync();
+    }
+
+    private static async Task WriteStreamingHeadersAsync(Stream stream)
+    {
+        var header =
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Transfer-Encoding: chunked\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Connection: close\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(header));
+        await stream.FlushAsync();
+    }
+
+    private static async Task WriteChunkAsync(Stream stream, byte[] data)
+    {
+        if (data.Length == 0) return;
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(data.Length.ToString("X") + "\r\n"));
+        await stream.WriteAsync(data);
+        await stream.WriteAsync(CrLfBytes);
+        await stream.FlushAsync();
+    }
+
+    private static async Task WriteJsonAsync(Stream stream, int status, object payload)
+    {
+        var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(payload));
+        await WriteResponseAsync(stream, status, "application/json; charset=utf-8", body);
+    }
+
+    private static Task WriteJsonErrorAsync(Stream stream, int status, string message) =>
+        WriteJsonAsync(stream, status, new { error = message });
+
+    /// <summary>Buffered line/exact reader over the socket so header bytes past the blank line are kept for the body.</summary>
+    private sealed class BufferedNetworkReader(Stream stream)
+    {
+        private readonly byte[] _buffer = new byte[8192];
+        private int _pos;
+        private int _len;
+
+        private async Task<bool> FillAsync(CancellationToken token)
+        {
+            if (_pos < _len) return true;
+            _len = await stream.ReadAsync(_buffer, token);
+            _pos = 0;
+            return _len > 0;
+        }
+
+        public async Task<string?> ReadLineAsync(CancellationToken token)
+        {
+            var builder = new StringBuilder();
+            while (true)
+            {
+                if (!await FillAsync(token))
+                {
+                    return builder.Length == 0 ? null : builder.ToString().TrimEnd('\r');
+                }
+
+                var b = _buffer[_pos++];
+                if (b == (byte)'\n') break;
+                if (builder.Length > MaxBodyBytes)
+                {
+                    throw new HttpStatusException(400, "Request header line is too long.");
+                }
+
+                builder.Append((char)b);
+            }
+
+            return builder.ToString().TrimEnd('\r');
+        }
+
+        public async Task<byte[]> ReadExactAsync(int count, CancellationToken token)
+        {
+            var result = new byte[count];
+            var offset = 0;
+            while (offset < count)
+            {
+                if (_pos < _len)
+                {
+                    var take = Math.Min(count - offset, _len - _pos);
+                    Array.Copy(_buffer, _pos, result, offset, take);
+                    _pos += take;
+                    offset += take;
+                    continue;
+                }
+
+                var read = await stream.ReadAsync(result.AsMemory(offset, count - offset), token);
+                if (read == 0) break;
+                offset += read;
+            }
+
+            if (offset < count)
+            {
+                throw new IOException("Connection closed while reading the request body.");
+            }
+
+            return result;
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // The page itself (single file, no external resources)
+    // ---------------------------------------------------------------------
+
+    private const string HtmlPage = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Local AI Chat</title>
+        <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: Segoe UI, system-ui, -apple-system, sans-serif; background: #0a0a0a; color: #ffffff; display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+        header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid #2b2b2b; background: #0e0e0e; }
+        h1 { font-size: 16px; margin: 0; }
+        .muted { color: #d2d2d2; font-size: 12px; margin-top: 2px; }
+        main { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 8px; }
+        .row { display: flex; }
+        .row.user { justify-content: flex-end; }
+        .bubble { max-width: min(680px, 85%); background: #1a1a1a; border: 1px solid #2b2b2b; border-radius: 12px; padding: 10px 14px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
+        ::selection { background: #ededed; color: #111; }
+        .bubble a { color: #ffffff; text-decoration: underline; word-break: break-all; }
+        .row.user .bubble { background: #2e2e2e; }
+        .bubble.error { background: #2e1215; border-color: #6e2a30; }
+        .bubble.thinking { color: #d2d2d2; }
+        .tdot { opacity: .25; animation: tdotPulse 1.2s ease-in-out infinite; }
+        .tdot.d2 { animation-delay: .2s; }
+        .tdot.d3 { animation-delay: .4s; }
+        @keyframes tdotPulse { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+        @media (prefers-reduced-motion: reduce) { .tdot { animation: none; opacity: 1; } }
+        .bubble .para-alt { color: #9e9e9e; }
+        .empty { color: #d2d2d2; text-align: center; margin: auto; font-size: 13px; line-height: 1.6; }
+        form { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid #2b2b2b; background: #0e0e0e; align-items: flex-end; }
+        textarea { flex: 1; resize: none; max-height: 150px; background: #1a1a1a; color: #ffffff; border: 1px solid #2b2b2b; border-radius: 8px; padding: 9px; font: inherit; font-size: 14px; }
+        textarea:disabled { opacity: .5; }
+        button { cursor: pointer; border-radius: 8px; border: 1px solid #2b2b2b; background: #242424; color: #ffffff; padding: 9px 14px; font-size: 13px; }
+        button:hover { opacity: .85; }
+        button:disabled { opacity: .4; cursor: default; }
+        #sendBtn { background: #ededed; color: #111; font-weight: 600; border-color: #ededed; }
+        .ghost { background: transparent; color: #d2d2d2; }
+        .iconbtn { padding: 9px 10px; font-size: 15px; line-height: 1; }
+        .iconbtn.on { background: #ededed; color: #111; border-color: #ededed; }
+        .iconbtn:disabled { opacity: .4; cursor: default; }
+        #pendingImages { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px; }
+        #pendingImages:empty { display: none; }
+        .chip { position: relative; width: 56px; height: 56px; border-radius: 8px; overflow: hidden; border: 1px solid #2b2b2b; }
+        .chip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .chip button { position: absolute; top: 0; right: 0; width: 20px; height: 20px; padding: 0; border-radius: 0 0 0 8px; font-size: 12px; line-height: 1; }
+        #mediaHint { padding: 0 16px 8px; color: #d2d2d2; font-size: 12px; }
+        #mediaHint:empty { display: none; }
+        #camOverlay { position: fixed; inset: 0; background: rgba(0,0,0,.88); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; z-index: 10; padding: 16px; }
+        #camOverlay[hidden] { display: none; }
+        #camVideo { max-width: min(92vw, 640px); max-height: 62vh; border-radius: 12px; border: 1px solid #2b2b2b; background: #111; }
+        .camrow { display: flex; gap: 8px; }
+        @media (max-width: 600px) { .bubble { max-width: 92%; } }
+        </style>
+        </head>
+        <body>
+        <header>
+          <div>
+            <h1>Local AI Chat</h1>
+            <div id="status" class="muted">Connecting…</div>
+          </div>
+          <button id="clearBtn" class="ghost" type="button">Clear</button>
+        </header>
+        <main id="messages">
+          <div id="empty" class="empty">Send a message to start chatting.<br>Chat + web search, resources and read-only PC lookup (files + screen, when enabled in Settings on the PC): this page cannot write, edit, delete, download, open or run anything.<br>🎤 voice, 📷 camera photos and 🔊 read-aloud work over HTTPS (Settings → Network chat).</div>
+        </main>
+        <div id="pendingImages" aria-label="Attached photos"></div>
+        <div id="mediaHint"></div>
+        <form id="composer">
+          <textarea id="input" rows="2" placeholder="Message… (Enter to send, Shift+Enter for a new line)" autofocus></textarea>
+          <button id="micBtn" type="button" class="iconbtn" title="Voice input (dictate a message)">🎤</button>
+          <button id="camBtn" type="button" class="iconbtn" title="Take a photo with the camera and attach it">📷</button>
+          <button id="speakBtn" type="button" class="iconbtn" title="Read replies aloud">🔇</button>
+          <button id="stopBtn" type="button" hidden>Stop</button>
+          <button id="sendBtn" type="submit">Send</button>
+        </form>
+        <div id="camOverlay" hidden>
+          <video id="camVideo" autoplay playsinline muted></video>
+          <div class="camrow">
+            <button id="camCapture" type="button">Capture photo</button>
+            <button id="camCancel" type="button" class="ghost">Cancel</button>
+          </div>
+        </div>
+        <script>
+        const messagesEl = document.getElementById('messages');
+        const emptyEl = document.getElementById('empty');
+        const form = document.getElementById('composer');
+        const input = document.getElementById('input');
+        const sendBtn = document.getElementById('sendBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const statusEl = document.getElementById('status');
+        const micBtn = document.getElementById('micBtn');
+        const camBtn = document.getElementById('camBtn');
+        const speakBtn = document.getElementById('speakBtn');
+        const mediaHint = document.getElementById('mediaHint');
+        const readyEmptyHtml = emptyEl.innerHTML;
+        // Persistent per-browser identity so the desktop Status tab can show this device.
+        let clientId = null;
+        try {
+          clientId = localStorage.getItem('las-client-id');
+          if (!clientId) {
+            clientId = 'web-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+            localStorage.setItem('las-client-id', clientId);
+          }
+        } catch (e) { clientId = 'web-' + Math.random().toString(36).slice(2); }
+        function clientHeaders(extra) {
+          const h = Object.assign({}, extra || {});
+          h['X-Client-Id'] = clientId;
+          return h;
+        }
+        let history = [];
+        let clearEpoch = null;
+        let pendingImages = [];
+        let controller = null;
+        let running = false;
+
+        function scrollBottom() { messagesEl.scrollTop = messagesEl.scrollHeight; }
+
+        // Assistant text: paragraphs (blank-line separated in the raw text) render on
+        // consecutive lines - no empty lines - alternating white/gray per paragraph so
+        // successive streamed updates stay easy to tell apart. Links stay linkified.
+        function renderParagraphs(el, text) {
+          el.textContent = '';
+          const parts = String(text || '').split(/\n\n+/).filter((p) => p.trim().length > 0);
+          parts.forEach((p, i) => {
+            if (i > 0) el.appendChild(document.createElement('br'));
+            const span = document.createElement('span');
+            if (i % 2 === 1) span.className = 'para-alt';
+            linkifyInto(span, p);
+            el.appendChild(span);
+          });
+        }
+
+        function addBubble(role, text) {
+          const row = document.createElement('div');
+          row.className = 'row ' + (role === 'user' ? 'user' : 'assistant');
+          const bubble = document.createElement('div');
+          bubble.className = 'bubble';
+          if (role === 'user') linkifyInto(bubble, text); else renderParagraphs(bubble, text);
+          row.appendChild(bubble);
+          messagesEl.appendChild(row);
+          emptyEl.style.display = 'none';
+          scrollBottom();
+          return bubble;
+        }
+
+        // Pending reply: animated "Thinking..." inside the still-empty assistant
+        // bubble, replaced by the streamed text as soon as any arrives.
+        function showThinking(bubble) {
+          bubble.classList.add('thinking');
+          bubble.setAttribute('aria-label', 'Thinking');
+          bubble.innerHTML = 'Thinking<span class="tdot">.</span><span class="tdot d2">.</span><span class="tdot d3">.</span>';
+        }
+        function clearThinking(bubble) {
+          bubble.classList.remove('thinking');
+          bubble.removeAttribute('aria-label');
+        }
+
+        // Turn markdown links [label](url) and bare URLs into real anchors (DOM-safe).
+        // Web pages open in a new tab; file/image links are left to the browser (download/open).
+        function linkifyInto(el, text) {
+          el.textContent = '';
+          const pattern = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>"']+)|(www\.[^\s<>"']+)/g;
+          let last = 0; let m;
+          while ((m = pattern.exec(text)) !== null) {
+            if (m.index > last) el.appendChild(document.createTextNode(text.slice(last, m.index)));
+            let label, url, suffix = '';
+            if (m[1]) { label = m[1]; url = m[2]; }
+            else {
+              const raw = m[3] || m[4];
+              let clean = raw.replace(/[.,;:!?'"”’\]]+$/, '');
+              while (clean.endsWith(')')) {
+                const opens = (clean.match(/\(/g) || []).length;
+                const closes = (clean.match(/\)/g) || []).length;
+                if (opens >= closes) break;
+                clean = clean.slice(0, -1);
+              }
+              suffix = raw.slice(clean.length);
+              label = clean;
+              url = m[4] ? 'https://' + clean : clean;
+            }
+            const a = document.createElement('a');
+            a.href = url;
+            a.textContent = label;
+            const urlPath = url.split(/[?#]/)[0].toLowerCase();
+            if (/\.(png|jpe?g|gif|webp|bmp|avif|tiff?|pdf|zip|rar|7z|tar|gz|docx?|xlsx?|pptx?|csv|txt|md|rtf|odt|ods|odp|mp3|mp4|wav|mov|avi|mkv|exe|msi|iso|apk|jar|json|xml|log|ps1|bat|cmd|sh)$/.test(urlPath)) {
+              a.removeAttribute('target');
+            } else {
+              a.target = '_blank';
+              a.rel = 'noopener noreferrer';
+            }
+            el.appendChild(a);
+            if (suffix) el.appendChild(document.createTextNode(suffix));
+            last = m.index + m[0].length;
+          }
+          if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+        }
+
+        async function refreshStatus() {
+          try {
+            const r = await fetch('/api/status', { cache: 'no-store', headers: clientHeaders() });
+            const s = await r.json();
+            running = !!s.running;
+            // Desktop Clear bumps clearEpoch: drop this page's remembered conversation too.
+            if (typeof s.clearEpoch === 'number') {
+              if (clearEpoch !== null && s.clearEpoch !== clearEpoch && !controller) {
+                stopSpeaking();
+                lastReplyText = '';
+                pendingImages = [];
+                renderPending();
+                history = [];
+                input.value = '';
+                messagesEl.querySelectorAll('.row').forEach((n) => n.remove());
+                emptyEl.style.display = '';
+              }
+              clearEpoch = s.clearEpoch;
+            }
+            // Same state messages as the desktop/quick-chat chat hints.
+            let stateText;
+            if (running) stateText = 'Server ready to receive user message';
+            else if (s.remote) stateText = 'Remote mode is selected, but this profile is incomplete.';
+            else if (s.state === 'Starting') stateText = 'Server starting, please wait...';
+            else stateText = 'Begin service to start chatting.';
+            statusEl.textContent = stateText;
+            // The centered empty hint carries the same state message while chat is
+            // unavailable; once ready it shows the page capabilities text again.
+            if (running) emptyEl.innerHTML = readyEmptyHtml;
+            else emptyEl.textContent = stateText;
+            input.disabled = !running && !controller;
+            sendBtn.disabled = !running && !controller;
+            micBtn.disabled = !running && !controller;
+            camBtn.disabled = !running && !controller;
+          } catch (e) {
+            // App closed / page server unreachable: not started; keep retrying
+            // on the next poll (the composer re-enables itself once status succeeds again).
+            running = false;
+            statusEl.textContent = 'Begin service to start chatting.';
+            emptyEl.textContent = 'Begin service to start chatting.';
+            input.disabled = !controller;
+            sendBtn.disabled = !controller;
+          }
+        }
+        setInterval(refreshStatus, 5000);
+
+        // ----- Voice input (Web Speech), camera photos, read-aloud -----
+        let speakOn = false;
+        let lastReplyText = '';
+        try { speakOn = localStorage.getItem('las-speak') === '1'; } catch (e) { /* default off */ }
+        function updateSpeakBtn() {
+          speakBtn.textContent = speakOn ? '🔊' : '🔇';
+          speakBtn.classList.toggle('on', speakOn);
+          speakBtn.title = speakOn ? 'Read replies aloud is ON: click to turn off' : 'Read replies aloud: click to turn on';
+        }
+        function speakText(text) {
+          if (!speakOn || !('speechSynthesis' in window) || !text) return;
+          try {
+            window.speechSynthesis.cancel();
+            const u = new SpeechSynthesisUtterance(String(text).slice(0, 4000));
+            u.rate = 1;
+            window.speechSynthesis.speak(u);
+          } catch (e) { /* speech is best-effort */ }
+        }
+        function stopSpeaking() { try { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch (e) { /* ignore */ } }
+        speakBtn.addEventListener('click', () => {
+          speakOn = !speakOn;
+          try { localStorage.setItem('las-speak', speakOn ? '1' : '0'); } catch (e) { /* ignore */ }
+          updateSpeakBtn();
+          if (!speakOn) stopSpeaking(); else speakText(lastReplyText);
+        });
+        updateSpeakBtn();
+        if (!('speechSynthesis' in window)) { speakBtn.disabled = true; speakBtn.title = 'Text-to-speech is not supported in this browser'; }
+
+        const pendingEl = document.getElementById('pendingImages');
+        function renderPending() {
+          pendingEl.innerHTML = '';
+          pendingImages.forEach((src, i) => {
+            const chip = document.createElement('div');
+            chip.className = 'chip';
+            const img = document.createElement('img');
+            img.src = src; img.alt = 'Attached photo';
+            const rm = document.createElement('button');
+            rm.type = 'button'; rm.textContent = '×'; rm.title = 'Remove photo';
+            rm.addEventListener('click', () => { pendingImages.splice(i, 1); renderPending(); });
+            chip.appendChild(img); chip.appendChild(rm); pendingEl.appendChild(chip);
+          });
+        }
+
+        // Voice input: interim transcript goes into the composer, finals append.
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+        let recognition = null;
+        let recognizing = false;
+        let recogBase = '';
+        function setMicState() {
+          micBtn.classList.toggle('on', recognizing);
+          micBtn.title = recognizing ? 'Stop voice input' : 'Voice input (dictate a message)';
+        }
+        if (!SR) {
+          micBtn.disabled = true;
+          micBtn.title = window.isSecureContext
+            ? 'Voice input is not supported in this browser (try Chrome or Edge)'
+            : 'Voice input needs HTTPS, enable Use HTTPS in Settings on the PC';
+        } else if (!window.isSecureContext) {
+          micBtn.title = 'Voice input needs HTTPS, enable Use HTTPS in Settings on the PC';
+        }
+        micBtn.addEventListener('click', () => {
+          if (!SR || controller) return;
+          if (recognizing) { try { recognition.stop(); } catch (e) { /* ignore */ } return; }
+          recogBase = input.value;
+          recognition = new SR();
+          recognition.lang = navigator.language || 'en-US';
+          recognition.interimResults = true;
+          recognition.continuous = true;
+          recognition.onresult = (ev) => {
+            let interim = '';
+            let finalText = '';
+            for (let i = ev.resultIndex; i < ev.results.length; i++) {
+              const r = ev.results[i];
+              if (r.isFinal) finalText += r[0].transcript; else interim += r[0].transcript;
+            }
+            if (finalText) recogBase = (recogBase ? recogBase.replace(/\s*$/, ' ') : '') + finalText;
+            input.value = recogBase + interim;
+          };
+          recognition.onerror = (ev) => {
+            mediaHint.textContent = 'Voice input stopped (' + (ev.error || 'error') + ').' + (window.isSecureContext ? ' Check the microphone permission.' : ' Microphone access needs HTTPS.');
+            recognizing = false; setMicState();
+          };
+          recognition.onend = () => { recognizing = false; setMicState(); };
+          try { recognition.start(); recognizing = true; setMicState(); input.focus(); }
+          catch (e) { recognizing = false; setMicState(); }
+        });
+
+        // Camera: preview → capture → downscaled JPEG attached to the next message.
+        const camOverlay = document.getElementById('camOverlay');
+        const camVideo = document.getElementById('camVideo');
+        let camStream = null;
+        function stopCam() {
+          if (camStream) { camStream.getTracks().forEach((t) => t.stop()); camStream = null; }
+          camOverlay.hidden = true;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          camBtn.disabled = true;
+          camBtn.title = window.isSecureContext
+            ? 'Camera is not available in this browser'
+            : 'Camera needs HTTPS, enable Use HTTPS in Settings on the PC';
+        }
+        camBtn.addEventListener('click', async () => {
+          if (controller) return;
+          if (pendingImages.length >= 2) { mediaHint.textContent = 'Up to 2 photos per message, remove one first.'; return; }
+          try {
+            camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+            camVideo.srcObject = camStream;
+            camOverlay.hidden = false;
+            mediaHint.textContent = '';
+          } catch (e) {
+            mediaHint.textContent = 'Camera unavailable: ' + (e && e.message ? e.message : e) + (window.isSecureContext ? '' : ' (camera needs HTTPS in browser chat)');
+          }
+        });
+        document.getElementById('camCancel').addEventListener('click', stopCam);
+        document.getElementById('camCapture').addEventListener('click', () => {
+          try {
+            const vw = camVideo.videoWidth || 1280;
+            const vh = camVideo.videoHeight || 720;
+            const scale = Math.min(1, 1280 / Math.max(vw, vh));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(vw * scale));
+            canvas.height = Math.max(1, Math.round(vh * scale));
+            canvas.getContext('2d').drawImage(camVideo, 0, 0, canvas.width, canvas.height);
+            let quality = 0.82;
+            let data = canvas.toDataURL('image/jpeg', quality);
+            while (data.length > 1900000 && quality > 0.4) { quality -= 0.15; data = canvas.toDataURL('image/jpeg', quality); }
+            pendingImages.push(data);
+            renderPending();
+          } catch (e) {
+            mediaHint.textContent = 'Could not capture a photo: ' + (e && e.message ? e.message : e);
+          }
+          stopCam();
+          input.focus();
+        });
+        if (!window.isSecureContext) {
+          mediaHint.textContent = 'Tip: microphone and camera need HTTPS, enable "Use HTTPS" under Settings → Network chat on the PC (browsers warn once about the self-signed certificate).';
+        }
+
+        form.addEventListener('submit', (ev) => { ev.preventDefault(); send(); });
+        input.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); form.requestSubmit(); }
+        });
+        stopBtn.addEventListener('click', () => { stopSpeaking(); if (controller) controller.abort(); });
+        document.getElementById('clearBtn').addEventListener('click', () => {
+          if (controller) return;
+          stopSpeaking();
+          lastReplyText = '';
+          pendingImages = [];
+          renderPending();
+          history = [];
+          input.value = '';
+          messagesEl.querySelectorAll('.row').forEach((n) => n.remove());
+          emptyEl.style.display = '';
+          input.focus();
+        });
+
+        async function send() {
+          const text = input.value.trim();
+          if ((!text && pendingImages.length === 0) || controller) return;
+          if (recognizing) { try { recognition.stop(); } catch (e) { /* ignore */ } }
+          const images = pendingImages.slice();
+          const userMessage = { role: 'user', content: text || '(photo)' };
+          if (images.length) userMessage.images = images;
+          history.push(userMessage);
+          addBubble('user', (text || '') + (images.length ? '\n[photo x' + images.length + ']' : ''));
+          pendingImages = [];
+          renderPending();
+          input.value = '';
+          const bubble = addBubble('assistant', '');
+          showThinking(bubble);
+          controller = new AbortController();
+          stopBtn.hidden = false;
+          sendBtn.disabled = true;
+          let full = '';
+          try {
+            const resp = await fetch('/api/chat', {
+              method: 'POST',
+              headers: clientHeaders({ 'Content-Type': 'application/json' }),
+              body: JSON.stringify({ messages: history }),
+              signal: controller.signal
+            });
+            if (!resp.ok) {
+              let msg = 'HTTP ' + resp.status;
+              try { const j = await resp.json(); if (j.error) msg = j.error; } catch (e) { /* keep status text */ }
+              clearThinking(bubble);
+              bubble.textContent = 'Error: ' + msg;
+              bubble.classList.add('error');
+              return;
+            }
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder();
+            for (;;) {
+              const part = await reader.read();
+              if (part.done) break;
+              full += decoder.decode(part.value, { stream: true });
+              if (full.trim()) {
+                clearThinking(bubble);
+                renderParagraphs(bubble, full);
+              }
+              scrollBottom();
+            }
+            full += decoder.decode();
+            if (!full.trim()) full = '(empty response)';
+            clearThinking(bubble);
+            renderParagraphs(bubble, full);
+            history.push({ role: 'assistant', content: full });
+            lastReplyText = full;
+            speakText(full);
+          } catch (e) {
+            clearThinking(bubble);
+            if (e && e.name === 'AbortError') {
+              renderParagraphs(bubble, full.trim() ? full + '\n\n[generation stopped]' : '[generation stopped]');
+            } else {
+              bubble.textContent = 'Error: ' + (e && e.message ? e.message : e);
+              bubble.classList.add('error');
+            }
+          } finally {
+            controller = null;
+            stopBtn.hidden = true;
+            sendBtn.disabled = !running;
+            input.focus();
+            refreshStatus();
+          }
+        }
+
+        refreshStatus();
+        input.focus();
+        </script>
+        </body>
+        </html>
+        """;
+}

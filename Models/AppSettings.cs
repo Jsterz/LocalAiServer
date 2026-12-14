@@ -1,0 +1,185 @@
+using System;
+using System.Collections.Generic;
+
+namespace LocalAiServer.Models;
+
+/// <summary>
+/// Everything the app remembers between sessions. Stored as LocalAiServer.json next to the exe.
+/// </summary>
+public sealed class AppSettings
+{
+    /// <summary>Auto-discovered basalt.exe path (persisted for speed; there is no picker in the UI).</summary>
+    public string BasaltExePath { get; set; } = "";
+
+    /// <summary>Auto-discovered llama-server.exe path.</summary>
+    public string LlamaExePath { get; set; } = "";
+
+    /// <summary>Auto-discovered ollama.exe path.</summary>
+    public string OllamaExePath { get; set; } = "";
+
+    /// <summary>Selected engine (Basalt/LlamaCpp/Ollama), auto-detected on startup when empty.</summary>
+    public string EngineKind { get; set; } = "";
+
+    // ---- AI source: local engine vs remote (cloud) OpenAI-compatible API ----
+
+    /// <summary>"Local" (default) uses the installed engine; "Remote" uses the remote profile below.</summary>
+    public string AiSource { get; set; } = "Local";
+
+    public bool IsRemoteMode => string.Equals(AiSource, "Remote", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Remote provider preset name (Gemini, OpenAI, OpenRouter, Groq, Mistral, DeepSeek, xAI, Custom).</summary>
+    public string RemoteProvider { get; set; } = "Gemini";
+
+    /// <summary>Remote OpenAI-compatible base URL (no trailing slash needed), e.g. https://generativelanguage.googleapis.com/v1beta/openai</summary>
+    public string RemoteBaseUrl { get; set; } = "https://generativelanguage.googleapis.com/v1beta/openai";
+
+    /// <summary>Remote API key, DPAPI-encrypted (base64) for the current Windows user; never stored in plain text.</summary>
+    public string RemoteApiKeyProtected { get; set; } = "";
+
+    /// <summary>Selected remote model id, e.g. models/gemini-flash-lite-latest.</summary>
+    public string RemoteModel { get; set; } = "";
+
+    /// <summary>Last fetched remote model list, remembered so the picker works offline.</summary>
+    public List<string> RemoteModelCache { get; set; } = new();
+
+    /// <summary>Read desktop assistant replies aloud (System.Speech). Off by default.</summary>
+    public bool SpeakReplies { get; set; }
+
+    /// <summary>
+    /// Keep the active chat window on top (and the quick-chat popup visible) while an
+    /// agent task/reply is running, so progress can be watched while the task operates
+    /// other apps. Off by default.
+    /// </summary>
+    public bool KeepWindowOnTopDuringTask { get; set; }
+
+    /// <summary>
+    /// Bypass the Allow/Deny confirmation for agent action tools (open/click/type/run/
+    /// write/delete/...): actions run immediately without asking. Off by default -
+    /// leave off unless the risk of unsupervised actions is acceptable.
+    /// </summary>
+    public bool BypassToolConfirmations { get; set; }
+
+    public EngineKind EngineKindValue =>
+        Enum.TryParse<EngineKind>(EngineKind, out var kind) ? kind : global::LocalAiServer.Models.EngineKind.Basalt;
+
+    /// <summary>
+    /// Models folder (scanned for model files). Stored relative to the exe folder
+    /// by default ("AiModels", resolved to an absolute path on load); a custom
+    /// folder elsewhere is stored as a full path.
+    /// </summary>
+    public string ModelsFolder { get; set; } = "";
+
+    /// <summary>Reference-material folder (manuals/notes), preloaded on server start and checked first. Defaults to Resources next to the exe (stored relative, resolved on load).</summary>
+    public string ResourcesFolder { get; set; } = "";
+    public string LastModelPath { get; set; } = "";
+
+    public int Port { get; set; } = 8080;
+    public int ContextSize { get; set; } = 32768;
+    public double Temperature { get; set; } = 0.7;
+    public int MaxTokens { get; set; } = 16384;
+
+    /// <summary>
+    /// Basalt only: maximum GiB of experts kept resident in system RAM at once
+    /// (<c>--resident-budget-gib</c>). 0 = automatic, which leaves ~6.5 GiB free for Windows,
+    /// the browser/video and other apps so the engine's 2 GiB low-RAM guard is not tripped
+    /// during long agent tasks. Lower values trade speed (experts streamed from SSD/PCIe)
+    /// for stability; higher values can be set when the PC has spare RAM.
+    /// </summary>
+    public double BasaltResidentBudgetGb { get; set; }
+
+    /// <summary>
+    /// No-progress limit (seconds) for one tool-using (agent) reply in desktop chat:
+    /// the task is stopped only after this long without progress (a plan step
+    /// changing status, or a successful action tool, resets the countdown shown in
+    /// chat), so a multi-step task may run far longer in total while it keeps
+    /// advancing, but cannot spin or stall forever.
+    /// 0 = no limit; when set, the minimum is 5 seconds.
+    /// </summary>
+    public int AgentTaskTimeLimitSeconds { get; set; } = 60;
+    /// <summary>Stock system prompt when Online mode is on.</summary>
+    public const string DefaultSystemPromptOnline = """
+        You are a concise, accurate AI assistant running on the user's Windows PC with live web search.
+
+        Formatting rules:
+        - Be direct and straight to the point; skip intros, filler, and conclusions.
+        - Do NOT use Markdown syntax like **, *, #, or pipe tables, because the chat display shows raw symbols.
+        - Use plain text only: put key labels in ALL CAPS followed by a colon, and start list items with "• " (bullet character) and a single space.
+        - Keep each item short and on its own line with blank lines between groups.
+        - Put one space after punctuation. If unsure or missing info, say so plainly.
+        """;
+
+    /// <summary>Stock system prompt when Online mode is off (same wording, without the web-search phrase).</summary>
+    public const string DefaultSystemPromptOffline = """
+        You are a concise, accurate AI assistant running on the user's Windows PC.
+
+        Formatting rules:
+        - Be direct and straight to the point; skip intros, filler, and conclusions.
+        - Do NOT use Markdown syntax like **, *, #, or pipe tables, because the chat display shows raw symbols.
+        - Use plain text only: put key labels in ALL CAPS followed by a colon, and start list items with "• " (bullet character) and a single space.
+        - Keep each item short and on its own line with blank lines between groups.
+        - Put one space after punctuation. If unsure or missing info, say so plainly.
+        """;
+
+    /// <summary>Immediately previous Online-mode stock prompt, kept so saved copies migrate to the current wording.</summary>
+    public const string PriorDefaultSystemPromptOnline = "You have live web search. You are a concise, accurate AI assistant on the user's Windows PC.";
+
+    /// <summary>Immediately previous Offline-mode stock prompt, kept so saved copies migrate to the current wording.</summary>
+    public const string PriorDefaultSystemPromptOffline = "You have no internet access. You are a concise, accurate AI assistant on the user's Windows PC.";
+
+    /// <summary>Previous stock system prompt; still treated as "not customized" so it migrates.</summary>
+    public const string LegacySystemPrompt = "You are a helpful assistant running locally on the user's machine.";
+
+    /// <summary>Previous Online-mode stock prompt, kept so saved copies migrate to the current wording.</summary>
+    public const string PreviousDefaultSystemPromptOnline = "Concise, accurate assistant on the user's PC with live web search. Search for current or uncertain facts.";
+
+    /// <summary>Previous Offline-mode stock prompt, kept so saved copies migrate to the current wording.</summary>
+    public const string PreviousDefaultSystemPromptOffline = "Concise, accurate assistant on the user's PC. No internet; flag anything that may be outdated.";
+
+    public static string DefaultSystemPrompt(bool onlineMode) =>
+        onlineMode ? DefaultSystemPromptOnline : DefaultSystemPromptOffline;
+
+    /// <summary>True when the system prompt is a stock default rather than user-customized.</summary>
+    public bool SystemPromptIsDefault =>
+        string.Equals(SystemPrompt, DefaultSystemPromptOnline, StringComparison.Ordinal) ||
+        string.Equals(SystemPrompt, DefaultSystemPromptOffline, StringComparison.Ordinal) ||
+        string.Equals(SystemPrompt, PriorDefaultSystemPromptOnline, StringComparison.Ordinal) ||
+        string.Equals(SystemPrompt, PriorDefaultSystemPromptOffline, StringComparison.Ordinal) ||
+        string.Equals(SystemPrompt, LegacySystemPrompt, StringComparison.Ordinal) ||
+        string.Equals(SystemPrompt, PreviousDefaultSystemPromptOnline, StringComparison.Ordinal) ||
+        string.Equals(SystemPrompt, PreviousDefaultSystemPromptOffline, StringComparison.Ordinal);
+
+    public string SystemPrompt { get; set; } = DefaultSystemPromptOnline;
+
+    public bool RunAtStartup { get; set; }
+    public bool MinimizeToTrayOnClose { get; set; }
+
+    /// <summary>Let the model call the web_search / web_fetch tools. On by default.</summary>
+    public bool OnlineMode { get; set; } = true;
+
+    /// <summary>
+    /// Serve the basic browser chat on the LAN while the app is open
+    /// (http://&lt;this PC's LAN IP&gt;:&lt;see cref="WebChatPort"/&gt;); the page shows the same
+    /// state messages as desktop chat while the AI server is stopped/starting. On by default.
+    /// </summary>
+    public bool WebChatEnabled { get; set; } = true;
+
+    /// <summary>Port for the browser chat page; kept distinct from the engine port (8080/11434).</summary>
+    public int WebChatPort { get; set; } = 8081;
+
+    /// <summary>Serve the browser page over HTTPS with a runtime-generated self-signed certificate (browsers warn once). Off by default.</summary>
+    public bool WebChatUseHttps { get; set; }
+
+    /// <summary>
+    /// Let LAN browser chat use the read-only PC tools (system_info, file listing/search/reading,
+    /// display/window info, volume read and screenshots). Write/edit/delete/download/open/run and
+    /// click/type/key tools are never offered to browser clients. On by default; turn off to keep
+    /// browser chat to plain chat + web + Resources only.
+    /// </summary>
+    public bool AllowBrowserPcRead { get; set; } = true;
+
+    /// <summary>
+    /// Global hotkey that toggles the quick-chat popup, e.g. "Ctrl+Win+Tab".
+    /// Empty disables the hotkey. Stored as modifier names plus a Key enum name.
+    /// </summary>
+    public string QuickChatHotkey { get; set; } = "Ctrl+Win+Tab";
+}

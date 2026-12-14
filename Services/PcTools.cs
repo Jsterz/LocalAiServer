@@ -1,0 +1,1949 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace LocalAiServer.Services;
+
+/// <summary>
+/// Local PC information tools for the model: hardware/OS specs via CIM, plus
+/// folder listing, file search and text-file reading on this machine.
+/// </summary>
+public static partial class PcTools
+{
+    private const int MaxFindResults = 100;
+    private const int MaxFindFolders = 5000;
+    private const int MaxListEntries = 100;
+    private const int MaxReadChars = 8000;
+
+    private static readonly HashSet<string> SkippedFolders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".venv", "__pycache__", ".git", "node_modules"
+    };
+
+    private static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".txt", ".md", ".json", ".cs", ".log", ".xml", ".yaml", ".yml", ".csv", ".ini",
+        ".ps1", ".py", ".xaml", ".html", ".htm", ".toml", ".bat", ".cmd"
+    };
+
+    /// <summary>Full hardware/OS report. Uses CIM via PowerShell; falls back to basic native info.</summary>
+    public static async Task<string> SystemInfoAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var report = await RunPowerShellAsync(SystemInfoScript, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(report)) return report;
+        }
+        catch
+        {
+            // Fall through to the native fallback below.
+        }
+
+        return NativeFallbackInfo();
+    }
+
+    /// <summary>
+    /// The specs that decide which AI engine to install (OS, CPU, GPU + VRAM, RAM, disk capacity),
+    /// as label/value rows for the About page. Uses CIM via PowerShell; falls back to native info.
+    /// </summary>
+    public static async Task<List<(string Label, string Value)>> KeySpecsAsync(string? modelsFolder, CancellationToken cancellationToken = default)
+    {
+        var rows = new List<(string Label, string Value)>();
+
+        try
+        {
+            var report = await RunPowerShellAsync(KeySpecsScript, cancellationToken);
+            foreach (var line in report.Split('\n'))
+            {
+                var separator = line.IndexOf('|');
+                if (separator <= 0) continue;
+
+                var label = line[..separator].Trim();
+                var value = line[(separator + 1)..].Trim();
+                if (label.Length > 0 && value.Length > 0) rows.Add((label, value));
+            }
+        }
+        catch
+        {
+            rows.Clear();
+        }
+
+        if (rows.Count == 0) rows = NativeKeySpecs();
+
+        var disk = StorageRow(modelsFolder);
+        if (disk is not null) rows.Add(disk.Value);
+
+        return rows;
+    }
+
+    private static List<(string Label, string Value)> NativeKeySpecs()
+    {
+        var rows = new List<(string Label, string Value)>
+        {
+            ("OS", $"{Environment.OSVersion}, {(Environment.Is64BitOperatingSystem ? "64-bit" : "32-bit")}"),
+            ("Threads", Environment.ProcessorCount.ToString()),
+            ("RAM", FormatSize((long)GC.GetGCMemoryInfo().TotalAvailableMemoryBytes))
+        };
+
+        try
+        {
+            using var cpuKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
+            var name = cpuKey?.GetValue("ProcessorNameString") as string;
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                rows.Insert(1, ("CPU", name.Trim()));
+            }
+        }
+        catch
+        {
+            // Registry is best effort.
+        }
+
+        return rows;
+    }
+
+    /// <summary>Total capacity of the drive holding the models folder (system drive fallback), shown as the PC Environment "Storage" spec.</summary>
+    private static (string Label, string Value)? StorageRow(string? modelsFolder)
+    {
+        try
+        {
+            string? root = null;
+            if (!string.IsNullOrWhiteSpace(modelsFolder))
+            {
+                root = Path.GetPathRoot(Path.GetFullPath(modelsFolder));
+            }
+
+            root ??= Path.GetPathRoot(Environment.SystemDirectory);
+            if (string.IsNullOrWhiteSpace(root)) return null;
+
+            var drive = new DriveInfo(root);
+            if (!drive.IsReady) return null;
+
+            return ("Storage", FormatSize(drive.TotalSize));
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string ListDirectory(string path)
+    {
+        path = ResolveFolder(path);
+        if (!Directory.Exists(path)) return $"Error: folder not found: {path}";
+
+        List<FileSystemInfo> entries;
+        try
+        {
+            entries = new DirectoryInfo(path)
+                .EnumerateFileSystemInfos()
+                .OrderByDescending(e => e is DirectoryInfo)
+                .ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase)
+                .Take(MaxListEntries + 1)
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            return $"Error: could not list {path}: {ex.Message}";
+        }
+
+        var lines = entries
+            .Take(MaxListEntries)
+            .Select(e => e switch
+            {
+                DirectoryInfo => $"[folder] {e.Name}",
+                FileInfo fi => $"[file]   {e.Name} ({FormatSize(fi.Length)})",
+                _ => $"[file]   {e.Name}"
+            });
+
+        var header = $"Contents of {path} ({entries.Count} shown):";
+        var footer = entries.Count > MaxListEntries ? "\n…[truncated]" : "";
+        return header + "\n" + string.Join("\n", lines) + footer;
+    }
+
+    public static string FindFiles(string folder, string pattern)
+    {
+        folder = ResolveFolder(folder);
+        if (!Directory.Exists(folder)) return $"Error: folder not found: {folder}";
+        if (string.IsNullOrWhiteSpace(pattern)) pattern = "*";
+        pattern = pattern.Trim();
+
+        var matcher = new Regex(
+            "^" + Regex.Escape(pattern).Replace("\\*", ".*").Replace("\\?", ".") + "$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        var results = new List<string>();
+        var pending = new Stack<string>();
+        pending.Push(folder);
+        var visited = 0;
+
+        while (pending.Count > 0 && results.Count < MaxFindResults && visited < MaxFindFolders)
+        {
+            var dir = pending.Pop();
+            visited++;
+
+            string[] files;
+            string[] subdirs;
+            try
+            {
+                files = Directory.GetFiles(dir);
+                subdirs = Directory.GetDirectories(dir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var file in files)
+            {
+                if (matcher.IsMatch(Path.GetFileName(file)))
+                {
+                    results.Add(file);
+                    if (results.Count >= MaxFindResults) break;
+                }
+            }
+
+            foreach (var subdir in subdirs)
+            {
+                if (SkippedFolders.Contains(Path.GetFileName(subdir))) continue;
+                pending.Push(subdir);
+            }
+        }
+
+        if (results.Count == 0)
+        {
+            return $"No files matching '{pattern}' found under {folder}.";
+        }
+
+        var footer = results.Count >= MaxFindResults ? "\n…[more results exist; showing the first 100]" : "";
+        return $"Files matching '{pattern}' under {folder}:\n" + string.Join("\n", results) + footer;
+    }
+
+    public static string ReadTextFile(string path)
+    {
+        path = ResolvePath(path);
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return $"Error: file not found: {path}";
+
+        var extension = Path.GetExtension(path);
+        if (!TextExtensions.Contains(extension))
+        {
+            return $"Error: '{Path.GetFileName(path)}' does not look like a text file (extension '{extension}').";
+        }
+
+        if (new FileInfo(path).Length > 2_000_000)
+        {
+            return "Error: the file is too large to read as text.";
+        }
+
+        string text;
+        try
+        {
+            text = File.ReadAllText(path, Encoding.UTF8);
+        }
+        catch (Exception ex)
+        {
+            return $"Error: could not read {path}: {ex.Message}";
+        }
+
+        if (text.Length > MaxReadChars)
+        {
+            text = text[..MaxReadChars] + "\n…[truncated]";
+        }
+
+        return $"Content of {path}:\n\n{text}";
+    }
+
+    public static string WriteTextFile(string path, string content)
+    {
+        path = ResolvePath(path);
+        if (string.IsNullOrWhiteSpace(path)) return "Error: empty path.";
+
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+
+            File.WriteAllText(path, content ?? "", Encoding.UTF8);
+            var size = new FileInfo(path).Length;
+            return $"Wrote {size} bytes to {path}.";
+        }
+        catch (Exception ex)
+        {
+            return $"Error writing {path}: {ex.Message}";
+        }
+    }
+
+    public static string EditTextFile(string path, string oldText, string newText)
+    {
+        path = ResolvePath(path);
+        if (!File.Exists(path)) return $"Error: file not found: {path}";
+        if (string.IsNullOrEmpty(oldText)) return "Error: old_text is empty.";
+
+        string text;
+        try
+        {
+            text = File.ReadAllText(path, Encoding.UTF8);
+        }
+        catch (Exception ex)
+        {
+            return $"Error: could not read {path}: {ex.Message}";
+        }
+
+        var count = CountOccurrences(text, oldText);
+        if (count == 0) return "Error: the text to replace was not found in the file.";
+        if (count > 1) return $"Error: the text to replace occurs {count} times; use a longer unique snippet so the edit is unambiguous.";
+
+        try
+        {
+            File.WriteAllText(path, text.Replace(oldText, newText ?? ""), Encoding.UTF8);
+        }
+        catch (Exception ex)
+        {
+            return $"Error writing {path}: {ex.Message}";
+        }
+
+        return $"Edited {path} (replaced 1 occurrence).";
+    }
+
+    public static string DeleteFile(string path)
+    {
+        path = ResolvePath(path);
+        if (!File.Exists(path)) return $"Error: file not found: {path}";
+
+        try
+        {
+            File.Delete(path);
+            return $"Deleted {path}.";
+        }
+        catch (Exception ex)
+        {
+            return $"Error deleting {path}: {ex.Message}";
+        }
+    }
+
+    public static async Task<string> DownloadFileAsync(string? url, string destination, CancellationToken cancellationToken = default)
+    {
+        destination = ResolvePath(destination);
+        if (string.IsNullOrWhiteSpace(destination)) return "Error: empty destination path.";
+
+        try
+        {
+            var fullPath = Path.GetFullPath(destination);
+            var dir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                return await GenerateTestFileAsync(fullPath, cancellationToken);
+            }
+
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+            {
+                return "Error: only http/https URLs can be downloaded.";
+            }
+
+            if (WebTools.IsPrivateOrLoopback(uri))
+            {
+                return "Error: downloading from local/private addresses is not allowed.";
+            }
+
+            long total = 0;
+            using (var response = await WebTools.Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
+            {
+                response.EnsureSuccessStatusCode();
+                await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
+                await using var output = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+
+                var buffer = new byte[81920];
+                int read;
+                while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
+                {
+                    total += read;
+                    if (total > 100_000_000)
+                    {
+                        await output.DisposeAsync();
+                        try { File.Delete(fullPath); } catch { }
+                        return "Error: download exceeded 100 MB and was aborted.";
+                    }
+
+                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                }
+            }
+
+            return $"Downloaded {total} bytes from {uri} to {fullPath}.";
+        }
+        catch (OperationCanceledException)
+        {
+            return "Error: download cancelled.";
+        }
+        catch (Exception ex)
+        {
+            return $"Error downloading: {ex.Message}";
+        }
+    }
+
+    private static async Task<string> GenerateTestFileAsync(string fullPath, CancellationToken cancellationToken)
+    {
+        const int targetBytes = 1024 * 1024;
+        var rng = new Random();
+        var sb = new StringBuilder(targetBytes + 128);
+        sb.AppendLine("Random test file generated by Local AI Server");
+
+        while (sb.Length < targetBytes)
+        {
+            var line = new char[64];
+            for (var i = 0; i < line.Length; i++)
+            {
+                line[i] = "0123456789abcdef"[rng.Next(16)];
+            }
+
+            sb.AppendLine(new string(line));
+        }
+
+        var bytes = Encoding.UTF8.GetBytes(sb.ToString());
+        if (bytes.Length > targetBytes) Array.Resize(ref bytes, targetBytes);
+
+        await File.WriteAllBytesAsync(fullPath, bytes, cancellationToken);
+        return $"Generated a {bytes.Length}-byte test file at {fullPath}.";
+    }
+
+    public static string OpenApplication(string nameOrPath, string? arguments) =>
+        OpenApplicationCore(nameOrPath, arguments).Text;
+
+    /// <summary>Launches an app and reports the pid/process name so the caller can auto-locate its window.</summary>
+    private static (string Text, int? Pid, string? ProcessHint) OpenApplicationCore(string nameOrPath, string? arguments)
+    {
+        var target = (nameOrPath ?? "").Trim().Trim('"');
+        if (string.IsNullOrWhiteSpace(target)) return ("Error: empty application name/path.", null, null);
+
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = target,
+                Arguments = arguments ?? "",
+                UseShellExecute = true
+            };
+
+            using var process = Process.Start(startInfo);
+            int? pid = null;
+            string? hint = null;
+            if (process is not null)
+            {
+                try { pid = process.Id; } catch { /* process may have exited */ }
+                try { hint = process.ProcessName; } catch { /* fall back to the file name below */ }
+                var text = $"Started '{target}' (pid {process.Id}).";
+                return (text, pid, hint ?? Path.GetFileNameWithoutExtension(target));
+            }
+            return ($"Started '{target}'.", null, Path.GetFileNameWithoutExtension(target));
+        }
+        catch (Exception ex)
+        {
+            return ($"Error starting '{target}': {ex.Message}", null, null);
+        }
+    }
+
+    public static string OpenUrl(string url) => OpenUrlCore(url).Text;
+
+    /// <summary>Opens a URL in the default browser and reports a process hint so the caller can auto-locate the window.</summary>
+    private static (string Text, int? Pid, string? ProcessHint) OpenUrlCore(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+        {
+            return ("Error: only http/https URLs can be opened.", null, null);
+        }
+
+        try
+        {
+            var process = Process.Start(new ProcessStartInfo { FileName = uri.ToString(), UseShellExecute = true });
+            int? pid = null;
+            string? hint = null;
+            if (process is not null)
+            {
+                try { pid = process.Id; } catch { /* stub may have exited */ }
+                try { hint = process.ProcessName; } catch { /* hint falls back below */ }
+            }
+            hint ??= ProcessNameForBrowserKey(BrowserFromProgId(EnvironmentProbe.DefaultBrowserProgId()));
+            return ($"Opened {uri} in the default browser.", pid, hint);
+        }
+        catch (Exception ex)
+        {
+            return ($"Error opening URL: {ex.Message}", null, null);
+        }
+    }
+
+    public static async Task<string> RunCommandAsync(string command, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(command)) return "Error: empty command.";
+
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+        };
+
+        using var process = new Process { StartInfo = startInfo };
+        process.Start();
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(120));
+
+        var stdoutTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+        var stderrTask = process.StandardError.ReadToEndAsync(timeoutCts.Token);
+
+        try
+        {
+            await process.WaitForExitAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+            return "Error: command was stopped (its 120-second timeout or the agent task time limit was reached).";
+        }
+
+        var stdout = await stdoutTask;
+        var stderr = await stderrTask;
+
+        var combined = stdout.Trim();
+        if (!string.IsNullOrWhiteSpace(stderr))
+        {
+            combined += (combined.Length > 0 ? "\n" : "") + "[stderr]\n" + stderr.Trim();
+        }
+
+        if (combined.Length == 0) combined = "(no output)";
+        if (combined.Length > 8000) combined = combined[..8000] + "\n…[truncated]";
+
+        return $"Exit code {process.ExitCode}\n{combined}";
+    }
+
+    /// <summary>
+    /// Waits before the next agent step (e.g. letting an app or page load), polling the
+    /// screen every 250 ms instead of sleeping blindly: once the screen has changed and
+    /// then stopped changing for two polls, it returns early rather than burning the
+    /// full requested seconds. A screenshot of the settled screen is attached to the
+    /// result, so the model does not need a separate screenshot round to check.
+    /// Capped per call; a screen that never settles (video, animation) waits in full.
+    /// </summary>
+    public static async Task<ToolResult> WaitAsync(double seconds, string? region = null, CancellationToken cancellationToken = default)
+    {
+        if (double.IsNaN(seconds) || seconds < 0) return "Error: seconds must be a number >= 0.";
+
+        var clamped = Math.Min(seconds, 60);
+        var shown = clamped % 1 == 0 ? clamped.ToString("0") : clamped.ToString("0.#");
+        string head;
+        bool? sawChange = null;
+        var settledEarlyAny = false;
+        if (clamped > 0)
+        {
+            var (elapsed, settledEarly, changed) = await PollScreenUntilSettledAsync(
+                region, TimeSpan.FromSeconds(clamped), TimeSpan.FromMilliseconds(250),
+                TimeSpan.FromSeconds(1), baseline: null, unchangedExitAfter: null, cancellationToken);
+            sawChange = changed;
+            settledEarlyAny = settledEarly;
+            head = settledEarly
+                ? $"Waited {elapsed.TotalSeconds:0.#} seconds (requested {shown}; the screen stopped changing, so it returned early instead of waiting in full)."
+                : $"Waited {elapsed.TotalSeconds:0.#} seconds" +
+                  (clamped < seconds ? $" (requested {seconds:0.#}, capped at 60 per call)." : ".");
+        }
+        else
+        {
+            head = "Waited 0 seconds.";
+        }
+
+        string? image = null;
+        var captureError = "";
+        try
+        {
+            var shot = await TakeScreenshotAsync(region);
+            image = shot.ImageDataUri;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            // No screen to capture (locked/session): the wait itself still happened.
+            captureError = ex.Message;
+        }
+
+        var tail = captureError.Length == 0
+            ? " A screenshot of the screen now is attached: check it to see whether loading finished" +
+              " (take a separate screenshot only if you need a different monitor or a closer look)."
+            : $" (Screenshot capture failed: {captureError})";
+        return new ToolResult(
+            head + tail, image, ScreenChanged: sawChange, Settled: settledEarlyAny);
+    }
+
+    /// <summary>A tiny grayscale-ish frame used only to tell "still changing" from "settled".</summary>
+    private readonly struct ScreenFingerprint(byte[] bgra, int stride, int width, int height)
+    {
+        public byte[] Bgra { get; } = bgra;
+        public int Stride { get; } = stride;
+        public int Width { get; } = width;
+        public int Height { get; } = height;
+
+        /// <summary>Fraction of pixels whose colour changed significantly since <paramref name="other"/>.</summary>
+        public double ChangeFraction(ScreenFingerprint other)
+        {
+            if (Width != other.Width || Height != other.Height) return 1;
+            var changed = 0;
+            for (var y = 0; y < Height; y++)
+            {
+                var row = y * Stride;
+                var otherRow = y * other.Stride;
+                for (var x = 0; x < Width; x++)
+                {
+                    var i = row + x * 4;
+                    var j = otherRow + x * 4;
+                    var diff = Math.Abs(Bgra[i] - other.Bgra[j])
+                             + Math.Abs(Bgra[i + 1] - other.Bgra[j + 1])
+                             + Math.Abs(Bgra[i + 2] - other.Bgra[j + 2]);
+                    if (diff > 60) changed++;
+                }
+            }
+            return (double)changed / (Width * Height);
+        }
+    }
+
+    private static ScreenFingerprint? CaptureScreenFingerprint(string? region)
+    {
+        var bounds = GetScreenBounds(region);
+        if (bounds.Width <= 0 || bounds.Height <= 0) return null;
+
+        using var full = new Bitmap(bounds.Width, bounds.Height);
+        using (var g = Graphics.FromImage(full))
+        {
+            g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+        }
+
+        using var thumb = new Bitmap(96, 54);
+        using (var g = Graphics.FromImage(thumb))
+        {
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+            g.DrawImage(full, 0, 0, thumb.Width, thumb.Height);
+        }
+
+        var data = thumb.LockBits(new Rectangle(0, 0, thumb.Width, thumb.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var bytes = new byte[data.Stride * data.Height];
+            Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+            return new ScreenFingerprint(bytes, data.Stride, thumb.Width, thumb.Height);
+        }
+        finally
+        {
+            thumb.UnlockBits(data);
+        }
+    }
+
+    /// <summary>
+    /// Polls tiny screen frames until the screen settles, <paramref name="maxWait"/> passes,
+    /// or (when given) the screen has not changed at all for <paramref name="unchangedExitAfter"/>.
+    /// &quot;Settled&quot; = it changed at least once, then two consecutive polls were (nearly)
+    /// identical. A screen that was already stable from the start never settles early this
+    /// way, so a wait issued just before a slow app window appears still waits in full.
+    /// </summary>
+    private static async Task<(TimeSpan Elapsed, bool SettledEarly, bool? SawChange)> PollScreenUntilSettledAsync(
+        string? region, TimeSpan maxWait, TimeSpan pollInterval, TimeSpan minWait,
+        ScreenFingerprint? baseline, TimeSpan? unchangedExitAfter, CancellationToken cancellationToken,
+        int requiredStablePolls = 2)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        ScreenFingerprint? previous;
+        try
+        {
+            previous = baseline ?? await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            previous = null;
+        }
+
+        if (previous is null)
+        {
+            var remainingFallback = maxWait - stopwatch.Elapsed;
+            if (remainingFallback > TimeSpan.Zero) await Task.Delay(remainingFallback, cancellationToken);
+            // The screen could not be observed at all: report unknown, not "no change".
+            return (stopwatch.Elapsed, false, null);
+        }
+
+        bool? sawChange = null;
+        var stablePolls = 0;
+        while (true)
+        {
+            var remaining = maxWait - stopwatch.Elapsed;
+            if (remaining <= TimeSpan.Zero) break;
+
+            await Task.Delay(pollInterval < remaining ? pollInterval : remaining, cancellationToken);
+
+            ScreenFingerprint? current;
+            try
+            {
+                current = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch
+            {
+                current = null;
+            }
+
+            if (current is null)
+            {
+                var left = maxWait - stopwatch.Elapsed;
+                if (left > TimeSpan.Zero) await Task.Delay(left, cancellationToken);
+                break;
+            }
+
+            var fraction = previous.Value.ChangeFraction(current.Value);
+            previous = current;
+
+            // >0.5% of pixels changing significantly: page loads/layout shifts clear this
+            // easily, while a blinking caret, clock or taskbar widget stays below it.
+            if (fraction > 0.005)
+            {
+                sawChange = true;
+                stablePolls = 0;
+            }
+            else
+            {
+                // A successful poll with no visible change is the first real evidence.
+                sawChange ??= false;
+                stablePolls++;
+            }
+
+            var elapsed = stopwatch.Elapsed;
+            if (elapsed < maxWait && sawChange == true && stablePolls >= requiredStablePolls && elapsed >= minWait)
+            {
+                return (elapsed, true, true);
+            }
+
+            if (elapsed < maxWait && sawChange != true && unchangedExitAfter is { } limit && elapsed >= limit)
+            {
+                return (elapsed, true, sawChange);
+            }
+
+            if (elapsed >= maxWait) break;
+        }
+
+        return (stopwatch.Elapsed, false, sawChange);
+    }
+
+    /// <summary>
+    /// Polls until the screen settles (briefly, for action results like clicks) and attaches
+    /// a screenshot of the result, so verifying an action does not cost the model extra
+    /// wait + screenshot rounds. The result says whether the screen changed (and, when
+    /// <paramref name="navigationPossible"/>, whether the foreground window title changed -
+    /// a browser navigation - in which case the settle window is longer: up to ~4s with
+    /// three stable polls, so a mid-load frame is not presented as final).
+    /// A failed screenshot capture only removes the image: the settle evidence
+    /// (screen changed / navigated / title / settled) is always reported.
+    /// </summary>
+    private static async Task<ToolResult> SettleAndScreenshotAsync(
+        string resultText, string? region, ScreenFingerprint? baseline, CancellationToken cancellationToken,
+        string? titleBefore = null, bool navigationPossible = false, bool reportNoChange = true)
+    {
+        var note = "";
+        bool? sawChange = null;
+        var settledEarly = false;
+        var navigated = false;
+        string? titleAfter = titleBefore;
+        try
+        {
+            TimeSpan elapsed;
+            if (navigationPossible)
+            {
+                (elapsed, settledEarly, sawChange, navigated, titleAfter) = await PollNavigationSettleAsync(
+                    region, baseline, titleBefore, cancellationToken);
+            }
+            else
+            {
+                (elapsed, settledEarly, sawChange) = await PollScreenUntilSettledAsync(
+                    region, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(250),
+                    TimeSpan.FromMilliseconds(800), baseline, TimeSpan.FromMilliseconds(1200), cancellationToken);
+            }
+
+            note = ActionChangeNote(sawChange, settledEarly, elapsed, navigated, titleAfter, reportNoChange);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            // Settle polling itself failed (locked session etc.): the screen was not
+            // observed, so report it as unknown rather than as "no change".
+            note = ActionChangeNote(null, false, TimeSpan.Zero, false, null, reportNoChange);
+        }
+
+        string? image = null;
+        var shotNote = "A screenshot of the screen after the action is attached, so you can verify the result from it.";
+        try
+        {
+            var shot = await TakeScreenshotAsync(region);
+            image = shot.ImageDataUri;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            // Only the capture failed: keep the settle evidence and say the image is missing.
+            shotNote = $"(Screenshot capture failed: {ex.Message})";
+        }
+
+        return new ToolResult(
+            resultText + note + " " + shotNote,
+            image,
+            ScreenChanged: sawChange,
+            Navigated: navigationPossible ? navigated : null,
+            PageTitle: navigationPossible ? titleAfter : null,
+            Settled: settledEarly);
+    }
+
+    /// <summary>Human/model-facing summary of what a settle poll observed after an action.</summary>
+    private static string ActionChangeNote(
+        bool? sawChange, bool settledEarly, TimeSpan elapsed, bool navigated, string? titleAfter, bool reportNoChange)
+    {
+        var seconds = $"{elapsed.TotalSeconds:0.#}";
+        if (navigated)
+        {
+            var title = (titleAfter ?? "").Replace("\"", "'");
+            return $" (the window title changed to \"{title}\" after {seconds}s - the page/browser likely navigated and may still be loading; verify from the screenshot, and wait before acting if it is not settled).";
+        }
+        if (sawChange is null)
+        {
+            // The poll could not read the screen: the action's effect is unknown.
+            return " (the screen could not be observed after this action - take a screenshot to verify the result before acting).";
+        }
+        if (sawChange == true && settledEarly)
+        {
+            return $" (screen changed, then settled after {seconds}s).";
+        }
+        if (sawChange == true)
+        {
+            return $" (the screen was still changing after {seconds}s, so it may still be loading or playing; verify from the screenshot).";
+        }
+        return reportNoChange
+            ? " (the screen did not change after this action - take a fresh screenshot and re-plan, or ask the user, instead of repeating the same action)."
+            : "";
+    }
+
+    /// <summary>
+    /// Settle poll for actions that may navigate (link clicks, Enter, F5): watches the
+    /// foreground window title alongside the pixels every 250 ms. The normal budget is 2s
+    /// (same as a plain settle); a title change extends it to ~4s and requires three stable
+    /// polls, because a navigating page is often blank/mid-layout for a moment.
+    /// </summary>
+    private static async Task<(TimeSpan Elapsed, bool SettledEarly, bool? SawChange, bool Navigated, string? TitleAfter)>
+        PollNavigationSettleAsync(
+            string? region, ScreenFingerprint? baseline, string? titleBefore, CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        var pollInterval = TimeSpan.FromMilliseconds(250);
+        ScreenFingerprint? previous;
+        try
+        {
+            previous = baseline ?? await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            previous = null;
+        }
+
+        if (previous is null)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
+            var title = WindowTools.ForegroundTitle();
+            var titleChanged = title.Length > 0 && !string.IsNullOrWhiteSpace(titleBefore) &&
+                               !string.Equals(title, titleBefore, StringComparison.Ordinal);
+            // The screen could not be observed: sawChange stays null (unknown).
+            return (stopwatch.Elapsed, false, null, titleChanged, title.Length > 0 ? title : titleBefore);
+        }
+
+        bool? sawChange = null;
+        var stablePolls = 0;
+        var navigated = false;
+        TimeSpan? navigatedAt = null;
+        string? titleAfter = titleBefore;
+        while (true)
+        {
+            var maxWait = navigated ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(2);
+            var remaining = maxWait - stopwatch.Elapsed;
+            if (remaining <= TimeSpan.Zero) break;
+
+            await Task.Delay(pollInterval < remaining ? pollInterval : remaining, cancellationToken);
+
+            ScreenFingerprint? current;
+            try
+            {
+                current = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch
+            {
+                current = null;
+            }
+
+            if (current is null)
+            {
+                var left = maxWait - stopwatch.Elapsed;
+                if (left > TimeSpan.Zero) await Task.Delay(left, cancellationToken);
+                break;
+            }
+
+            var fraction = previous.Value.ChangeFraction(current.Value);
+            previous = current;
+            if (fraction > 0.005)
+            {
+                sawChange = true;
+                stablePolls = 0;
+            }
+            else
+            {
+                // A successful poll with no visible change is the first real evidence.
+                sawChange ??= false;
+                stablePolls++;
+            }
+
+            var title = WindowTools.ForegroundTitle();
+            if (title.Length > 0)
+            {
+                if (!navigated && !string.IsNullOrWhiteSpace(titleBefore) &&
+                    !string.Equals(title, titleBefore, StringComparison.Ordinal))
+                {
+                    navigated = true;
+                    navigatedAt = stopwatch.Elapsed;
+                }
+                titleAfter = title;
+            }
+
+            var elapsed = stopwatch.Elapsed;
+            var maxNow = navigated ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(2);
+            var requiredStable = navigated ? 3 : 2;
+            var minWait = navigated ? TimeSpan.FromMilliseconds(1200) : TimeSpan.FromMilliseconds(800);
+            var sinceNavigation = navigatedAt is { } at ? elapsed - at : TimeSpan.Zero;
+            if (elapsed < maxNow && sawChange == true && stablePolls >= requiredStable && elapsed >= minWait &&
+                (!navigated || sinceNavigation >= TimeSpan.FromMilliseconds(750)))
+            {
+                return (elapsed, true, true, navigated, titleAfter);
+            }
+            if (elapsed < maxNow && sawChange != true && !navigated && elapsed >= TimeSpan.FromMilliseconds(1200))
+            {
+                return (elapsed, true, sawChange, false, titleAfter);
+            }
+            if (elapsed < maxNow && sawChange != true && navigated && sinceNavigation >= TimeSpan.FromMilliseconds(1200) &&
+                stablePolls >= 3)
+            {
+                return (elapsed, true, sawChange, true, titleAfter);
+            }
+            if (elapsed >= maxNow) break;
+        }
+
+        return (stopwatch.Elapsed, false, sawChange, navigated, titleAfter);
+    }
+
+    /// <summary>
+    /// Waits for a just-opened page to settle, for the URL-open verification in the launch
+    /// auto-locate (<see cref="LocateLaunchedWindowAsync"/>): polls the screen (a fresh frame
+    /// unless a pre-navigation <paramref name="baseline"/> is given, so a page that is already
+    /// up still gets a moment) until it changed and then stopped,
+    /// and gives up early after <paramref name="maxWait"/>. <paramref name="unchangedExitAfter"/>
+    /// sets the unchanged-screen exit limit; pass null when the window may still be blank
+    /// (a freshly opened page) - first paint arrives later than the unchanged window, so
+    /// exiting early would report "no change" for a page that is still loading.
+    /// </summary>
+    /// <param name="baseline">
+    /// A frame captured before the navigation this wait is verifying (the reuse path takes
+    /// one before touching the address bar), so a page that loads is seen as a change even
+    /// when the new tab/window looked the same at the start of the poll. Null captures a
+    /// fresh frame (the launch path, where the window may still be blank).
+    /// </param>
+    private static async Task<(TimeSpan Elapsed, bool Settled, bool? SawChange)> WaitForPageSettleAsync(
+        string? region, TimeSpan maxWait, CancellationToken cancellationToken,
+        TimeSpan? unchangedExitAfter, ScreenFingerprint? baseline = null)
+    {
+        var (elapsed, settledEarly, sawChange) = await PollScreenUntilSettledAsync(
+            region, maxWait, TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(1),
+            baseline, unchangedExitAfter, cancellationToken);
+        return (elapsed, settledEarly, sawChange);
+    }
+
+    // ---------------------------------------------------------------------
+    // Screen capture + input (computer-use tools). Coordinates crossing the
+    // model boundary are normalized 0-1000 over the screenshot; everything
+    // here maps them into the same physical pixel space the screenshot was
+    // captured in (the app is PerMonitorV2 DPI-aware, so bounds and cursor
+    // positions agree). Action methods validate before touching the mouse
+    // or keyboard, so bad coordinates never move the cursor.
+    // ---------------------------------------------------------------------
+
+    private const int MaxScreenshotDimension = 1280;
+
+    /// <summary>
+    /// Bounds of a capture region: the primary screen, every monitor for "virtual", or one
+    /// physical monitor for "1"/"2"/"monitor2"/"secondary" (see display_info for numbering).
+    /// </summary>
+    public static Rectangle GetScreenBounds(string? region)
+    {
+        var spec = (region ?? "").Trim().ToLowerInvariant();
+        if (spec is "virtual" or "all" or "all monitors" or "allmonitors")
+        {
+            return SystemInformation.VirtualScreen;
+        }
+
+        var screens = Screen.AllScreens;
+        if (screens.Length == 0)
+        {
+            return Screen.PrimaryScreen?.Bounds ?? SystemInformation.VirtualScreen;
+        }
+
+        if (WindowTools.TryParseMonitorIndex(spec, out var index))
+        {
+            return index >= 1 && index <= screens.Length
+                ? screens[index - 1].Bounds
+                : (Screen.PrimaryScreen?.Bounds ?? screens[0].Bounds);
+        }
+
+        if (spec == "secondary")
+        {
+            foreach (var screen in screens)
+            {
+                if (!screen.Primary) return screen.Bounds;
+            }
+        }
+
+        return Screen.PrimaryScreen?.Bounds ?? screens[0].Bounds;
+    }
+
+    /// <summary>Maps normalized 0-1000 screenshot coordinates to screen pixels inside <paramref name="bounds"/>.</summary>
+    public static (int X, int Y) MapNormalizedToScreen(double x, double y, Rectangle bounds)
+    {
+        var px = bounds.Left + (int)Math.Round(Math.Clamp(x, 0, 1000) / 1000.0 * Math.Max(0, bounds.Width - 1));
+        var py = bounds.Top + (int)Math.Round(Math.Clamp(y, 0, 1000) / 1000.0 * Math.Max(0, bounds.Height - 1));
+        return (px, py);
+    }
+
+    private static string RegionLabel(string? region)
+    {
+        var spec = (region ?? "").Trim();
+        if (string.Equals(spec, "virtual", StringComparison.OrdinalIgnoreCase))
+        {
+            return "virtual (all monitors)";
+        }
+        if (WindowTools.TryParseMonitorIndex(spec, out var index) && index >= 1)
+        {
+            var screens = Screen.AllScreens;
+            var name = index <= screens.Length ? screens[index - 1].DeviceName : "";
+            return string.IsNullOrWhiteSpace(name) ? $"monitor {index}" : $"monitor {index} ({name})";
+        }
+        if (string.Equals(spec, "secondary", StringComparison.OrdinalIgnoreCase))
+        {
+            return "secondary monitor";
+        }
+        return "primary";
+    }
+
+    /// <summary>
+    /// A zoomed sub-rectangle of a monitor, in normalized 0-1000 coordinates over that
+    /// monitor (the same space the model uses for click_at/scroll_at). A cropped
+    /// screenshot shows only this rectangle, upscaled so small controls are readable;
+    /// clicks aimed from it map back inside the rectangle.
+    /// </summary>
+    public readonly record struct ScreenshotCrop(double X, double Y, double Width, double Height)
+    {
+        /// <summary>The crop as physical screen pixels inside <paramref name="regionBounds"/>.</summary>
+        public Rectangle ToBounds(Rectangle regionBounds)
+        {
+            if (regionBounds.Width <= 0 || regionBounds.Height <= 0) return regionBounds;
+            var x = Math.Clamp(X, 0, 999);
+            var y = Math.Clamp(Y, 0, 999);
+            var w = Math.Clamp(Width, 1, 1000 - x);
+            var h = Math.Clamp(Height, 1, 1000 - y);
+            var left = regionBounds.Left + (int)Math.Round(x / 1000.0 * Math.Max(0, regionBounds.Width - 1));
+            var top = regionBounds.Top + (int)Math.Round(y / 1000.0 * Math.Max(0, regionBounds.Height - 1));
+            var right = regionBounds.Left + (int)Math.Round((x + w) / 1000.0 * Math.Max(0, regionBounds.Width - 1));
+            var bottom = regionBounds.Top + (int)Math.Round((y + h) / 1000.0 * Math.Max(0, regionBounds.Height - 1));
+            var width = Math.Max(1, Math.Min(right - left, regionBounds.Right - left));
+            var height = Math.Max(1, Math.Min(bottom - top, regionBounds.Bottom - top));
+            return new Rectangle(left, top, width, height);
+        }
+
+        /// <summary>
+        /// Normalizes optional crop_* values (missing x/y default to 0, missing width/height
+        /// extend to the monitor's far edge). Returns false with an error message when any
+        /// supplied value is out of range or the crop would be unusably small.
+        /// </summary>
+        public static bool TryNormalize(double? x, double? y, double? width, double? height,
+            out ScreenshotCrop crop, out string error)
+        {
+            crop = default;
+            error = "";
+            if (x is null && y is null && width is null && height is null)
+            {
+                error = "no crop values were given.";
+                return false;
+            }
+            foreach (var (name, value) in new[] { ("crop_x", x), ("crop_y", y), ("crop_width", width), ("crop_height", height) })
+            {
+                if (value is { } v && (!double.IsFinite(v) || v < 0 || v > 1000))
+                {
+                    error = $"{name} must be between 0 and 1000.";
+                    return false;
+                }
+            }
+            var left = x ?? 0;
+            var top = y ?? 0;
+            var w = width ?? (1000 - left);
+            var h = height ?? (1000 - top);
+            if (w <= 0 || h <= 0)
+            {
+                error = "crop_width/crop_height must be positive (the crop would start at or past the far edge).";
+                return false;
+            }
+            w = Math.Min(w, 1000 - left);
+            h = Math.Min(h, 1000 - top);
+            if (w < 5 || h < 5)
+            {
+                error = "the crop is too small (at least 5x5 normalized units); widen crop_width/crop_height.";
+                return false;
+            }
+            crop = new ScreenshotCrop(left, top, w, h);
+            return true;
+        }
+    }
+
+    /// <summary>Physical bounds a screenshot/action view covers: the whole region, or its zoomed crop.</summary>
+    public static Rectangle GetViewBounds(string? region, ScreenshotCrop? crop)
+    {
+        var bounds = GetScreenBounds(region);
+        return crop?.ToBounds(bounds) ?? bounds;
+    }
+
+    /// <summary>Short label for a crop, for tool results/logs: "crop 750,100 250x120".</summary>
+    public static string DescribeCrop(ScreenshotCrop crop) =>
+        $"crop {crop.X:0},{crop.Y:0} {crop.Width:0}x{crop.Height:0}";
+
+    /// <summary>
+    /// Captures a screen region as a JPEG data URI for the model's vision. With a crop,
+    /// only that zoomed rectangle is captured (upscaled up to 4x, to at most 1280px on its
+    /// longest side); without one the full monitor is downscaled to fit 1280px as before.
+    /// </summary>
+    public static async Task<(string Text, string ImageDataUri, int Width, int Height, Rectangle ViewBounds, ScreenshotCrop? Crop)>
+        TakeScreenshotAsync(string? region, ScreenshotCrop? crop = null) =>
+        await Task.Run(() =>
+        {
+            var viewBounds = GetViewBounds(region, crop);
+            using var bitmap = new Bitmap(viewBounds.Width, viewBounds.Height);
+            using (var graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.CopyFromScreen(viewBounds.Left, viewBounds.Top, 0, 0, viewBounds.Size, CopyPixelOperation.SourceCopy);
+            }
+
+            Bitmap? resized = null;
+            var source = bitmap;
+            var maxDim = Math.Max(viewBounds.Width, viewBounds.Height);
+            double scale;
+            if (maxDim > MaxScreenshotDimension)
+            {
+                scale = (double)MaxScreenshotDimension / maxDim;
+            }
+            else if (crop is not null && maxDim > 0)
+            {
+                scale = Math.Min(4.0, (double)MaxScreenshotDimension / maxDim);
+            }
+            else
+            {
+                scale = 1.0;
+            }
+            if (Math.Abs(scale - 1.0) > 0.001)
+            {
+                resized = new Bitmap(
+                    Math.Max(1, (int)Math.Round(viewBounds.Width * scale)),
+                    Math.Max(1, (int)Math.Round(viewBounds.Height * scale)));
+                using var g = Graphics.FromImage(resized);
+                g.InterpolationMode = scale > 1.0
+                    ? System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic
+                    : System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                g.DrawImage(bitmap, 0, 0, resized.Width, resized.Height);
+                source = resized;
+            }
+
+            try
+            {
+                using var stream = new MemoryStream();
+                var encoder = ImageCodecInfo.GetImageEncoders().First(e => string.Equals(e.MimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase));
+                var parameters = new EncoderParameters(1);
+                parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 65L);
+                source.Save(stream, encoder, parameters);
+
+                var spec = string.IsNullOrWhiteSpace(region) ? "primary" : region.Trim();
+                string text;
+                if (crop is { } zoom)
+                {
+                    text = $"Zoomed screenshot of the {RegionLabel(region)} screen ({DescribeCrop(zoom)} normalized over that monitor, " +
+                           $"covering screen rect origin {viewBounds.Left},{viewBounds.Top} size {viewBounds.Width}x{viewBounds.Height} native pixels, shown at {source.Width}x{source.Height}). " +
+                           $"For click_at/scroll_at aimed from THIS zoomed image, pass region=\"{spec}\" together with the same crop_* values " +
+                           "(crop_x=" + $"{zoom.X:0}" + ", crop_y=" + $"{zoom.Y:0}" + ", crop_width=" + $"{zoom.Width:0}" + ", crop_height=" + $"{zoom.Height:0}" + ")" +
+                           " - or omit the crop_* values to aim inside this same zoom; coordinates are normalized 0-1000 across this zoomed image (0,0 top-left). " +
+                           "A full-monitor screenshot, wait or click result clears the zoom.";
+                }
+                else
+                {
+                    text = $"Screenshot of the {RegionLabel(region)} screen ({source.Width}x{source.Height} pixels, origin {viewBounds.Left},{viewBounds.Top}). " +
+                           $"For click_at/scroll_at aimed from this image, pass region=\"{spec}\" (or omit region to reuse this screenshot's region); coordinates are normalized 0-1000 across this image (0,0 top-left). " +
+                           "To read a small control (dropdown, bookmark label), take another screenshot with crop_x/crop_y/crop_width/crop_height. " +
+                           "This shows only this monitor: an app missing here is on another monitor, not necessarily behind other windows - check list_windows/display_info for which monitor it is on.";
+                }
+                return (text, "data:image/jpeg;base64," + Convert.ToBase64String(stream.ToArray()), source.Width, source.Height, viewBounds, crop);
+            }
+            finally
+            {
+                resized?.Dispose();
+            }
+        });
+
+    public static async Task<ToolResult> ClickAtAsync(double x, double y, string? button, bool doubleClick, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null)
+    {
+        if (double.IsNaN(x) || double.IsNaN(y) || x < 0 || x > 1000 || y < 0 || y > 1000)
+        {
+            return "Error: x and y must be numbers between 0 and 1000 (normalized screenshot coordinates).";
+        }
+
+        var bounds = GetViewBounds(region, crop);
+        var (px, py) = MapNormalizedToScreen(x, y, bounds);
+
+        var btn = (button ?? "").Trim().ToLowerInvariant();
+        if (btn.Length == 0) btn = "left";
+        var (down, up) = btn switch
+        {
+            "right" => (MouseRightDown, MouseRightUp),
+            "middle" => (MouseMiddleDown, MouseMiddleUp),
+            "left" => (MouseLeftDown, MouseLeftUp),
+            _ => (0u, 0u)
+        };
+        if (down == 0) return $"Error: unknown button '{button}' (use left, right or middle).";
+
+        // Foreground title before the click: a change afterwards means the click
+        // navigated (link/page load), which gets the longer navigation settle below.
+        var titleBefore = WindowTools.ForegroundTitle();
+
+        // Baseline frame before the click, so the settle poll below can tell the
+        // click's effect (a change, then stillness) from a screen that never moved.
+        ScreenFingerprint? baseline = null;
+        try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+        catch (OperationCanceledException) { throw; }
+        catch { /* settling just falls back to the timed poll */ }
+
+        // Brief input lock for the click burst only (see InputLock): physical
+        // mouse/keyboard input is swallowed for these few hundred ms so a stray
+        // movement cannot steal the click, then released immediately. The user
+        // keeps control for the rest of the task (thinking, screenshots, waits).
+        string result;
+        InputLock.Begin();
+        try
+        {
+            SetCursorPos(px, py);
+            var clicks = doubleClick ? 2 : 1;
+            result = "";
+            for (var i = 0; i < clicks; i++)
+            {
+                if (!Send(MouseInput(down), MouseInput(up)))
+                {
+                    return "Error: the click could not be sent (SendInput failed).";
+                }
+                if (i + 1 < clicks) await Task.Delay(120);
+            }
+
+            result = $"Clicked {btn} at screen ({px},{py}) [normalized {x:0},{y:0}] on the {RegionLabel(region)} screen" +
+                     (crop is { } zoom ? $" inside the zoomed view ({DescribeCrop(zoom)})." : ".");
+        }
+        finally
+        {
+            InputLock.End();
+        }
+
+        // Let the click's effect land (navigation, menus) and attach a screenshot of
+        // the settled screen, saving the model a separate wait + screenshot round.
+        // A click may navigate, so settle with the navigation-aware poll (full-monitor
+        // screenshot, which also clears any zoom the click was aimed from).
+        return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken, titleBefore, navigationPossible: true);
+    }
+
+    public static string TypeText(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return "Error: empty text.";
+        if (text.Length > 1000) return "Error: text is too long (1000 characters max per call).";
+
+        var inputs = new List<INPUT>();
+        foreach (var ch in text)
+        {
+            inputs.Add(UnicodeKeyInput(ch, keyUp: false));
+            inputs.Add(UnicodeKeyInput(ch, keyUp: true));
+        }
+
+        InputLock.Begin();
+        try
+        {
+            return Send(inputs.ToArray()) ? $"Typed {text.Length} characters." : "Error: typing failed (SendInput).";
+        }
+        finally
+        {
+            InputLock.End();
+        }
+    }
+
+    public static string KeyPress(string? keys)
+    {
+        if (!TryParseKeyCombo(keys, out var vks, out var error)) return error;
+
+        var inputs = new List<INPUT>();
+        foreach (var vk in vks) inputs.Add(VirtualKeyInput(vk, keyUp: false));
+        for (var i = vks.Count - 1; i >= 0; i--) inputs.Add(VirtualKeyInput(vks[i], keyUp: true));
+
+        InputLock.Begin();
+        try
+        {
+            return Send(inputs.ToArray()) ? $"Pressed {keys!.Trim()}." : "Error: key press failed (SendInput).";
+        }
+        finally
+        {
+            InputLock.End();
+        }
+    }
+
+    /// <summary>
+    /// Types text, then settles briefly and attaches a screenshot of the region the model
+    /// was last looking at, so a typo or wrong-field typing is visible in the same round
+    /// instead of costing a separate screenshot call. Typing itself is unchanged, except
+    /// that shortcut notation ("ctrl+l", "alt+Tab") is sent as a key combination: typing
+    /// it as literal characters left the field/page untouched while the model believed it
+    /// had focused something (a real log showed "ctrl+l" typed as text before every URL).
+    /// With <paramref name="submit"/> the typed text is submitted with Enter in the same
+    /// round and the result reports whether the page navigated/settled, so a search box or
+    /// address bar is verified without a separate key_press round (an unsubmitted query
+    /// looked like "no results" in a real log). A shortcut never gets that Enter (it would
+    /// combine with the shortcut) and the result says the submit was ignored.
+    /// </summary>
+    public static async Task<ToolResult> TypeTextAndObserveAsync(
+        string? text, string? region, CancellationToken cancellationToken = default, bool submit = false)
+    {
+        ScreenFingerprint? baseline = null;
+        try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+        catch (OperationCanceledException) { throw; }
+        catch { /* settle falls back to the timed poll */ }
+
+        var shortcut = (text ?? "").Trim();
+        if (IsShortcutNotation(shortcut))
+        {
+            var titleBefore = WindowTools.ForegroundTitle();
+            var pressed = KeyPress(shortcut);
+            if (pressed.StartsWith("Error:", StringComparison.Ordinal)) return pressed;
+            var shortcutText = pressed + $" (\"{shortcut}\" was sent as a key combination, not typed as text.)";
+            if (shortcut.ToLowerInvariant().Replace(" ", "").Replace("control", "ctrl", StringComparison.Ordinal) == "ctrl+l")
+            {
+                // Chrome/Edge/Firefox select the URL without visibly changing the page, so
+                // "changed=false" here is expected and does NOT mean the key was ignored.
+                shortcutText += " Ctrl+L focuses the browser address bar; its highlight may barely change the screen. " +
+                                "Type the URL/search text, then press Enter once (or use open_url) - this key press alone did not navigate.";
+            }
+            if (submit)
+            {
+                // Enter after a shortcut would press Enter on top of the combination (e.g.
+                // ctrl+enter), not submit a field: report the ignored submit instead.
+                shortcutText += " Note: submit=true was ignored because this is a keyboard shortcut - no Enter was pressed after it.";
+            }
+            return await SettleAndScreenshotAsync(
+                shortcutText, region, baseline, cancellationToken, titleBefore,
+                navigationPossible: IsNavigationKey(shortcut), reportNoChange: false);
+        }
+
+        if (submit)
+        {
+            // Type + Enter in one round: the address bar/search box is only submitted by
+            // Enter, and a round that stops after typing leaves the query unsubmitted.
+            var titleBefore = WindowTools.ForegroundTitle();
+            var typedAndSubmit = TypeText(text);
+            if (typedAndSubmit.StartsWith("Error:", StringComparison.Ordinal)) return typedAndSubmit;
+
+            // Read the focused field before submitting: a query that landed in the address
+            // bar is a web search, and a field that dropped the first characters ("Konosuba"
+            // -> "uba" in a real log) must not be submitted and read as "no results".
+            var typingCheck = await CheckBrowserTextAfterTypingAsync(text, cancellationToken);
+            if (typingCheck.BlockSubmit)
+            {
+                return await SettleAndScreenshotAsync(
+                    typedAndSubmit + " " + typingCheck.Note,
+                    region, baseline, cancellationToken, titleBefore, navigationPossible: false);
+            }
+
+            var enter = KeyPress("enter");
+            if (enter.StartsWith("Error:", StringComparison.Ordinal)) return enter;
+
+            return await SettleAndScreenshotAsync(
+                $"Typed {(text ?? "").Length} characters and pressed Enter to submit the field." +
+                (typingCheck.Note.Length > 0 ? " " + typingCheck.Note : "") +
+                " If the note says the screen did not change, the submit did not register: click the field once and retry (one submit per query).",
+                region, baseline, cancellationToken, titleBefore, navigationPossible: true);
+        }
+
+        var typed = TypeText(text);
+        if (typed.StartsWith("Error:", StringComparison.Ordinal)) return typed;
+
+        // A URL typed into the address bar or a page field is only text: the page does not
+        // navigate until Enter, and a click that missed the address bar types it into the
+        // page (a real log showed exactly that being read as "searched, no results").
+        var urlTip = (text ?? "").TrimStart().StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                     (text ?? "").TrimStart().StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            ? " Note: a URL typed as text only navigates after Enter; if this was meant to open a site, open_url is the reliable way (it opens the URL in the running browser and returns a screenshot of the loaded page). Verify from the screenshot that the URL landed in the address bar before pressing Enter once."
+            : "";
+
+        var typingNote = await CheckBrowserTextAfterTypingAsync(text, cancellationToken);
+        if (typingNote.Note.Length > 0) urlTip += " " + typingNote.Note;
+
+        // A few typed characters may stay under the change threshold, so this settle does
+        // not report "screen did not change" - the attached screenshot is the verification.
+        return await SettleAndScreenshotAsync(typed + urlTip, region, baseline, cancellationToken, reportNoChange: false);
+    }
+
+    /// <summary>True for explicit key notation like "ctrl+a", "ctrl+shift+t" or "alt+Tab" (not plain words).</summary>
+    internal static bool IsShortcutNotation(string text) =>
+        !string.IsNullOrWhiteSpace(text) &&
+        ShortcutNotationRegex.IsMatch(text) &&
+        TryParseKeyCombo(text, out _, out _);
+
+    // Named keys the parser knows (plus, minus, comma, play_pause, volume_up, ...) are
+    // also shortcut main keys, so "_" is allowed in the key part - otherwise "ctrl+plus"
+    // or "ctrl+volume_up" would be typed as literal text instead of pressed.
+    private static readonly Regex ShortcutNotationRegex = new(
+        @"^\s*(?:(?:ctrl|control|alt|shift|win|windows)\s*\+\s*)+[a-z0-9_]+\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Toggles the VIDEO PLAYER's own fullscreen (the 'f' shortcut YouTube and most web
+    /// players bind) instead of borderless-fullscreening the browser window, which leaves
+    /// the page layout - and any miniplayer - exactly as it was. Activates the named window
+    /// first when given, then verifies with a screenshot.
+    /// </summary>
+    public static async Task<ToolResult> VideoFullscreenAndObserveAsync(
+        string? window, string? region, CancellationToken cancellationToken = default)
+    {
+        var activation = "";
+        if (!string.IsNullOrWhiteSpace(window))
+        {
+            activation = WindowTools.ActivateWindow(window);
+            if (activation.StartsWith("Error", StringComparison.Ordinal))
+            {
+                return activation + " No fullscreen key was sent; call list_windows to find the window playing the video.";
+            }
+            if (activation.Contains("kept focus elsewhere", StringComparison.OrdinalIgnoreCase))
+            {
+                // Windows refused to hand focus to the player: the 'f' would land on whatever
+                // window is foreground instead (typing "f" into another app's field). A refusal
+                // must read as an error, not a successful (screen unchanged) fullscreen.
+                return "Error: " + activation +
+                       " No fullscreen key was sent; call list_windows to find the window playing the video.";
+            }
+
+            activation += " ";
+            try { await Task.Delay(150, cancellationToken); }
+            catch (OperationCanceledException) { throw; }
+        }
+
+        ScreenFingerprint? baseline = null;
+        try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+        catch (OperationCanceledException) { throw; }
+        catch { /* settle falls back to the timed poll */ }
+
+        var pressed = KeyPress("f");
+        if (pressed.StartsWith("Error:", StringComparison.Ordinal)) return pressed;
+
+        var text = activation +
+                   "Sent the player fullscreen key ('f') to toggle the video's own fullscreen" +
+                   (string.IsNullOrWhiteSpace(window) ? "" : $" in \"{window}\"") +
+                   ". If the screenshot does not show the video filling the screen - for example the player is still a small " +
+                   "floating/miniplayer window - open the video's own watch page again and retry, or click the player's fullscreen " +
+                   "button (usually at the bottom-right of the video).";
+        return await SettleAndScreenshotAsync(text, region, baseline, cancellationToken);
+    }
+
+    /// <summary>
+    /// Keys whose effect needs observing in the same round: submits, reloads, history
+    /// navigation and browser tab/address-bar keys (Enter, F5, Ctrl+R, Alt+Left/Right,
+    /// Ctrl+L/T/W, Ctrl+Shift+T, Ctrl+Tab) may navigate or change the page, so their
+    /// results carry a settled screenshot and a title-changed note.
+    /// </summary>
+    private static bool IsNavigationKey(string? keys)
+    {
+        var normalized = (keys ?? "").Trim().ToLowerInvariant().Replace(" ", "")
+            .Replace("control", "ctrl", StringComparison.Ordinal);
+        return normalized is "enter" or "return" or "f5" or "ctrl+r"
+            or "alt+left" or "alt+right" or "ctrl+l" or "ctrl+t" or "ctrl+w"
+            or "ctrl+shift+t" or "ctrl+tab" or "ctrl+shift+tab";
+    }
+
+    /// <summary>
+    /// Presses a key; for navigation keys (Enter, F5, Ctrl+R) it then settles (navigation-aware)
+    /// and attaches a screenshot of <paramref name="region"/>, so a search submit or reload is
+    /// verified from the result instead of a separate wait + screenshot round. Other keys
+    /// return immediately as before. Ctrl+L only focuses the address bar, so its settle does
+    /// not report "screen did not change" and says what to do next instead.
+    /// </summary>
+    public static async Task<ToolResult> PressKeyAndObserveAsync(string? keys, string? region, CancellationToken cancellationToken = default)
+    {
+        if (!IsNavigationKey(keys)) return KeyPress(keys);
+
+        var titleBefore = WindowTools.ForegroundTitle();
+        ScreenFingerprint? baseline = null;
+        try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+        catch (OperationCanceledException) { throw; }
+        catch { /* settle falls back to the timed poll */ }
+
+        var pressed = KeyPress(keys);
+        if (pressed.StartsWith("Error:", StringComparison.Ordinal)) return pressed;
+
+        var normalized = (keys ?? "").Trim().ToLowerInvariant()
+            .Replace(" ", "", StringComparison.Ordinal)
+            .Replace("control", "ctrl", StringComparison.Ordinal);
+        if (normalized == "ctrl+l")
+        {
+            // Chrome/Edge/Firefox select the URL without visibly changing the page, so
+            // "changed=false" here is expected and does NOT mean the key was ignored.
+            return await SettleAndScreenshotAsync(
+                pressed + " Ctrl+L focuses the browser address bar; its highlight may barely change the screen; " +
+                "type the query, then press Enter once or use open_url - this key press alone did not navigate.",
+                region, baseline, cancellationToken, titleBefore,
+                navigationPossible: true, reportNoChange: false);
+        }
+
+        return await SettleAndScreenshotAsync(pressed, region, baseline, cancellationToken, titleBefore, navigationPossible: true);
+    }
+
+    /// <summary>
+    /// Parses combos like "ctrl+l", "alt+Tab", "enter", "F5" into virtual-key codes.
+    /// Letters/digits/F-keys and named punctuation keys (plus, minus, comma, period,
+    /// slash, semicolon, backtick/grave) are supported; use type_text for other punctuation.
+    /// </summary>
+    public static bool TryParseKeyCombo(string? keys, out List<ushort> vks, out string error)
+    {
+        vks = new List<ushort>();
+        error = "";
+
+        if (string.IsNullOrWhiteSpace(keys))
+        {
+            error = "Error: empty key combination.";
+            return false;
+        }
+
+        var hasMainKey = false;
+        foreach (var rawPart in keys.Split('+'))
+        {
+            var part = rawPart.Trim().ToLowerInvariant();
+            if (part.Length == 0)
+            {
+                error = $"Error: empty part in key combination '{keys}'.";
+                return false;
+            }
+
+            ushort vk = part switch
+            {
+                "ctrl" or "control" => 0x11,
+                "alt" => 0x12,
+                "shift" => 0x10,
+                "win" or "windows" => 0x5B,
+                "enter" or "return" => 0x0D,
+                "escape" or "esc" => 0x1B,
+                "tab" => 0x09,
+                "space" => 0x20,
+                "backspace" => 0x08,
+                "delete" or "del" => 0x2E,
+                "insert" => 0x2D,
+                "home" => 0x24,
+                "end" => 0x23,
+                "pageup" => 0x21,
+                "pagedown" => 0x22,
+                "up" => 0x26,
+                "down" => 0x28,
+                "left" => 0x25,
+                "right" => 0x27,
+                "playpause" or "play_pause" or "play" or "pause" => 0xB3,
+                "nexttrack" or "next_track" or "next" => 0xB0,
+                "prevtrack" or "previous" or "prev" or "previous_track" => 0xB1,
+                "mediastop" or "stop" => 0xB2,
+                "volumedown" or "volume_down" => 0xAE,
+                "volumeup" or "volume_up" => 0xAF,
+                "volumemute" or "mute" => 0xAD,
+                // OEM punctuation, so combos like "ctrl+plus" (browser zoom) work.
+                "plus" => 0xBB,
+                "minus" => 0xBD,
+                "comma" => 0xBC,
+                "period" => 0xBE,
+                "slash" => 0xBF,
+                "semicolon" => 0xBA,
+                "backtick" or "grave" => 0xC0,
+                _ => 0
+            };
+
+            if (vk == 0 && part.Length == 2 && part[0] == 'f' && char.IsDigit(part[1]))
+            {
+                vk = (ushort)(0x70 + (part[1] - '1'));
+            }
+            else if (vk == 0 && part.Length == 3 && part[0] == 'f' && part[1] == '1' && char.IsDigit(part[2]))
+            {
+                vk = (ushort)(0x70 + 9 + (part[2] - '0'));
+            }
+            else if (vk == 0 && part.Length == 1 && char.IsLetterOrDigit(part[0]))
+            {
+                vk = (ushort)char.ToUpperInvariant(part[0]);
+            }
+            else if (vk == 0)
+            {
+                error = $"Error: unknown key '{rawPart.Trim()}' in '{keys}'. Use type_text for other punctuation.";
+                return false;
+            }
+
+            if (vk is not (0x11 or 0x12 or 0x10 or 0x5B)) hasMainKey = true;
+            vks.Add(vk);
+        }
+
+        if (!hasMainKey)
+        {
+            error = $"Error: '{keys}' has only modifiers; include a main key (e.g. ctrl+l).";
+            vks.Clear();
+            return false;
+        }
+
+        return true;
+    }
+
+    public static async Task<ToolResult> ScrollAtAsync(double x, double y, double deltaY, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null)
+    {
+        if (double.IsNaN(x) || double.IsNaN(y) || x < 0 || x > 1000 || y < 0 || y > 1000)
+        {
+            return "Error: x and y must be numbers between 0 and 1000 (normalized screenshot coordinates).";
+        }
+        if (double.IsNaN(deltaY) || deltaY == 0)
+        {
+            return "Error: delta_y must be a non-zero number of wheel clicks (positive = down).";
+        }
+
+        var steps = (int)Math.Clamp(Math.Round(deltaY), -50, 50);
+        var bounds = GetViewBounds(region, crop);
+        var (px, py) = MapNormalizedToScreen(x, y, bounds);
+
+        ScreenFingerprint? baseline = null;
+        try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+        catch (OperationCanceledException) { throw; }
+        catch { /* settling just falls back to the timed poll */ }
+
+        string result;
+        InputLock.Begin();
+        try
+        {
+            SetCursorPos(px, py);
+            // Positive delta = page down = wheel rotated away from the user (negative data).
+            var sent = Send(MouseInput(MouseWheel, unchecked((uint)(-steps * 120))));
+            if (!sent) return "Error: scrolling failed (SendInput).";
+
+            result = $"Scrolled {(steps > 0 ? "down" : "up")} {Math.Abs(steps)} wheel click(s) at screen ({px},{py}) [normalized {x:0},{y:0}]" +
+                     (crop is { } zoom ? $" inside the zoomed view ({DescribeCrop(zoom)})." : ".");
+        }
+        finally
+        {
+            InputLock.End();
+        }
+
+        return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken);
+    }
+
+    // Win32 input ----------------------------------------------------------
+
+    private const int InputMouse = 0;
+    private const int InputKeyboard = 1;
+
+    private const uint MouseLeftDown = 0x0002;
+    private const uint MouseLeftUp = 0x0004;
+    private const uint MouseRightDown = 0x0008;
+    private const uint MouseRightUp = 0x0010;
+    private const uint MouseMiddleDown = 0x0020;
+    private const uint MouseMiddleUp = 0x0040;
+    private const uint MouseWheel = 0x0800;
+
+    private const uint KeyEventFKeyUp = 0x0002;
+    private const uint KeyEventFUnicode = 0x0004;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInputData
+    {
+        public int Dx;
+        public int Dy;
+        public uint MouseData;
+        public uint DwFlags;
+        public uint Time;
+        public UIntPtr DwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KeyboardInputData
+    {
+        public ushort Vk;
+        public ushort Scan;
+        public uint Flags;
+        public uint Time;
+        public UIntPtr DwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public MouseInputData Mi;
+        [FieldOffset(0)] public KeyboardInputData Ki;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public int Type;
+        public InputUnion U;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetCursorPos(int x, int y);
+
+    private static INPUT MouseInput(uint flags, uint data = 0) => new()
+    {
+        Type = InputMouse,
+        U = new InputUnion { Mi = new MouseInputData { Dx = 0, Dy = 0, MouseData = data, DwFlags = flags, Time = 0, DwExtraInfo = UIntPtr.Zero } }
+    };
+
+    private static INPUT UnicodeKeyInput(char ch, bool keyUp) => new()
+    {
+        Type = InputKeyboard,
+        U = new InputUnion { Ki = new KeyboardInputData { Vk = 0, Scan = ch, Flags = KeyEventFUnicode | (keyUp ? KeyEventFKeyUp : 0), Time = 0, DwExtraInfo = UIntPtr.Zero } }
+    };
+
+    private static INPUT VirtualKeyInput(ushort vk, bool keyUp) => new()
+    {
+        Type = InputKeyboard,
+        U = new InputUnion { Ki = new KeyboardInputData { Vk = vk, Scan = 0, Flags = keyUp ? KeyEventFKeyUp : 0, Time = 0, DwExtraInfo = UIntPtr.Zero } }
+    };
+
+    private static bool Send(params INPUT[] inputs) =>
+        inputs.Length > 0 && SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>()) == inputs.Length;
+
+    private static int CountOccurrences(string text, string value)
+    {
+        var count = 0;
+        var index = 0;
+        while (true)
+        {
+            index = text.IndexOf(value, index, StringComparison.Ordinal);
+            if (index < 0) break;
+            count++;
+            index += value.Length;
+        }
+
+        return count;
+    }
+
+    // ---------------------------------------------------------------------
+
+    private static string ResolveFolder(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        }
+
+        return Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+    }
+
+    private static string ResolvePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return "";
+        return Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+    }
+
+    private static string FormatSize(long bytes)
+    {
+        string[] units = ["B", "KB", "MB", "GB", "TB"];
+        var value = (double)bytes;
+        var unit = 0;
+        while (value >= 1024 && unit < units.Length - 1)
+        {
+            value /= 1024;
+            unit++;
+        }
+
+        return $"{value:0.#} {units[unit]}";
+    }
+
+    private static string NativeFallbackInfo()
+    {
+        var lines = new List<string>
+        {
+            $"Operating system: {Environment.OSVersion} ({(Environment.Is64BitOperatingSystem ? "64-bit" : "32-bit")})",
+            $"Machine: {Environment.MachineName}",
+            $"User: {Environment.UserName}",
+            $"Logical processors: {Environment.ProcessorCount}",
+            $".NET runtime: {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}"
+        };
+
+        try
+        {
+            using var cpuKey = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                @"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
+            var name = cpuKey?.GetValue("ProcessorNameString") as string;
+            if (!string.IsNullOrWhiteSpace(name)) lines.Insert(1, $"CPU: {name.Trim()}");
+        }
+        catch
+        {
+            // Registry is best effort.
+        }
+
+        foreach (var drive in DriveInfo.GetDrives())
+        {
+            if (!drive.IsReady) continue;
+            lines.Add($"Drive {drive.Name}: {FormatSize(drive.TotalSize)} total, {FormatSize(drive.AvailableFreeSpace)} free ({drive.VolumeLabel})");
+        }
+
+        return string.Join("\n", lines);
+    }
+
+    private static async Task<string> RunPowerShellAsync(string script, CancellationToken cancellationToken)
+    {
+        // EncodedCommand avoids all command-line quoting issues with the script's quotes/newlines.
+        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            Arguments = $"-NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}",
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8
+        };
+
+        using var process = new Process { StartInfo = startInfo };
+        process.Start();
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+
+        var outputTask = process.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+        try
+        {
+            await process.WaitForExitAsync(timeoutCts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(entireProcessTree: true); } catch { }
+            throw;
+        }
+
+        if (!process.HasExited)
+        {
+            // WaitForExitAsync with timeout token above throws on timeout; this is just a safety net.
+            process.Kill(entireProcessTree: true);
+        }
+
+        var output = await outputTask;
+        return output.Trim();
+    }
+
+    private const string SystemInfoScript = """
+        $ErrorActionPreference = 'SilentlyContinue'
+        function GB($bytes) { if ($null -eq $bytes) { return '?' }; return [math]::Round($bytes / 1GB, 1) }
+        $os = Get-CimInstance Win32_OperatingSystem
+        $cs = Get-CimInstance Win32_ComputerSystem
+        $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+        $board = Get-CimInstance Win32_BaseBoard | Select-Object -First 1
+        $bios = Get-CimInstance Win32_BIOS | Select-Object -First 1
+        $gpus = Get-CimInstance Win32_VideoController
+        $memModules = Get-CimInstance Win32_PhysicalMemory
+        $diskDrives = Get-CimInstance Win32_DiskDrive
+        $uptime = (Get-Date) - $os.LastBootUpTime
+        "Operating system: $($os.Caption) $($os.Version) (build $($os.BuildNumber)), $($os.OSArchitecture)"
+        "Computer: $($cs.Manufacturer) $($cs.Model)"
+        "CPU: $($cpu.Name), $($cpu.NumberOfCores) cores, $($cpu.NumberOfLogicalProcessors) threads, max clock $($cpu.MaxClockSpeed) MHz"
+        $totalRam = ($memModules | Measure-Object -Property Capacity -Sum).Sum
+        if ($null -eq $totalRam -or $totalRam -eq 0) { $totalRam = $cs.TotalPhysicalMemory }
+        "RAM: $(GB $totalRam) GB total, $(GB ($os.FreePhysicalMemory * 1KB)) GB free"
+        foreach ($m in $memModules) { "  Module: $($m.Manufacturer) $($m.PartNumber), $(GB $m.Capacity) GB @ $($m.ConfiguredClockSpeed) MHz" }
+        "Motherboard: $($board.Manufacturer) $($board.Product)"
+        "BIOS: $($bios.Manufacturer) $($bios.SMBIOSBIOSVersion) ($($bios.ReleaseDate))"
+        foreach ($g in $gpus) { "GPU: $($g.Name), driver $($g.DriverVersion)" }
+        $nvsmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+        if ($nvsmi) {
+          $nv = & nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version --format=csv,noheader 2>$null
+          foreach ($line in $nv) { "NVIDIA GPU (nvidia-smi): $line" }
+        }
+        foreach ($d in $diskDrives) { "Disk: $($d.Model), $(GB $d.Size) GB ($($d.MediaType))" }
+        foreach ($drive in (Get-PSDrive -PSProvider FileSystem)) {
+          if ($null -ne $drive.Free) { "Drive $($drive.Name):\ $(GB ($drive.Used + $drive.Free)) GB total, $(GB $drive.Free) GB free" }
+        }
+        "Uptime: $($uptime.Days)d $($uptime.Hours)h $($uptime.Minutes)m"
+        "User: $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME"
+        """;
+
+    // One "Label|Value" line per spec; the GPU row prefers nvidia-smi (real VRAM).
+    // Values are kept short and plain for the PC Environment card: total RAM only
+    // (no per-module breakdown), no compute capability, comma separators only.
+    private const string KeySpecsScript = """
+        $ErrorActionPreference = 'SilentlyContinue'
+        function GB1($bytes) { if ($null -eq $bytes -or $bytes -eq 0) { return '?' }; return [math]::Round($bytes / 1GB, 1) }
+        $os = Get-CimInstance Win32_OperatingSystem
+        if ($os) { "OS|$($os.Caption) $($os.OSArchitecture)" }
+        $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+        if ($cpu) { "CPU|$(($cpu.Name.Trim() -replace '\s+', ' ')), $($cpu.NumberOfCores) Cores, $($cpu.NumberOfLogicalProcessors) Threads" }
+        $nvLines = @()
+        $nvsmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+        if ($nvsmi) { $nvLines = @(& nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null) }
+        if ($nvLines.Count -gt 0) {
+          foreach ($line in $nvLines) {
+            $p = $line -split ',' | ForEach-Object { $_.Trim() }
+            if ($p.Count -ge 2) {
+              $vram = ''
+              $mib = 0.0
+              if ([double]::TryParse($p[1], [ref]$mib)) { $vram = ", $([math]::Round($mib / 1024)) GB VRAM" }
+              "GPU|$($p[0])$vram"
+            }
+          }
+        } else {
+          foreach ($g in (Get-CimInstance Win32_VideoController)) {
+            $vram = ''
+            if ($g.AdapterRAM -and $g.AdapterRAM -lt 4GB) { $vram = ", $(GB1 $g.AdapterRAM) GB VRAM" }
+            "GPU|$($g.Name)$vram"
+          }
+        }
+        $mods = @(Get-CimInstance Win32_PhysicalMemory | Where-Object { $_.Capacity -gt 0 })
+        $totalRam = ($mods | Measure-Object -Property Capacity -Sum).Sum
+        if (-not $totalRam) { $totalRam = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory }
+        $memType = ''
+        $firstMod = $mods | Select-Object -First 1
+        if ($firstMod) {
+          $memType = switch ($firstMod.SMBIOSMemoryType) { 23 { ' DDR4' } 34 { ' DDR5' } 32 { ' LPDDR5' } 33 { ' LPDDR5X' } default { '' } }
+        }
+        if ($totalRam) { "RAM|$(GB1 $totalRam) GB$memType" }
+        """;
+}

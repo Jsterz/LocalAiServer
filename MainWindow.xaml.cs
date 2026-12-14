@@ -1,0 +1,2772 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Navigation;
+using System.Windows.Threading;
+using LocalAiServer.Models;
+using LocalAiServer.Services;
+using Microsoft.Win32;
+
+namespace LocalAiServer;
+
+public partial class MainWindow : Window
+{
+    private const int MaxLogLength = 200_000;
+    private const int MaxPendingLogLines = 10_000;
+
+    private readonly SettingsService _settingsService;
+    private readonly EngineServerManager _server;
+    private readonly ResourceStore _resources = new();
+    private readonly ChatController _chatController;
+    private readonly WebChatServer _webChat;
+    private readonly QuickChatWindow _quickChat;
+    private readonly StatusView _statusView;
+    private StatusView? _statusPopupView;
+    private StatusWindow? _statusWindow;
+    private GlobalHotkeyService? _hotkey;
+
+    private bool _forceClose;
+    private bool _trayHintShown;
+    private bool _suppressAutoLoad;
+    private int _refreshModelsGeneration;
+
+    private string? _lastLogKey;
+    private int _dupLogCount;
+
+    // Queued log lines, drained to the log boxes in one batch on a timer (see FlushPendingLog).
+    private readonly List<string> _pendingLog = [];
+    private readonly DispatcherTimer _logTimer;
+    private int _logChars;
+    private int _logBigChars;
+
+    private string _currentHotkey = HotkeyGesture.DefaultGesture;
+    private bool _capturingHotkey;
+
+    /// <summary>True while controls are being filled from saved settings; auto-save handlers ignore those changes.</summary>
+    private bool _loadingSettings;
+
+    /// <summary>True when at least one local AI engine (Basalt / llama.cpp / Ollama) is detected on this PC.</summary>
+    public bool HasEngineInstalled { get; private set; }
+
+    private bool _pcSpecsLoaded;
+    private bool _pcSpecsLoading;
+
+    /// <summary>Last PC specs read for About; also drives the context/token recommendations in Settings.</summary>
+    private List<(string Label, string Value)>? _cachedSpecs;
+    private bool _recLoadKicked;
+
+    /// <summary>Current content-panel width; computed by <see cref="UpdatePanelWidths"/>.</summary>
+    private double _sidePanelWidth = 560;
+
+    /// <summary>Fixed width of the menu sidebar when it is docked beside a content panel.</summary>
+    private const double MenuSidebarWidth = 322;
+
+    /// <summary>Room a content panel needs before the menu docks beside it instead of becoming a page.</summary>
+    private const double MinSideBySideContentWidth = 380;
+
+    /// <summary>Client width at which the menu and a content panel fit side by side.</summary>
+    private const double SideBySideMinWidth = MenuSidebarWidth + MinSideBySideContentWidth;
+
+    /// <summary>Client-area width: panels are arranged inside the window frame, so outer ActualWidth would offset them asymmetrically.</summary>
+    private double ClientWidth => RootGrid.ActualWidth > 0 ? RootGrid.ActualWidth : ActualWidth;
+
+    /// <summary>True when the menu and panels sit side by side (wide enough in either orientation).</summary>
+    private bool IsSideBySideLayout => ClientWidth >= SideBySideMinWidth;
+
+    private static readonly Regex LogTimestampRegex = new(@"^\d+(\.\d+){3}\s+[IEW]\s+", RegexOptions.Compiled);
+    private static readonly Regex SplitPartRegex = new(@"-(\d{5})-of-\d{5}\.gguf$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Brush DarkTextBrush = new SolidColorBrush(Color.FromRgb(0x11, 0x11, 0x11));
+
+    // Menu tab colours: neutral for Settings, blue for Status, purple for About (the
+    // About install cards use the same purple for their step numbers).
+    private static readonly Brush TabInactiveBrush = new SolidColorBrush(Color.FromRgb(0x1F, 0x1F, 0x1F));
+    private static readonly Brush TabSettingsBrush = new SolidColorBrush(Color.FromRgb(0x2F, 0x2F, 0x33));
+    private static readonly Brush TabSettingsBorderBrush = new SolidColorBrush(Color.FromRgb(0x5A, 0x5A, 0x62));
+    private static readonly Brush TabStatusBrush = new SolidColorBrush(Color.FromRgb(0x1B, 0x2A, 0x38));
+    private static readonly Brush TabStatusBorderBrush = new SolidColorBrush(Color.FromRgb(0x2F, 0x5F, 0x8F));
+    private static readonly Brush TabAboutBrush = new SolidColorBrush(Color.FromRgb(0x2B, 0x24, 0x3F));
+    private static readonly Brush TabAboutBorderBrush = new SolidColorBrush(Color.FromRgb(0x4B, 0x3F, 0x72));
+
+    private enum MenuPage { None, Settings, Status, About }
+
+    private MenuPage _activeMenuPage = MenuPage.None;
+
+    /// <summary>Tab waiting to expand once the currently open tab has contracted (tab switching).</summary>
+    private MenuPage _pendingMenuPage = MenuPage.None;
+    private bool _pendingScrollToInstall;
+
+    /// <summary>Drops a deferred tab show (superseded by a direct show, a tab ✕, or closing the menu).</summary>
+    private void CancelPendingPanelShow()
+    {
+        _pendingMenuPage = MenuPage.None;
+        _pendingScrollToInstall = false;
+    }
+
+    /// <summary>Expands the tab deferred by a tab switch, once the previous tab has fully contracted.</summary>
+    private void ShowPendingPanel()
+    {
+        var page = _pendingMenuPage;
+        var scrollToInstall = _pendingScrollToInstall;
+        CancelPendingPanelShow();
+        switch (page)
+        {
+            case MenuPage.Settings: ShowSettingsPanel(); break;
+            case MenuPage.Status: ShowStatusPanel(); break;
+            case MenuPage.About: ShowAboutPanel(scrollToInstall: scrollToInstall); break;
+        }
+    }
+
+    public MainWindow(SettingsService settingsService, EngineServerManager server)
+    {
+        InitializeComponent();
+
+        _logTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+        _logTimer.Tick += (_, _) => FlushPendingLog();
+
+        // Fit inside the work area on smaller/portrait screens: the default 1120x760
+        // would hang off the right/bottom edge of e.g. a 1080-wide portrait display.
+        var workArea = SystemParameters.WorkArea;
+        if (Width > workArea.Width) Width = workArea.Width;
+        if (Height > workArea.Height) Height = workArea.Height;
+
+        _settingsService = settingsService;
+        _server = server;
+
+        // The browser chat server calls this from background threads, so it must
+        // marshal the ModelCombo access to the UI thread (see GetModelNameForChat).
+        Func<string> modelNameForChat = GetModelNameForChat;
+
+        // One chat controller backs both the main ChatView and the quick-chat
+        // popup, so the two windows always mirror the same conversation.
+        _chatController = new ChatController(
+            settingsService,
+            server,
+            _resources,
+            modelNameForChat: modelNameForChat,
+            ownerProvider: () => _quickChat is { IsVisible: true } ? _quickChat : this,
+            log: AppendLog);
+        MainChatView.Controller = _chatController;
+        _chatController.PropertyChanged += ChatController_PropertyChanged;
+
+        // Browser chat on the LAN (page served while the app is open).
+        _webChat = new WebChatServer(
+            settingsProvider: () => _settingsService.Settings,
+            stateProvider: () => _server.State,
+            chatTargetProvider: () => ChatTargetResolver.Resolve(
+                _settingsService.Settings, _server.Port, GetModelNameForChat()),
+            resources: _resources,
+            log: AppendLog,
+            readOnlyToolExecutor: _chatController.ExecuteBrowserReadToolAsync);
+
+        _quickChat = new QuickChatWindow { Controller = _chatController };
+
+        _statusView = new StatusView(
+            settingsProvider: () => _settingsService.Settings,
+            server: _server,
+            webChat: _webChat,
+            chat: _chatController,
+            resources: _resources,
+            modelNameForChat: modelNameForChat);
+        _statusView.CloseRequested += () => { CancelPendingPanelShow(); HideStatusPanel(); };
+        _statusView.PopOutRequested += OpenStatusWindow;
+        StatusPanel.Child = _statusView;
+
+        AboutVersionText.Text = AppInfo.VersionText;
+        MenuVersionText.Text = AppInfo.VersionText;
+
+        SourceInitialized += (_, _) =>
+        {
+            WindowTheme.EnableDarkTitleBar(this);
+            _hotkey = new GlobalHotkeyService(new WindowInteropHelper(this).Handle, ToggleQuickChat);
+            var gesture = _settingsService.Settings.QuickChatHotkey;
+            if (!_hotkey.TryApply(gesture, out var error))
+            {
+                AppendLog($"[app] Quick chat hotkey {HotkeyGesture.DisplayFor(gesture)} unavailable: {error}");
+            }
+        };
+        Closed += (_, _) =>
+        {
+            _logTimer.Stop();
+            _statusWindow?.ForceClose();
+            _hotkey?.Dispose();
+            _webChat.Dispose();
+        };
+
+        // Clicking the chat area closes the menu panel (the ChatView moved out
+        // of this window, so subscribe to its bubbled event here).
+        MainChatView.PreviewMouseLeftButtonDown += ChatArea_PreviewMouseLeftButtonDown;
+
+        _server.StateChanged += (_, state) => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            UpdateServerUi();
+            UpdateWebChatServer();
+
+            // Index the Resources reference material (metadata only) whenever the server starts.
+            if (state == ServerState.Running)
+            {
+                _ = Task.Run(() => _resources.ReloadAsync(_settingsService.Settings.ResourcesFolder, AppendLog));
+            }
+
+            // The running Ollama server's store is authoritative (an adopted desktop
+            // server and a standalone serve can hold different models): refresh the
+            // model list from whichever server is actually serving.
+            if (state == ServerState.Running &&
+                _settingsService.Settings.EngineKindValue == EngineKind.Ollama)
+            {
+                _ = RefreshModelsAsync();
+            }
+        }));
+        _server.LogReceived += (_, line) => AppendLog(line);
+
+        SizeChanged += (_, _) => UpdatePanelWidths();
+
+        Loaded += MainWindow_Loaded;
+        Closing += MainWindow_Closing;
+        StateChanged += MainWindow_StateChanged;
+
+        UpdateAiSourceUi();
+        UpdateServerUi();
+    }
+
+    // ---------------------------------------------------------------------
+    // Window / tray plumbing
+    // ---------------------------------------------------------------------
+
+    private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    {
+        UpdatePanelWidths();
+        MainChatView.FocusInput();
+
+        // Model listing and the LAN listener used to run in the constructor, before
+        // Show(): an exception there left a window the app never showed. Run them here
+        // instead, behind the visible window, and let RefreshModelsAsync log failures.
+        await RefreshModelsAsync();
+        try
+        {
+            UpdateWebChatServer();
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] Could not start the browser chat server: " + ex.Message);
+        }
+
+        if (_settingsService.Settings.IsRemoteMode)
+        {
+            AppendLog($"[app] Remote mode: chatting with {_settingsService.Settings.RemoteProvider} ({(string.IsNullOrWhiteSpace(_settingsService.Settings.RemoteModel) ? "no model picked yet" : _settingsService.Settings.RemoteModel)}). No local server is started.");
+            return;
+        }
+
+        if (!HasEngineInstalled)
+        {
+            AppendLog("[app] No local AI engine found on this PC. Install Basalt, llama.cpp or Ollama (step-by-step instructions are in About in the ☰ menu), then press Re-check. Server and chat controls stay disabled until an engine is detected (or switch to Remote in Settings).");
+            return;
+        }
+
+        var settings = _settingsService.Settings;
+        var model = (ModelCombo.ItemsSource as IEnumerable<ModelItem>)?.FirstOrDefault(m =>
+            string.Equals(m.Path, settings.LastModelPath, StringComparison.OrdinalIgnoreCase));
+
+        if (model is not null)
+        {
+            _suppressAutoLoad = true;
+            try { ModelCombo.SelectedItem = model; }
+            finally { _suppressAutoLoad = false; }
+        }
+
+        AppendLog("[app] Local engine is not started automatically. Press Start in the header to load the model and launch the engine.");
+    }
+
+    private void MainWindow_Closing(object? sender, CancelEventArgs e)
+    {
+        if (_forceClose) return;
+        if (!_settingsService.Settings.MinimizeToTrayOnClose) return;
+
+        e.Cancel = true;
+        Hide();
+
+        if (!_trayHintShown)
+        {
+            _trayHintShown = true;
+            (System.Windows.Application.Current as App)?.Tray?
+                .ShowBalloon("Local AI Server", "Still running in the tray. Right-click the icon to exit.");
+        }
+    }
+
+    private void MainWindow_StateChanged(object? sender, EventArgs e)
+    {
+        if (WindowState == WindowState.Minimized)
+        {
+            Hide();
+        }
+    }
+
+    /// <summary>Restores the window from the tray.</summary>
+    public void ShowFromTray()
+    {
+        _quickChat.HideQuickChat();
+        Show();
+        WindowState = WindowState.Normal;
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+        MainChatView.FocusInput();
+        UpdateTaskTopmost();
+    }
+
+    /// <summary>
+    /// Toggles the quick-chat popup (tray single-click / global hotkey).
+    /// Only one chat window is ever visible: opening the popup sends the
+    /// main window back to the tray (and ShowFromTray hides the popup).
+    /// </summary>
+    public void ToggleQuickChat()
+    {
+        if (_quickChat.IsVisible)
+        {
+            _quickChat.HideQuickChat();
+            UpdateTaskTopmost();
+            return;
+        }
+
+        Hide();
+        _quickChat.ShowNearTray();
+        UpdateTaskTopmost();
+    }
+
+    public void HideQuickChat() => _quickChat.HideQuickChat();
+
+    /// <summary>Closes the window without the minimize-to-tray behaviour (used by tray Exit).</summary>
+    public void ForceClose()
+    {
+        _statusWindow?.ForceClose();
+        _quickChat.ForceClose();
+        _forceClose = true;
+        Close();
+    }
+
+    // ---------------------------------------------------------------------
+    // Server
+    // ---------------------------------------------------------------------
+
+    private async void ToggleServer_Click(object sender, RoutedEventArgs e)
+    {
+        if (_settingsService.Settings.IsRemoteMode) return;
+        if (_server.State is ServerState.Running or ServerState.Starting)
+        {
+            await StopServerAsync();
+        }
+        else
+        {
+            await StartServerAsync();
+        }
+    }
+
+    private void MenuBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (MenuPanel.Visibility == Visibility.Visible)
+        {
+            CloseMenuAndSettings();
+            return;
+        }
+
+        // Opening the menu also expands its first item (Settings) to the left, but only
+        // when there is room for the split layout. In a narrow window the menu itself is
+        // the page and a full-width Settings would cover it immediately.
+        MenuPanel.Visibility = Visibility.Visible;
+        if (IsSideBySideLayout)
+        {
+            ShowSettingsPanel();
+        }
+
+        UpdateMenuButtonState();
+        UpdateMenuTabStates();
+    }
+
+    private void CloseMenuAndSettings()
+    {
+        CancelPendingPanelShow();
+        MenuPanel.Visibility = Visibility.Collapsed;
+        _activeMenuPage = MenuPage.None;
+        HideSettingsPanel(animate: false);
+        HideAboutPanel(animate: false);
+        HideStatusPanel(animate: false);
+        UpdateMenuButtonState();
+        UpdateMenuTabStates();
+    }
+
+    /// <summary>The header menu button stays in place while the menu is open, shown bright/highlighted.</summary>
+    private void UpdateMenuButtonState()
+    {
+        var open = MenuPanel.Visibility == Visibility.Visible;
+        MenuBtn.Background = (Brush)FindResource(open ? "AccentBrush" : "CardHoverBrush");
+        MenuBtn.Foreground = open ? DarkTextBrush : (Brush)FindResource("TextBrush");
+        MenuBtn.FontWeight = open ? FontWeights.SemiBold : FontWeights.Normal;
+        MenuBtn.RenderTransform = null;
+    }
+
+    /// <summary>Highlights the menu tab whose page is currently open.</summary>
+    private void UpdateMenuTabStates()
+    {
+        ApplyMenuTabState(SettingsTab, _activeMenuPage == MenuPage.Settings,
+            TabSettingsBrush, TabSettingsBorderBrush);
+        ApplyMenuTabState(StatusTab, _activeMenuPage == MenuPage.Status,
+            TabStatusBrush, TabStatusBorderBrush);
+        ApplyMenuTabState(AboutTab, _activeMenuPage == MenuPage.About,
+            TabAboutBrush, TabAboutBorderBrush);
+    }
+
+    private void ApplyMenuTabState(Button tab, bool active, Brush activeBackground, Brush activeBorder)
+    {
+        tab.Background = active ? activeBackground : TabInactiveBrush;
+        tab.BorderBrush = active ? activeBorder : Brushes.Transparent;
+        tab.Foreground = (Brush)FindResource(active ? "TextBrush" : "LabelBrush");
+    }
+
+    private void MenuSettings_Click(object sender, RoutedEventArgs e)
+    {
+        // Tabs always select their page (never toggle it closed) so the menu keeps
+        // a visible active tab, like the reference layout.
+        ShowSettingsPanel();
+    }
+
+    /// <summary>✕ in the Settings tab header: back to the menu (which stays open underneath).</summary>
+    private void CloseSettings_Click(object sender, RoutedEventArgs e)
+    {
+        CancelPendingPanelShow();
+        HideSettingsPanel();
+    }
+
+    private void MenuStatus_Click(object sender, RoutedEventArgs e) => ShowStatusPanel();
+
+    private void MenuAbout_Click(object sender, RoutedEventArgs e) => ShowAboutPanel();
+
+    /// <summary>✕ in the About tab header: back to the menu (which stays open underneath).</summary>
+    private void CloseAbout_Click(object sender, RoutedEventArgs e)
+    {
+        CancelPendingPanelShow();
+        HideAboutPanel();
+    }
+
+    // Wheel over any card control (text box, combo box, ...) scrolls the page, so cards
+    // below the fold are always reachable; a scrollable text box keeps its own wheel first.
+    private void PageScrollViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (sender is ScrollViewer viewer) ResponsiveCardPanel.HandleMouseWheel(viewer, e);
+    }
+
+    private void ChatArea_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (MenuPanel.Visibility == Visibility.Visible)
+        {
+            CloseMenuAndSettings();
+        }
+    }
+
+    public Task StartServerFromTrayAsync() => StartServerAsync(silent: true);
+
+    public Task StopServerFromTrayAsync() => StopServerAsync();
+
+    private async Task StartServerAsync(bool silent = false)
+    {
+        if (_settingsService.Settings.IsRemoteMode)
+        {
+            AppendLog("[app] Remote mode is selected, so no local server is started. Switch back to Local engine in Settings → AI settings to use a local engine.");
+            return;
+        }
+
+        if (_server.State is ServerState.Running or ServerState.Starting) return;
+
+        if (!HasEngineInstalled)
+        {
+            AppendLog("[app] No local AI engine is installed on this PC, so the server cannot start. Install Basalt, llama.cpp or Ollama: see About in the ☰ menu.");
+            if (!silent) ShowAboutPanel(scrollToInstall: true);
+            return;
+        }
+
+        var settings = _settingsService.Settings;
+        var descriptor = EngineCatalog.Get(settings.EngineKindValue);
+
+        // Ollama can start without a pre-selected model (it adopts/launches a server and
+        // the model list then refreshes from that server); other engines need a model up front.
+        ModelItem? model = ModelCombo.SelectedItem as ModelItem;
+        if (model is null && descriptor.Kind != EngineKind.Ollama)
+        {
+            if (!silent)
+            {
+                MessageBox.Show(
+                    this,
+                    "Pick a model first. If the list is empty, drop .basalt files into your models folder or change the folder in Settings.",
+                    "No model selected",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+
+            return;
+        }
+
+        var engineExe = descriptor.FindExecutable(settings);
+
+        // For Ollama a missing exe is fine when a server is already running (adopted);
+        // the server manager reports the same message when it must launch but cannot.
+        if (engineExe is null && descriptor.Kind != EngineKind.Ollama)
+        {
+            var message =
+                $"{descriptor.DisplayName} was not found. Install it so its server command works on this machine " +
+                "(PATH or next to your models folder), then reopen this app.";
+            AppendLog("[app] " + message);
+            if (!silent)
+            {
+                MessageBox.Show(this, message, $"{descriptor.DisplayName} not found",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+
+            return;
+        }
+
+        try
+        {
+            AppendLog(model is null
+                ? $"[app] Starting {descriptor.DisplayName} ..."
+                : $"[app] Launching {Path.GetFileName(model.Path)} ...");
+            await _server.StartAsync(settings, model?.Path ?? "");
+
+            if (model is not null) settings.LastModelPath = model.Path;
+            if (!string.IsNullOrEmpty(_server.ResolvedExePath))
+            {
+                switch (descriptor.Kind)
+                {
+                    case EngineKind.Basalt:
+                        settings.BasaltExePath = _server.ResolvedExePath;
+                        break;
+                    case EngineKind.LlamaCpp:
+                        settings.LlamaExePath = _server.ResolvedExePath;
+                        break;
+                    case EngineKind.Ollama:
+                        settings.OllamaExePath = _server.ResolvedExePath;
+                        break;
+                }
+            }
+            _settingsService.Save();
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] " + ex.Message);
+            if (!silent)
+            {
+                MessageBox.Show(this, ex.Message, $"Could not start {descriptor.DisplayName}",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+        finally
+        {
+            UpdateServerUi();
+        }
+    }
+
+    private async Task StopServerAsync()
+    {
+        try
+        {
+            await _server.StopAsync();
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] " + ex.Message);
+        }
+        finally
+        {
+            UpdateServerUi();
+        }
+    }
+
+    /// <summary>
+    /// The port shown in Settings: the running engine's actual port when a server is
+    /// up (auto-detected, e.g. an adopted Ollama server on 11434), else the engine default.
+    /// </summary>
+    private int EffectivePort(AppSettings settings) =>
+        _server.State is ServerState.Running or ServerState.Starting && _server.Port > 0
+            ? _server.Port
+            : EngineCatalog.Get(settings.EngineKindValue).DefaultPort;
+
+    private void UpdateServerUi()
+    {
+        FlushLogSummary();
+
+        PortBox.Text = EffectivePort(_settingsService.Settings).ToString(CultureInfo.InvariantCulture);
+
+        var remoteSettings = _settingsService.Settings;
+        if (remoteSettings.IsRemoteMode)
+        {
+            PortBox.Text = "(remote)";
+            var reason = ChatTargetResolver.UnavailableReason(remoteSettings, localRunning: true);
+            var host = "";
+            try { host = new Uri(ChatTargetResolver.Resolve(remoteSettings, 0, "").BaseUrl).Host; } catch { /* keep empty */ }
+            StatusText.Text = reason is null ? "Remote API" : "Remote not ready";
+            StatusDot.Fill = (Brush)FindResource(reason is null ? "SuccessBrush" : "WarningBrush");
+            ServerDetailText.Text = reason ?? $"{remoteSettings.RemoteProvider} · {(host.Length > 0 ? host : "remote")} · {remoteSettings.RemoteModel}";
+            _chatController.Subtitle = reason is null
+                ? "Server ready to receive user message"
+                : "Remote mode is selected, but this profile is incomplete.";
+            ToggleBtn.Visibility = Visibility.Collapsed;
+            (System.Windows.Application.Current as App)?.Tray?.SetRemoteMode(true);
+            UpdateEngineSettingsLock();
+            return;
+        }
+
+        ToggleBtn.Visibility = Visibility.Visible;
+        (System.Windows.Application.Current as App)?.Tray?.SetRemoteMode(false);
+
+        if (!HasEngineInstalled)
+        {
+            StatusText.Text = "No AI engine found";
+            StatusDot.Fill = (Brush)FindResource("DangerBrush");
+            ServerDetailText.Text = "Install a local AI engine, see About in the ☰ menu";
+            _chatController.Subtitle = "No AI engine installed";
+            ToggleBtn.Content = "Start";
+            ToggleBtn.Style = (Style)FindResource("AccentButton");
+            ToggleBtn.IsEnabled = false;
+            UpdateEngineSettingsLock();
+            return;
+        }
+
+        var settings = _settingsService.Settings;
+
+        var state = _server.State;
+        StatusText.Text = state switch
+        {
+            ServerState.Running => "Running",
+            ServerState.Starting => "Starting…",
+            ServerState.Failed => "Error",
+            _ => "Stopped"
+        };
+
+        StatusDot.Fill = (Brush)FindResource(state switch
+        {
+            ServerState.Running => "SuccessBrush",
+            ServerState.Starting => "WarningBrush",
+            ServerState.Failed => "DangerBrush",
+            _ => "MutedBrush"
+        });
+
+        var modelName = ModelCombo.SelectedItem is ModelItem item
+            ? (settings.EngineKindValue == EngineKind.Ollama
+                ? item.Path
+                : Path.GetFileNameWithoutExtension(item.Path))
+            : "";
+
+        ServerDetailText.Text = state switch
+        {
+            ServerState.Running => $"{modelName} · http://127.0.0.1:{(_server.Port > 0 ? _server.Port : settings.Port)}",
+            ServerState.Starting => _server.LoadPercent is int pct
+                ? $"Loading model… {pct}%"
+                : (string.IsNullOrEmpty(modelName) ? "Loading model…" : $"Loading {modelName}…"),
+            ServerState.Failed => _server.LastError ?? "Server failed to start",
+            _ => string.IsNullOrEmpty(modelName) ? "No model selected" : modelName
+        };
+
+        // Same state messages as the chat hints and the browser chat page.
+        _chatController.Subtitle = state switch
+        {
+            ServerState.Running => "Server ready to receive user message",
+            ServerState.Starting => "Server starting, please wait...",
+            _ => "Begin service to start chatting."
+        };
+
+        var isUp = state is ServerState.Running or ServerState.Starting;
+        ToggleBtn.Content = isUp ? "Stop" : "Start";
+        ToggleBtn.Style = (Style)FindResource(isUp ? "BaseButton" : "AccentButton");
+        UpdateEngineSettingsLock();
+    }
+
+    // ---------------------------------------------------------------------
+    // Browser chat (LAN page served while the app is open; chat needs the engine)
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// Model name for chat requests. Safe to call from any thread: the browser chat
+    /// server asks from socket-handler threads, and ModelCombo (a DispatcherObject)
+    /// throws when touched off the UI thread.
+    /// </summary>
+    private string GetModelNameForChat()
+    {
+        string Compute()
+        {
+            var currentSettings = _settingsService.Settings;
+            if (currentSettings.IsRemoteMode)
+            {
+                return string.IsNullOrWhiteSpace(currentSettings.RemoteModel) ? "local" : currentSettings.RemoteModel;
+            }
+            return ModelCombo.SelectedItem is ModelItem selectedModel
+                ? EngineCatalog.Get(currentSettings.EngineKindValue).ModelNameForChat(selectedModel.Path)
+                : "local";
+        }
+
+        return ModelCombo.Dispatcher.CheckAccess() ? Compute() : ModelCombo.Dispatcher.Invoke(Compute);
+    }
+
+    /// <summary>
+    /// Keeps the browser page served whenever browser chat is enabled (the page itself
+    /// shows the shared state messages and refuses chat while the AI server is
+    /// stopped/starting, then reconnects automatically once the server starts again).
+    /// </summary>
+    private void UpdateWebChatServer()
+    {
+        var settings = _settingsService.Settings;
+        if (settings.WebChatEnabled)
+        {
+            if (!_webChat.TryStart(settings.WebChatPort, out var error))
+            {
+                AppendLog("[app] " + error);
+            }
+        }
+        else
+        {
+            _webChat.Stop();
+        }
+
+        UpdateWebChatUi();
+    }
+
+    private void UpdateWebChatUi()
+    {
+        var url = _webChat.IsRunning ? _webChat.Url : null;
+        if (url is null)
+        {
+            WebChatText.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        WebChatText.Text = "Network chat: " + url;
+        WebChatText.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>
+    /// One-time elevated helper: adds a Windows Firewall inbound rule for the browser-chat
+    /// port on Domain/Private networks, restricted to the local subnet. Needed because
+    /// Windows Firewall blocks unsolicited inbound connections to a newly listening app
+    /// by default (which is why the page works on this PC but not from other devices).
+    /// </summary>
+    private void AllowFirewall_Click(object sender, RoutedEventArgs e)
+    {
+        var port = _settingsService.Settings.WebChatPort;
+        var command =
+            "Get-NetFirewallRule -DisplayName 'LocalAiServer Browser Chat' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; " +
+            $"New-NetFirewallRule -DisplayName 'LocalAiServer Browser Chat' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -RemoteAddress LocalSubnet -Profile Domain,Private | Out-Null";
+
+        try
+        {
+            StartElevatedPowerShell(command);
+            AppendLog($"[app] Requested a Windows Firewall rule for network chat port {port} (approve the admin prompt). " +
+                      "Other devices on this network should then reach the browser chat page.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] Could not request the firewall rule: " + ex.Message +
+                      " (if you cancelled the admin prompt, run again or add the rule manually).");
+        }
+    }
+
+    /// <summary>Starts an elevated (UAC) PowerShell running <paramref name="command"/>; throws if the user cancels the admin prompt.</summary>
+    private static void StartElevatedPowerShell(string command)
+    {
+        var startInfo = new ProcessStartInfo("powershell")
+        {
+            UseShellExecute = true,
+            Verb = "runas" // triggers the UAC admin prompt
+        };
+        startInfo.ArgumentList.Add("-NoProfile");
+        startInfo.ArgumentList.Add("-ExecutionPolicy");
+        startInfo.ArgumentList.Add("Bypass");
+        startInfo.ArgumentList.Add("-Command");
+        startInfo.ArgumentList.Add(command);
+        Process.Start(startInfo);
+    }
+
+    /// <summary>
+    /// Best-effort removal of every Windows Firewall permission granted to this
+    /// app: the named browser-chat rule added by <see cref="AllowFirewall_Click"/>
+    /// and the program rules Windows itself created for LocalAiServer.exe when
+    /// the user allowed the app through its firewall prompt (one per profile,
+    /// easily a pile over time). Runs elevated like the add helper; the caller
+    /// logs the outcome. Matching by program leaf name also catches rules left
+    /// behind by an older exe location (Debug vs Release builds).
+    /// </summary>
+    private void RemoveAppFirewallRulesElevated()
+    {
+        var exe = Environment.ProcessPath ?? "";
+        var exeLiteral = "'" + exe.Replace("'", "''") + "'";
+        var command =
+            "Get-NetFirewallRule -DisplayName 'LocalAiServer Browser Chat','Local AI Server' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; " +
+            "Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | " +
+            $"Where-Object {{ $_.Program -eq {exeLiteral} -or $_.Program -like '*\\LocalAiServer.exe' }} | " +
+            "Get-NetFirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue";
+
+        StartElevatedPowerShell(command);
+    }
+
+    private void WebChatText_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        var url = _webChat.Url;
+        if (url is null) return;
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"[app] Could not open {url}: {ex.Message}");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Models / settings
+    // ---------------------------------------------------------------------
+
+    private async Task RefreshModelsAsync()
+    {
+        try
+        {
+            var generation = ++_refreshModelsGeneration;
+            UpdateEngineAvailabilityUi();
+            UpdateServerUi();
+
+            var remoteSettings = _settingsService.Settings;
+            if (remoteSettings.IsRemoteMode)
+            {
+                var remoteItems = (remoteSettings.RemoteModelCache ?? new List<string>())
+                    .Where(m => !string.IsNullOrWhiteSpace(m))
+                    .Select(m => new ModelItem { Path = m, Display = m })
+                    .ToList();
+                if (!string.IsNullOrWhiteSpace(remoteSettings.RemoteModel) &&
+                    !remoteItems.Any(i => string.Equals(i.Path, remoteSettings.RemoteModel, StringComparison.OrdinalIgnoreCase)))
+                {
+                    remoteItems.Insert(0, new ModelItem { Path = remoteSettings.RemoteModel, Display = remoteSettings.RemoteModel });
+                }
+
+                ModelCombo.ItemsSource = remoteItems;
+                var remoteSelected = remoteItems.FirstOrDefault(i =>
+                    string.Equals(i.Path, remoteSettings.RemoteModel, StringComparison.OrdinalIgnoreCase));
+                _suppressAutoLoad = true;
+                try { ModelCombo.SelectedItem = remoteSelected; }
+                finally { _suppressAutoLoad = false; }
+
+                NoModelsHint.Text = "No remote models cached yet. Open Settings → AI settings, check the API key, and press Refresh (or type a model id manually).";
+                NoModelsHintBorder.Visibility = remoteItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+                UpdateModelPlaceholder();
+                UpdateServerUi();
+                return;
+            }
+
+            var settings = _settingsService.Settings;
+            var descriptor = EngineCatalog.Get(settings.EngineKindValue);
+            var items = new List<ModelItem>();
+
+            if (descriptor.Kind == EngineKind.Ollama)
+            {
+                NoModelsHint.Text = "No Ollama models found. Pull one first, e.g. run: ollama pull llama3.1";
+                var exe = descriptor.FindExecutable(settings);
+                var ollamaModels = await EngineCatalog.ListOllamaModelsAsync(exe, settings.Port);
+                if (generation != _refreshModelsGeneration) return;
+                foreach (var (name, size) in ollamaModels)
+                {
+                    items.Add(new ModelItem
+                    {
+                        Path = name,
+                        Display = string.IsNullOrEmpty(size) ? name : $"{name}  ({size})"
+                    });
+                }
+            }
+            else
+            {
+                NoModelsHint.Text = descriptor.Kind == EngineKind.LlamaCpp
+                    ? "No .gguf models found. Drop GGUF model files into the models folder or change the folder in Settings."
+                    : "No .basalt models found. Drop Basalt model files (.basalt) into the models folder or change the folder in Settings.";
+
+                if (Directory.Exists(settings.ModelsFolder))
+                {
+                    try
+                    {
+                        foreach (var file in EnumerateModelFiles(settings.ModelsFolder, descriptor.ModelExtension))
+                        {
+                            var name = Path.GetFileName(file);
+
+                            if (descriptor.Kind == EngineKind.LlamaCpp)
+                            {
+                                if (name.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase)) continue;
+
+                                var splitPart = SplitPartRegex.Match(name);
+                                if (splitPart.Success && splitPart.Groups[1].Value != "00001") continue;
+                            }
+
+                            long size = 0;
+                            try { size = new FileInfo(file).Length; } catch { /* ignore */ }
+
+                            items.Add(new ModelItem
+                            {
+                                Path = file,
+                                Display = $"{name}  ({FormatSize(size)})"
+                            });
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AppendLog("[app] Model scan failed: " + ex.Message);
+                    }
+                }
+            }
+
+            items = items
+                .OrderBy(i => i.Display, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            ModelCombo.ItemsSource = items;
+
+            var selected = items.FirstOrDefault(i =>
+                               string.Equals(i.Path, settings.LastModelPath, StringComparison.OrdinalIgnoreCase))
+                           ?? (items.Count == 1 ? items[0] : null);
+
+            _suppressAutoLoad = true;
+            try
+            {
+                ModelCombo.SelectedItem = selected;
+            }
+            finally
+            {
+                _suppressAutoLoad = false;
+            }
+
+            NoModelsHintBorder.Visibility = items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            UpdateModelPlaceholder();
+
+            UpdateServerUi();
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] Could not refresh the model list: " + ex.Message);
+        }
+    }
+
+    private void ModelCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        UpdateModelPlaceholder();
+
+        if (ModelCombo.SelectedItem is not ModelItem item) return;
+
+        var settings = _settingsService.Settings;
+
+        if (settings.IsRemoteMode)
+        {
+            settings.RemoteModel = item.Path;
+            settings.RemoteModelCache ??= new List<string>();
+            if (!settings.RemoteModelCache.Contains(item.Path)) settings.RemoteModelCache.Add(item.Path);
+            _settingsService.Save();
+            LoadSettingsIntoPanel();
+            UpdateServerUi();
+            _chatController.RefreshAvailability();
+            return;
+        }
+
+        var modelChanged = !string.Equals(settings.LastModelPath, item.Path, StringComparison.OrdinalIgnoreCase);
+
+        settings.LastModelPath = item.Path;
+        _settingsService.Save();
+        UpdateServerUi();
+
+        // Picking another model while the server is up loads it right away - no terminal needed.
+        if (!_suppressAutoLoad && modelChanged && _server.State is ServerState.Running or ServerState.Starting)
+        {
+            _ = ReloadModelAsync(item.Path);
+        }
+    }
+
+    private async Task ReloadModelAsync(string modelPath)
+    {
+        AppendLog($"[app] Loading {Path.GetFileName(modelPath)} ...");
+        await StopServerAsync();
+        await StartServerAsync(silent: true);
+    }
+
+    private void UpdateModelPlaceholder()
+    {
+        ModelPlaceholder.Visibility = ModelCombo.SelectedItem is null && ModelCombo.Items.Count > 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    /// <summary>Lists .basalt model files under the models folder, skipping engine internals like .venv.</summary>
+    private static IEnumerable<string> EnumerateModelFiles(string root, string extension)
+    {
+        var pending = new Stack<string>();
+        pending.Push(root);
+
+        while (pending.Count > 0)
+        {
+            var dir = pending.Pop();
+            string[] files;
+            string[] subdirs;
+            try
+            {
+                files = Directory.GetFiles(dir, "*." + extension);
+                subdirs = Directory.GetDirectories(dir);
+            }
+            catch
+            {
+                continue;
+            }
+
+            foreach (var file in files)
+            {
+                yield return file;
+            }
+
+            foreach (var subdir in subdirs)
+            {
+                var name = Path.GetFileName(subdir);
+                if (name.Equals(".venv", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("__pycache__", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals(".git", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                pending.Push(subdir);
+            }
+        }
+    }
+
+    private void RefreshModels_Click(object sender, RoutedEventArgs e)
+    {
+        if (_settingsService.Settings.IsRemoteMode)
+        {
+            _ = RefreshRemoteModelsAsync(testOnly: false);
+            return;
+        }
+        _ = RefreshModelsAsync();
+    }
+
+    private void OpenModelsFolder_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var folder = _settingsService.Settings.ModelsFolder;
+            if (string.IsNullOrWhiteSpace(folder)) return;
+
+            Directory.CreateDirectory(folder);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = folder,
+                UseShellExecute = true
+            });
+        }
+        catch (Exception ex)
+        {
+            _chatController.AddSystemMessage("Could not open the models folder: " + ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Layout modes. When the window is wide enough the menu keeps its fixed sidebar width
+    /// and a content panel fills the space to its left, in portrait as well as landscape
+    /// (the example's 866×1113 portrait window uses exactly this). Narrower windows fall
+    /// back to full-width pages so the content stays readable, with the tab-header ✕ returning to the menu.
+    /// </summary>
+    private void UpdatePanelWidths()
+    {
+        var clientWidth = ClientWidth;
+        if (clientWidth <= 0) return;
+
+        var sideBySide = IsSideBySideLayout;
+        MenuPanel.Width = sideBySide ? MenuSidebarWidth : clientWidth;
+
+        if (sideBySide)
+        {
+            // Fill everything left of the menu instead of a fixed 560px overlay,
+            // so wide windows never leave a strip of the chat visible behind the page.
+            _sidePanelWidth = Math.Max(0, clientWidth - MenuPanel.Width);
+            var menuOffset = new Thickness(0, 0, MenuPanel.Width, 0);
+            SettingsPanel.Margin = menuOffset;
+            AboutPanel.Margin = menuOffset;
+            StatusPanel.Margin = menuOffset;
+        }
+        else
+        {
+            _sidePanelWidth = clientWidth;
+            SettingsPanel.Margin = new Thickness(0);
+            AboutPanel.Margin = new Thickness(0);
+            StatusPanel.Margin = new Thickness(0);
+        }
+
+        SettingsPanel.Width = _sidePanelWidth;
+        AboutPanel.Width = _sidePanelWidth;
+        StatusPanel.Width = _sidePanelWidth;
+    }
+
+    private void ShowSettingsPanel()
+    {
+        // Switching tabs: contract the currently open tab first, then expand this
+        // one once it has finished (ShowPendingPanel). In narrow/full-width layout
+        // the open tab covers the menu, so tab clicks cannot happen here -- the
+        // tab ✕ contract + tab click expand sequence is already sequential there.
+        if (_activeMenuPage == MenuPage.About)
+        {
+            _pendingMenuPage = MenuPage.Settings;
+            HideAboutPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
+        if (_activeMenuPage == MenuPage.Status)
+        {
+            _pendingMenuPage = MenuPage.Settings;
+            HideStatusPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
+        CancelPendingPanelShow();
+
+        HideAboutPanel(animate: false);
+        HideStatusPanel(animate: false);
+        LoadSettingsIntoPanel();
+
+        _activeMenuPage = MenuPage.Settings;
+        UpdatePanelWidths();
+
+        // Opens anchored to the menu's left edge and expands leftwards.
+        MenuPanel.Visibility = Visibility.Visible;
+        SettingsPanel.Visibility = Visibility.Visible;
+        var showAnimation = new DoubleAnimation(0, _sidePanelWidth, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+        };
+        // Detach on completion: a held animation value would mask later Width
+        // assignments, so the panel would stay frozen at its open-time width.
+        showAnimation.Completed += (_, _) =>
+        {
+            SettingsPanel.BeginAnimation(WidthProperty, null);
+            SettingsPanel.Width = _sidePanelWidth;
+        };
+        SettingsPanel.BeginAnimation(WidthProperty, showAnimation);
+        UpdateMenuButtonState();
+        UpdateMenuTabStates();
+    }
+
+    private void HideSettingsPanel(bool animate = true, Action? onHidden = null)
+    {
+        // Leaving the panel mid-capture must not leave the hotkey suspended.
+        if (_capturingHotkey)
+        {
+            _capturingHotkey = false;
+            _hotkey?.Resume();
+        }
+
+        if (_activeMenuPage == MenuPage.Settings)
+        {
+            _activeMenuPage = MenuPage.None;
+            UpdateMenuTabStates();
+        }
+
+        if (SettingsPanel.Visibility != Visibility.Visible)
+        {
+            onHidden?.Invoke();
+            return;
+        }
+
+        if (!animate)
+        {
+            SettingsPanel.BeginAnimation(WidthProperty, null);
+            SettingsPanel.Width = _sidePanelWidth;
+            SettingsPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var animation = new DoubleAnimation(SettingsPanel.ActualWidth, 0, TimeSpan.FromMilliseconds(150))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+        };
+        animation.Completed += (_, _) =>
+        {
+            SettingsPanel.Visibility = Visibility.Collapsed;
+            SettingsPanel.BeginAnimation(WidthProperty, null);
+            SettingsPanel.Width = _sidePanelWidth;
+            onHidden?.Invoke();
+        };
+        SettingsPanel.BeginAnimation(WidthProperty, animation);
+    }
+
+    private void ShowAboutPanel(bool scrollToInstall = false)
+    {
+        // Switching tabs: contract the currently open tab first (see ShowSettingsPanel).
+        if (_activeMenuPage == MenuPage.Settings)
+        {
+            _pendingMenuPage = MenuPage.About;
+            _pendingScrollToInstall = scrollToInstall;
+            HideSettingsPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
+        if (_activeMenuPage == MenuPage.Status)
+        {
+            _pendingMenuPage = MenuPage.About;
+            _pendingScrollToInstall = scrollToInstall;
+            HideStatusPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
+        CancelPendingPanelShow();
+
+        HideSettingsPanel(animate: false);
+        HideStatusPanel(animate: false);
+
+        _activeMenuPage = MenuPage.About;
+        UpdatePanelWidths();
+
+        // Opens anchored to the menu's left edge and expands leftwards, like Settings.
+        MenuPanel.Visibility = Visibility.Visible;
+        AboutPanel.Visibility = Visibility.Visible;
+        var showAnimation = new DoubleAnimation(0, _sidePanelWidth, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+        };
+        // Detach on completion: a held animation value would mask later Width
+        // assignments, so the panel would stay frozen at its open-time width.
+        showAnimation.Completed += (_, _) =>
+        {
+            AboutPanel.BeginAnimation(WidthProperty, null);
+            AboutPanel.Width = _sidePanelWidth;
+        };
+        AboutPanel.BeginAnimation(WidthProperty, showAnimation);
+        UpdateMenuButtonState();
+        UpdateMenuTabStates();
+
+        if (scrollToInstall)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => InstallGuideHeading.BringIntoView()));
+        }
+
+    }
+
+    private async Task LoadPcSpecsAsync()
+    {
+        if (_pcSpecsLoading) return;
+        _pcSpecsLoading = true;
+        ForEachStatusView(view => view.SetPcSpecsLoading());
+
+        try
+        {
+            var specs = await PcTools.KeySpecsAsync(_settingsService.Settings.ModelsFolder);
+            _cachedSpecs = specs;
+
+            ForEachStatusView(view => view.ShowPcSpecs(specs));
+            _pcSpecsLoaded = true;
+        }
+        catch (Exception ex)
+        {
+            ForEachStatusView(view => view.SetPcSpecsError(ex.Message));
+        }
+        finally
+        {
+            _pcSpecsLoading = false;
+            UpdateRecommendationLabels();
+        }
+    }
+
+    /// <summary>
+    /// Shows PC-based recommended values in the Max context / Max tokens labels and
+    /// warns (red) when the current setting exceeds what this PC can comfortably run.
+    /// Specs come from the cached Status-page CIM reading; if none is cached yet, a
+    /// one-time background read is kicked off and the labels update when it lands.
+    /// </summary>
+    private void UpdateRecommendationLabels()
+    {
+        var settings = _settingsService.Settings;
+
+        if (_cachedSpecs is null)
+        {
+            ContextLabel.Text = "Max context";
+            MaxTokensLabel.Text = "Max tokens (-1 = as much as fits)";
+            ContextRecommendationText.Text = "Checking PC…";
+            MaxTokensRecommendationText.Text = "Checking PC…";
+            ContextRecommendationText.Foreground = (Brush)FindResource("MutedBrush");
+            MaxTokensRecommendationText.Foreground = (Brush)FindResource("MutedBrush");
+            if (!_recLoadKicked && !_pcSpecsLoaded && !_pcSpecsLoading)
+            {
+                _recLoadKicked = true;
+                _ = LoadPcSpecsAsync();
+            }
+            return;
+        }
+
+        var (recommendedContext, recommendedTokens, basis) = RecommendContextTokens(_cachedSpecs);
+
+        ContextLabel.Text = $"Max context (recommended ≤ {recommendedContext:N0})";
+        var contextOver = settings.ContextSize > recommendedContext;
+        ContextRecommendationText.Text = contextOver
+            ? $"⚠ Too high for this PC ({basis}), use ≤ {recommendedContext:N0}."
+            : "";
+        ContextRecommendationText.Foreground = (Brush)FindResource(contextOver ? "DangerBrush" : "MutedBrush");
+
+        MaxTokensLabel.Text = $"Max tokens (upper bound; recommended ≤ {recommendedTokens:N0})";
+        var tokensOver = settings.MaxTokens > recommendedTokens;
+        MaxTokensRecommendationText.Text = settings.MaxTokens < 0
+            ? $"Replies use all the room left; recommended ≤ {recommendedTokens:N0}."
+            : tokensOver
+                ? $"⚠ Too high for this PC ({basis}), use ≤ {recommendedTokens:N0}."
+                : "";
+        MaxTokensRecommendationText.Foreground = (Brush)FindResource(
+            settings.MaxTokens < 0 ? "WarningBrush" : tokensOver ? "DangerBrush" : "MutedBrush");
+    }
+
+    /// <summary>
+    /// Heuristic fit tiers from system RAM + discrete VRAM: larger models/KV cache need
+    /// headroom, so weak PCs get a much smaller context (and output cap) recommendation.
+    /// </summary>
+    private static (int Context, int Tokens, string Basis) RecommendContextTokens(
+        List<(string Label, string Value)> specs)
+    {
+        double ramGb = 0;
+        double vramGb = 0;
+        var hasGpu = false;
+
+        foreach (var (label, value) in specs)
+        {
+            if (string.Equals(label, "RAM", StringComparison.OrdinalIgnoreCase) &&
+                TryParseGb(value, requireVramLabel: false, out var ram))
+            {
+                ramGb = ram;
+            }
+            else if (string.Equals(label, "GPU", StringComparison.OrdinalIgnoreCase))
+            {
+                hasGpu = true;
+                if (TryParseGb(value, requireVramLabel: true, out var vram) && vram > vramGb)
+                {
+                    vramGb = vram;
+                }
+            }
+        }
+
+        var effectiveGb = vramGb + ramGb * 0.5;
+        var (context, tokens) = effectiveGb >= 24 ? (32768, 16384)
+            : effectiveGb >= 12 ? (16384, 8192)
+            : effectiveGb >= 6 ? (8192, 4096)
+            : (4096, 2048);
+
+        var basis = ramGb > 0 ? $"{ramGb:0.#} GB RAM" : "RAM unknown";
+        basis += vramGb > 0
+            ? $", {vramGb:0.#} GB VRAM"
+            : hasGpu ? ", integrated GPU (shared RAM)" : ", no GPU detected";
+        return (context, tokens, basis);
+    }
+
+    private static bool TryParseGb(string text, bool requireVramLabel, out double gb)
+    {
+        gb = 0;
+        var pattern = requireVramLabel
+            ? @"([\d]+(?:[.,][\d]+)?)\s*GB\s*VRAM"
+            : @"([\d]+(?:[.,][\d]+)?)\s*GB";
+        var match = Regex.Match(text ?? "", pattern, RegexOptions.IgnoreCase);
+        if (!match.Success) return false;
+        var raw = match.Groups[1].Value;
+        return double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out gb) ||
+               double.TryParse(raw.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out gb);
+    }
+
+    private void HideAboutPanel(bool animate = true, Action? onHidden = null)
+    {
+        if (_activeMenuPage == MenuPage.About)
+        {
+            _activeMenuPage = MenuPage.None;
+            UpdateMenuTabStates();
+        }
+
+        if (AboutPanel.Visibility != Visibility.Visible)
+        {
+            onHidden?.Invoke();
+            return;
+        }
+
+        if (!animate)
+        {
+            AboutPanel.BeginAnimation(WidthProperty, null);
+            AboutPanel.Width = _sidePanelWidth;
+            AboutPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var animation = new DoubleAnimation(AboutPanel.ActualWidth, 0, TimeSpan.FromMilliseconds(150))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+        };
+        animation.Completed += (_, _) =>
+        {
+            AboutPanel.Visibility = Visibility.Collapsed;
+            AboutPanel.BeginAnimation(WidthProperty, null);
+            AboutPanel.Width = _sidePanelWidth;
+            onHidden?.Invoke();
+        };
+        AboutPanel.BeginAnimation(WidthProperty, animation);
+    }
+
+    private void ShowStatusPanel()
+    {
+        // Switching tabs: contract the currently open tab first (see ShowSettingsPanel).
+        if (_activeMenuPage == MenuPage.Settings)
+        {
+            _pendingMenuPage = MenuPage.Status;
+            HideSettingsPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
+        if (_activeMenuPage == MenuPage.About)
+        {
+            _pendingMenuPage = MenuPage.Status;
+            HideAboutPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
+        CancelPendingPanelShow();
+
+        HideSettingsPanel(animate: false);
+        HideAboutPanel(animate: false);
+
+        _activeMenuPage = MenuPage.Status;
+        UpdatePanelWidths();
+
+        // Opens anchored to the menu's left edge and expands leftwards, like Settings.
+        MenuPanel.Visibility = Visibility.Visible;
+        StatusPanel.Visibility = Visibility.Visible;
+        var showAnimation = new DoubleAnimation(0, _sidePanelWidth, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+        };
+        showAnimation.Completed += (_, _) =>
+        {
+            StatusPanel.BeginAnimation(WidthProperty, null);
+            StatusPanel.Width = _sidePanelWidth;
+        };
+        StatusPanel.BeginAnimation(WidthProperty, showAnimation);
+        UpdateMenuButtonState();
+        UpdateMenuTabStates();
+        _statusView.SetActive(true);
+
+        // PC specs (shown in Status → PC ENVIRONMENT) are read once per run, then cached.
+        if (!_pcSpecsLoaded && !_pcSpecsLoading) _ = LoadPcSpecsAsync();
+    }
+
+    private void HideStatusPanel(bool animate = true, Action? onHidden = null)
+    {
+        if (_activeMenuPage == MenuPage.Status)
+        {
+            _activeMenuPage = MenuPage.None;
+            UpdateMenuTabStates();
+        }
+
+        if (StatusPanel.Visibility != Visibility.Visible)
+        {
+            onHidden?.Invoke();
+            return;
+        }
+        _statusView.SetActive(false);
+
+        if (!animate)
+        {
+            StatusPanel.BeginAnimation(WidthProperty, null);
+            StatusPanel.Width = _sidePanelWidth;
+            StatusPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var animation = new DoubleAnimation(StatusPanel.ActualWidth, 0, TimeSpan.FromMilliseconds(150))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+        };
+        animation.Completed += (_, _) =>
+        {
+            StatusPanel.Visibility = Visibility.Collapsed;
+            StatusPanel.BeginAnimation(WidthProperty, null);
+            StatusPanel.Width = _sidePanelWidth;
+            onHidden?.Invoke();
+        };
+        StatusPanel.BeginAnimation(WidthProperty, animation);
+    }
+
+    /// <summary>Applies an action to the docked Status panel and, once created, the pop-out's Status view.</summary>
+    private void ForEachStatusView(Action<StatusView> action)
+    {
+        action(_statusView);
+        if (_statusPopupView is not null) action(_statusPopupView);
+    }
+
+    /// <summary>
+    /// Opens (or reactivates) the Status pop-out window: a second live
+    /// StatusView with the server log beneath it (always-on-top only while its
+    /// checkbox is ticked). Opening it closes the main window's
+    /// menu (and the docked Status panel) behind it; both views are fed the same PC
+    /// specs and log text.
+    /// </summary>
+    private void OpenStatusWindow()
+    {
+        if (_statusWindow is null)
+        {
+            var popupView = new StatusView(
+                settingsProvider: () => _settingsService.Settings,
+                server: _server,
+                webChat: _webChat,
+                chat: _chatController,
+                resources: _resources,
+                modelNameForChat: GetModelNameForChat);
+            _statusPopupView = popupView;
+            // The pop-out window has its own title bar + Close header; hide the panel's
+            // original "Status / Pop out / X" heading row inside it.
+            popupView.ShowHeader = false;
+            popupView.CloseRequested += () => _statusWindow?.HideStatus();
+            popupView.PopOutRequested += OpenStatusWindow;
+            if (_cachedSpecs is not null) popupView.ShowPcSpecs(_cachedSpecs);
+            else if (_pcSpecsLoading) popupView.SetPcSpecsLoading();
+
+            _statusWindow = new StatusWindow(popupView);
+        }
+
+        // Drain queued lines first, then seed from the main log (the pop-out only
+        // receives live batches while visible, so re-seeding avoids gaps/dupes).
+        FlushPendingLog();
+        _statusWindow.SetLogText(LogBox.Text);
+
+        // Popping out takes over from the docked panel: close the main window's menu
+        // (and with it the docked Status panel) behind the pop-out.
+        CloseMenuAndSettings();
+        _statusWindow.ShowStatus();
+
+        if (!_pcSpecsLoaded && !_pcSpecsLoading) _ = LoadPcSpecsAsync();
+    }
+
+    private void OpenInstallGuide_Click(object sender, RoutedEventArgs e) => ShowAboutPanel(scrollToInstall: true);
+
+    /// <summary>
+    /// Re-runs engine detection (after the user installs an engine while the app is open),
+    /// persists any newly found paths, switches to an installed engine when the selected
+    /// one is missing, then refreshes the model list and the enabled/disabled state.
+    /// </summary>
+    private void RecheckEngines_Click(object sender, RoutedEventArgs e)
+    {
+        var settings = _settingsService.Settings;
+        var detected = EngineCatalog.Detect(settings);
+
+        if (detected.Count > 0 &&
+            (!Enum.TryParse<EngineKind>(settings.EngineKind, out var selected) || !detected.Contains(selected)))
+        {
+            settings.EngineKind = detected[0].ToString();
+        }
+
+        _settingsService.Save();
+
+        UpdateEngineAvailabilityUi(detected);
+        _ = RefreshModelsAsync();
+        LoadSettingsIntoPanel();
+        UpdateServerUi();
+
+        AppendLog(HasEngineInstalled
+            ? "[app] Local AI engine found: " + string.Join(", ", detected.Select(k => EngineCatalog.Get(k).DisplayName)) + ". Server controls are now enabled."
+            : "[app] Still no local AI engine found. Install Basalt, llama.cpp or Ollama (see About), then press Re-check again.");
+    }
+
+    /// <summary>
+    /// Detects installed engines and reflects the result in the UI: with no engine
+    /// found, the warning banner shows and every server/chat control is disabled.
+    /// The ☰ menu, the About/Settings panels and the banner's buttons stay enabled
+    /// so the user can read the install steps and recover without restarting.
+    /// </summary>
+    private void UpdateEngineAvailabilityUi(List<EngineKind>? detected = null)
+    {
+        var settings = _settingsService.Settings;
+        detected ??= EngineCatalog.Detect(settings);
+        HasEngineInstalled = detected.Count > 0;
+        // Remote mode chats without any local engine, so the no-engine guard stands down.
+        var missing = !HasEngineInstalled && !settings.IsRemoteMode;
+
+        NoEngineBanner.Visibility = missing ? Visibility.Visible : Visibility.Collapsed;
+
+        ToggleBtn.IsEnabled = !missing;
+        ModelCombo.IsEnabled = !missing;
+        // Managing the model folder and reading/exporting the log works without an engine
+        // (and is exactly what you need while installing one), so these stay available.
+        RefreshModelsBtn.IsEnabled = true;
+        OpenModelsFolderBtn.IsEnabled = true;
+        ExportLogBtn.IsEnabled = true;
+        ExpandLogBtn.IsEnabled = true;
+
+        MainChatView.NoEngineInstalled = missing;
+        _quickChat.NoEngineInstalled = missing;
+
+        var tray = (System.Windows.Application.Current as App)?.Tray;
+        tray?.SetEngineAvailable(!missing);
+        tray?.SetRemoteMode(settings.IsRemoteMode);
+    }
+
+    private void ExternalLink_RequestNavigate(object sender, RequestNavigateEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] Could not open " + e.Uri.AbsoluteUri + ": " + ex.Message);
+        }
+
+        e.Handled = true;
+    }
+
+    /// <summary>Copies a PowerShell command (the hyperlink's Tag) to the clipboard; link keywords open downloads instead.</summary>
+    private void CopyCommand_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Hyperlink { Tag: string command } || string.IsNullOrWhiteSpace(command)) return;
+
+        try
+        {
+            Clipboard.SetText(command);
+            AppendLog($"[app] Copied to clipboard: {command}");
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] Could not copy command: " + ex.Message);
+        }
+    }
+
+    private void LoadSettingsIntoPanel()
+    {
+        // Filling the controls fires change events; the auto-save handlers must ignore them.
+        _loadingSettings = true;
+
+        var settings = _settingsService.Settings;
+
+        EngineCombo.Items.Clear();
+        var detected = EngineCatalog.Detect(settings);
+        foreach (var kind in new[] { EngineKind.Basalt, EngineKind.LlamaCpp, EngineKind.Ollama })
+        {
+            var label = EngineCatalog.Get(kind).DisplayName + (detected.Contains(kind) ? "" : " (not found)");
+            EngineCombo.Items.Add(label);
+        }
+        EngineCombo.SelectedIndex = (int)settings.EngineKindValue;
+
+        ModelsFolderBox.Text = SettingsService.DisplayPath(settings.ModelsFolder);
+        ResourcesFolderBox.Text = SettingsService.DisplayPath(settings.ResourcesFolder);
+        PortBox.Text = EffectivePort(settings).ToString(CultureInfo.InvariantCulture);
+        ContextBox.Text = settings.ContextSize.ToString(CultureInfo.InvariantCulture);
+        TempBox.Text = settings.Temperature.ToString(CultureInfo.CurrentCulture);
+        MaxTokensBox.Text = settings.MaxTokens.ToString(CultureInfo.InvariantCulture);
+        AgentTimeLimitBox.Text = settings.AgentTaskTimeLimitSeconds.ToString(CultureInfo.InvariantCulture);
+        SystemPromptBox.Text = settings.SystemPrompt;
+
+        RunAtStartupCheck.IsChecked = settings.RunAtStartup;
+        MinimizeToTrayCheck.IsChecked = settings.MinimizeToTrayOnClose;
+        OnlineModeCheck.IsChecked = settings.OnlineMode;
+        KeepOnTopDuringTaskCheck.IsChecked = settings.KeepWindowOnTopDuringTask;
+        BypassConfirmationsCheck.IsChecked = settings.BypassToolConfirmations;
+        WebChatEnabledCheck.IsChecked = settings.WebChatEnabled;
+        WebChatHttpsCheck.IsChecked = settings.WebChatUseHttps;
+        AllowBrowserPcReadCheck.IsChecked = settings.AllowBrowserPcRead;
+        WebChatPortBox.Text = settings.WebChatPort.ToString(CultureInfo.InvariantCulture);
+
+        _capturingHotkey = false;
+        _currentHotkey = settings.QuickChatHotkey ?? "";
+        UpdateHotkeyButtonText();
+
+        // --- AI source / remote profile ---
+        if (AiSourceCombo.Items.Count == 0)
+        {
+            AiSourceCombo.Items.Add("Local engine");
+            AiSourceCombo.Items.Add("Remote API");
+        }
+        AiSourceCombo.SelectedIndex = settings.IsRemoteMode ? 1 : 0;
+
+        if (RemoteProviderCombo.Items.Count == 0)
+        {
+            foreach (var preset in RemoteProviderCatalog.Presets) RemoteProviderCombo.Items.Add(preset.Name);
+        }
+        var providerIndex = RemoteProviderCatalog.Presets
+            .ToList()
+            .FindIndex(p => string.Equals(p.Name, settings.RemoteProvider, StringComparison.OrdinalIgnoreCase));
+        RemoteProviderCombo.SelectedIndex = providerIndex >= 0 ? providerIndex : 0;
+
+        RemoteBaseUrlBox.Text = settings.RemoteBaseUrl ?? "";
+        var plainKey = RemoteApiKeyProtector.Unprotect(settings.RemoteApiKeyProtected);
+        RemoteApiKeyBox.Password = plainKey;
+        RemoteApiKeyTextBox.Text = plainKey;
+        RemoteShowKeyCheck.IsChecked = false;
+        RemoteApiKeyTextBox.Visibility = Visibility.Collapsed;
+        RemoteApiKeyBox.Visibility = Visibility.Visible;
+
+        PopulateRemoteModelCombo(settings.RemoteModelCache, settings.RemoteModel);
+        RemoteStatusText.Text = settings.IsRemoteMode
+            ? "Remote mode is on."
+            : "Press Refresh for models, or type one.";
+
+        _loadingSettings = false;
+        UpdateAiSourceUi();
+        UpdateRecommendationLabels();
+    }
+
+    /// <summary>
+    /// Shows/hides the remote profile. The local server settings are merged into the
+    /// AI SOURCE section: in Local mode the AI engine, models folder, port, max
+    /// context, temperature and max tokens show; in Remote mode they hide (the
+    /// Resources folder and System Operation settings apply in both modes).
+    /// </summary>
+    private void UpdateAiSourceUi()
+    {
+        var remote = _settingsService.Settings.IsRemoteMode;
+        RemotePanel.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
+        ToggleBtn.Visibility = remote ? Visibility.Collapsed : Visibility.Visible;
+        var localVisibility = remote ? Visibility.Collapsed : Visibility.Visible;
+        EngineLabel.Visibility = localVisibility;
+        EngineCombo.Visibility = localVisibility;
+        ModelsFolderLabel.Visibility = localVisibility;
+        ModelsFolderGrid.Visibility = localVisibility;
+        ModelSectionPanel.Visibility = localVisibility;
+        ServerSectionHint.Visibility = localVisibility;
+        PortLabel.Visibility = localVisibility;
+        PortBox.Visibility = localVisibility;
+        ContextLabel.Visibility = localVisibility;
+        ContextBox.Visibility = localVisibility;
+        ContextRecommendationText.Visibility = localVisibility;
+        TempLabel.Visibility = localVisibility;
+        TempBox.Visibility = localVisibility;
+        MaxTokensLabel.Visibility = localVisibility;
+        MaxTokensBox.Visibility = localVisibility;
+        MaxTokensRecommendationText.Visibility = localVisibility;
+        // The Resources folder reloads immediately (no restart) and is used in both
+        // modes, so it stays editable even in Remote mode / while the server runs.
+        ResourcesFolderBox.IsEnabled = true;
+        ResourcesBrowseBtn.IsEnabled = true;
+        PortBox.IsEnabled = !remote;
+        UpdateEngineSettingsLock();
+        _chatController.RefreshAvailability();
+        (System.Windows.Application.Current as App)?.Tray?.SetRemoteMode(remote);
+    }
+
+    /// <summary>
+    /// While the local server is running (or starting), AI-engine-related settings are
+    /// locked, engine, AI source (switching would stop the server), models folder and
+    /// max context (a launch-time parameter). They re-enable when the server stops.
+    /// Per-request settings (temperature, max tokens, agent limit, system prompt) and
+    /// the Resources folder (reloads immediately) stay editable.
+    /// </summary>
+    private void UpdateEngineSettingsLock()
+    {
+        var remote = _settingsService.Settings.IsRemoteMode;
+        var locked = !remote && _server.State is ServerState.Running or ServerState.Starting;
+
+        EngineCombo.IsEnabled = !remote && !locked;
+        AiSourceCombo.IsEnabled = !locked;
+        ModelsFolderBox.IsEnabled = !remote && !locked;
+        ModelsBrowseBtn.IsEnabled = !remote && !locked;
+        ContextBox.IsEnabled = !locked;
+
+        EngineCombo.ToolTip = locked ? "Stop the server to change the AI engine." : null;
+        ContextBox.ToolTip = locked ? "Max context is set when the server starts: stop the server to change it." : null;
+    }
+
+    private void PopulateRemoteModelCombo(List<string>? models, string? selectedModel)
+    {
+        RemoteModelCombo.Items.Clear();
+        if (models is not null)
+        {
+            foreach (var model in models)
+            {
+                if (!string.IsNullOrWhiteSpace(model)) RemoteModelCombo.Items.Add(model);
+            }
+        }
+        // Editable combo: Text shows the current value even when it is not in the fetched list.
+        RemoteModelCombo.Text = selectedModel ?? "";
+    }
+
+    private void UpdateHotkeyButtonText()
+    {
+        if (_capturingHotkey)
+        {
+            QuickChatHotkeyBtn.Content = new TextBlock
+            {
+                Text = "Press a key combination… (Esc cancels)",
+                FontSize = 12.5,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            return;
+        }
+
+        QuickChatHotkeyBtn.Content = BuildHotkeyKeycaps(HotkeyGesture.DisplayFor(_currentHotkey));
+    }
+
+    /// <summary>Renders a gesture like Ctrl+Win+Tab as separate key caps.</summary>
+    private UIElement BuildHotkeyKeycaps(string gesture)
+    {
+        var panel = new StackPanel { Orientation = Orientation.Horizontal };
+
+        if (string.IsNullOrWhiteSpace(gesture))
+        {
+            panel.Children.Add(new TextBlock
+            {
+                Text = "Not set",
+                FontSize = 12,
+                Foreground = (Brush)FindResource("MutedBrush"),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            return panel;
+        }
+
+        foreach (var raw in gesture.Split('+', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var text = raw.Trim();
+            if (text.Length == 0) continue;
+
+            panel.Children.Add(new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(0x33, 0x33, 0x33)),
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0x46, 0x46, 0x46)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(9, 3, 9, 3),
+                Margin = new Thickness(0, 0, 5, 0),
+                Child = new TextBlock
+                {
+                    Text = text,
+                    FontSize = 11.5,
+                    Foreground = (Brush)FindResource("TextBrush"),
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            });
+        }
+
+        return panel;
+    }
+
+    private void QuickChatHotkeyBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _capturingHotkey = true;
+        // Suspend the registered hotkey so the pressed combination reaches
+        // this button instead of toggling the popup globally.
+        _hotkey?.Suspend();
+        UpdateHotkeyButtonText();
+        QuickChatHotkeyBtn.Focus();
+    }
+
+    private void ClearQuickChatHotkey_Click(object sender, RoutedEventArgs e)
+    {
+        _capturingHotkey = false;
+        ApplyQuickChatHotkey("");
+    }
+
+    /// <summary>
+    /// Applies a hotkey change immediately (settings auto-save). If the new
+    /// combination cannot be registered, the old one is restored by the
+    /// service, the button reverts to it, and false is returned.
+    /// </summary>
+    private bool ApplyQuickChatHotkey(string gesture)
+    {
+        var settings = _settingsService.Settings;
+        var previous = settings.QuickChatHotkey ?? "";
+
+        if (!string.Equals(gesture, previous, StringComparison.OrdinalIgnoreCase))
+        {
+            if (_hotkey is not null && !_hotkey.TryApply(gesture, out var error))
+            {
+                ShowSettingsError(error);
+                _currentHotkey = previous;
+                UpdateHotkeyButtonText();
+                return false;
+            }
+
+            settings.QuickChatHotkey = gesture;
+            _settingsService.Save();
+        }
+
+        _currentHotkey = gesture;
+        UpdateHotkeyButtonText();
+        AppendLog($"[app] Quick chat hotkey: {HotkeyGesture.DisplayFor(gesture)}");
+        return true;
+    }
+
+    private void QuickChatHotkeyBtn_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (!_capturingHotkey) return;
+        e.Handled = true;
+
+        if (e.Key == Key.Escape)
+        {
+            _capturingHotkey = false;
+            _hotkey?.Resume();
+            _currentHotkey = _settingsService.Settings.QuickChatHotkey ?? "";
+            UpdateHotkeyButtonText();
+            return;
+        }
+
+        // Ignore modifier-only presses; wait for the actual key.
+        if (e.Key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift
+            or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin or Key.System)
+        {
+            return;
+        }
+
+        var modifiers = Keyboard.Modifiers;
+        if (!HotkeyGesture.HasRequiredModifier(modifiers))
+        {
+            QuickChatHotkeyBtn.Content = "Needs Ctrl, Alt or Win + a key, try again…";
+            return;
+        }
+
+        _capturingHotkey = false;
+        // Applies immediately; the service replaces the suspended registration.
+        ApplyQuickChatHotkey(HotkeyGesture.Format(modifiers, e.Key));
+    }
+
+    private void BrowseModelsFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Select the models folder"
+        };
+
+        var modelsInitial = SettingsService.ResolveRuntimePath(ModelsFolderBox.Text);
+        if (Directory.Exists(modelsInitial)) dialog.InitialDirectory = modelsInitial;
+        if (dialog.ShowDialog(this) != true) return;
+
+        ModelsFolderBox.Text = SettingsService.DisplayPath(dialog.FolderName);
+        ApplyModelsFolder(dialog.FolderName);
+    }
+
+    private void BrowseResourcesFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Select the resources folder"
+        };
+
+        var resourcesInitial = SettingsService.ResolveRuntimePath(ResourcesFolderBox.Text);
+        if (Directory.Exists(resourcesInitial)) dialog.InitialDirectory = resourcesInitial;
+        if (dialog.ShowDialog(this) != true) return;
+
+        ResourcesFolderBox.Text = SettingsService.DisplayPath(dialog.FolderName);
+        ApplyResourcesFolder(dialog.FolderName);
+    }
+
+    // ---------------------------------------------------------------------
+    // Settings auto-save: every control applies its change immediately.
+    // Numeric boxes apply as soon as the text parses; invalid text is left
+    // alone while typing and reverted on LostFocus. Folder/system prompt
+    // apply on LostFocus (Browse applies at once). No Save/Cancel needed.
+    // ---------------------------------------------------------------------
+
+    private void EngineCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        if (EngineCombo.SelectedIndex < 0) return;
+
+        var settings = _settingsService.Settings;
+        var kind = ((EngineKind)EngineCombo.SelectedIndex).ToString();
+        if (string.Equals(kind, settings.EngineKind, StringComparison.OrdinalIgnoreCase)) return;
+
+        settings.EngineKind = kind;
+        settings.Port = EngineCatalog.Get(settings.EngineKindValue).DefaultPort;
+        _settingsService.Save();
+
+        _ = RefreshModelsAsync();
+        AppendLog("[app] Engine changed. Restart the server to apply.");
+    }
+
+    // ---------------------------------------------------------------------
+    // AI source / remote profile (auto-save like the rest of Settings)
+    // ---------------------------------------------------------------------
+
+    private void AiSourceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        if (AiSourceCombo.SelectedIndex < 0) return;
+
+        var settings = _settingsService.Settings;
+        var remote = AiSourceCombo.SelectedIndex == 1;
+        if (remote == settings.IsRemoteMode) return;
+
+        settings.AiSource = remote ? "Remote" : "Local";
+        _settingsService.Save();
+
+        // Switching to Remote hides Start/Stop, so stop a running local engine now
+        // instead of stranding it (an adopted Ollama server just detaches).
+        if (remote && _server.State is ServerState.Running or ServerState.Starting)
+        {
+            AppendLog("[app] Remote mode selected: stopping the local engine (switch back to Local engine to use it again).");
+            _ = StopServerFromTrayAsync();
+        }
+
+        UpdateAiSourceUi();
+        UpdateEngineAvailabilityUi();
+        _ = RefreshModelsAsync();
+        UpdateServerUi();
+        UpdateWebChatServer();
+        _chatController.RefreshAvailability();
+        AppendLog(remote
+            ? "[app] AI source switched to Remote API. Chat (desktop, quick chat and browser) now uses the remote profile in Settings → AI settings; no local server is needed."
+            : "[app] AI source switched to the local engine. Press Start in the header to launch it.");
+    }
+
+    private void RemoteProviderCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        if (RemoteProviderCombo.SelectedItem is not string name) return;
+
+        var settings = _settingsService.Settings;
+        settings.RemoteProvider = name;
+        var preset = RemoteProviderCatalog.DefaultBaseUrl(name);
+        if (preset.Length > 0)
+        {
+            settings.RemoteBaseUrl = preset;
+            RemoteBaseUrlBox.Text = preset;
+        }
+        _settingsService.Save();
+        RemoteStatusText.Text = string.Equals(name, "Custom", StringComparison.OrdinalIgnoreCase)
+            ? "Enter a base URL."
+            : $"{name} preset. Paste key, press Refresh.";
+    }
+
+    private void RemoteBaseUrl_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyRemoteBaseUrl(RemoteBaseUrlBox.Text);
+    }
+
+    private void ApplyRemoteBaseUrl(string? text)
+    {
+        var settings = _settingsService.Settings;
+        var normalized = RemoteModelService.NormalizeBaseUrl(text);
+        if (normalized.Length == 0)
+        {
+            RemoteBaseUrlBox.Text = settings.RemoteBaseUrl ?? "";
+            return;
+        }
+        if (!string.Equals(normalized, settings.RemoteBaseUrl, StringComparison.Ordinal))
+        {
+            settings.RemoteBaseUrl = normalized;
+            _settingsService.Save();
+        }
+        RemoteBaseUrlBox.Text = normalized;
+    }
+
+    private void ApplyRemoteApiKey(string? plainKey)
+    {
+        var settings = _settingsService.Settings;
+        var trimmed = (plainKey ?? "").Trim();
+        var current = RemoteApiKeyProtector.Unprotect(settings.RemoteApiKeyProtected);
+        if (string.Equals(trimmed, current, StringComparison.Ordinal)) return;
+        settings.RemoteApiKeyProtected = RemoteApiKeyProtector.Protect(trimmed);
+        _settingsService.Save();
+        AppendLog(trimmed.Length == 0
+            ? "[app] Remote API key cleared."
+            : "[app] Remote API key saved (encrypted with Windows DPAPI for this user).");
+    }
+
+    private string CurrentRemoteApiKeyText() =>
+        RemoteApiKeyTextBox.Visibility == Visibility.Visible ? RemoteApiKeyTextBox.Text : RemoteApiKeyBox.Password;
+
+    private void RemoteApiKeyBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyRemoteApiKey(RemoteApiKeyBox.Password);
+        RemoteApiKeyTextBox.Text = RemoteApiKeyBox.Password;
+    }
+
+    private void RemoteApiKeyTextBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyRemoteApiKey(RemoteApiKeyTextBox.Text);
+        RemoteApiKeyBox.Password = RemoteApiKeyTextBox.Text;
+    }
+
+    private void RemoteShowKeyCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        var show = RemoteShowKeyCheck.IsChecked == true;
+        if (show)
+        {
+            RemoteApiKeyTextBox.Text = RemoteApiKeyBox.Password;
+            RemoteApiKeyTextBox.Visibility = Visibility.Visible;
+            RemoteApiKeyBox.Visibility = Visibility.Collapsed;
+            RemoteApiKeyTextBox.Focus();
+            RemoteApiKeyTextBox.SelectAll();
+        }
+        else
+        {
+            RemoteApiKeyBox.Password = RemoteApiKeyTextBox.Text;
+            RemoteApiKeyBox.Visibility = Visibility.Visible;
+            RemoteApiKeyTextBox.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void ApplyRemoteModel(string? text)
+    {
+        var settings = _settingsService.Settings;
+        var model = (text ?? "").Trim();
+        settings.RemoteModelCache ??= new List<string>();
+        if (model.Length > 0 && !settings.RemoteModelCache.Contains(model))
+        {
+            settings.RemoteModelCache.Add(model);
+        }
+        if (!string.Equals(model, settings.RemoteModel, StringComparison.Ordinal))
+        {
+            settings.RemoteModel = model;
+            _settingsService.Save();
+            UpdateServerUi();
+            _chatController.RefreshAvailability();
+        }
+    }
+
+    private void RemoteModelCombo_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyRemoteModel(RemoteModelCombo.Text);
+    }
+
+    /// <summary>Saves whatever is currently typed in the remote controls (used before Refresh/Test).</summary>
+    private void ApplyRemoteControlsToSettings()
+    {
+        ApplyRemoteBaseUrl(RemoteBaseUrlBox.Text);
+        ApplyRemoteApiKey(CurrentRemoteApiKeyText());
+        ApplyRemoteModel(RemoteModelCombo.Text);
+    }
+
+    private async void RemoteRefreshModels_Click(object sender, RoutedEventArgs e) =>
+        await RefreshRemoteModelsAsync(testOnly: false);
+
+    private async void RemoteTest_Click(object sender, RoutedEventArgs e) =>
+        await RefreshRemoteModelsAsync(testOnly: true);
+
+    private async Task RefreshRemoteModelsAsync(bool testOnly)
+    {
+        if (_loadingSettings) return;
+        ApplyRemoteControlsToSettings();
+
+        var settings = _settingsService.Settings;
+        RemoteRefreshModelsBtn.IsEnabled = false;
+        RemoteTestBtn.IsEnabled = false;
+        RemoteStatusText.Text = $"Contacting {settings.RemoteProvider}…";
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            var plainKey = RemoteApiKeyProtector.Unprotect(settings.RemoteApiKeyProtected);
+            var models = await RemoteModelService.FetchModelsAsync(
+                settings.RemoteBaseUrl, plainKey, settings.RemoteProvider);
+            stopwatch.Stop();
+
+            settings.RemoteModelCache = models;
+            if (string.IsNullOrWhiteSpace(settings.RemoteModel) && models.Count > 0)
+            {
+                settings.RemoteModel =
+                    models.FirstOrDefault(m => m.Contains("flash-lite", StringComparison.OrdinalIgnoreCase)) ??
+                    models.FirstOrDefault(m => m.Contains("flash", StringComparison.OrdinalIgnoreCase)) ??
+                    models[0];
+            }
+            _settingsService.Save();
+            PopulateRemoteModelCombo(models, settings.RemoteModel);
+            RemoteStatusText.Text = testOnly
+                ? $"OK: {models.Count} models in {stopwatch.ElapsedMilliseconds} ms."
+                : $"Loaded {models.Count} models.";
+            AppendLog($"[app] Remote {(testOnly ? "connection test" : "model refresh")} OK: {models.Count} model(s) from {settings.RemoteProvider} in {stopwatch.ElapsedMilliseconds} ms.");
+            _ = RefreshModelsAsync();
+            UpdateServerUi();
+            _chatController.RefreshAvailability();
+        }
+        catch (Exception ex)
+        {
+            stopwatch.Stop();
+            RemoteStatusText.Text = ex.Message;
+            AppendLog($"[app] Remote {(testOnly ? "connection test" : "model refresh")} failed: {ex.Message}");
+        }
+        finally
+        {
+            RemoteRefreshModelsBtn.IsEnabled = true;
+            RemoteTestBtn.IsEnabled = true;
+        }
+    }
+
+    private void RemoteDelete_Click(object sender, RoutedEventArgs e)
+    {
+        if (!ConfirmDialog.Ask(this, "Delete remote profile",
+                "Clear the remote API key, the selected model and the cached model list?\n\n" +
+                "The provider and base URL are reset to that provider's preset. This cannot be undone."))
+        {
+            return;
+        }
+
+        var settings = _settingsService.Settings;
+        settings.RemoteApiKeyProtected = "";
+        settings.RemoteModel = "";
+        settings.RemoteModelCache = new List<string>();
+        settings.RemoteBaseUrl = RemoteProviderCatalog.DefaultBaseUrl(settings.RemoteProvider);
+        _settingsService.Save();
+
+        RemoteApiKeyBox.Password = "";
+        RemoteApiKeyTextBox.Text = "";
+        RemoteBaseUrlBox.Text = settings.RemoteBaseUrl;
+        PopulateRemoteModelCombo(settings.RemoteModelCache, settings.RemoteModel);
+        RemoteStatusText.Text = "Profile cleared.";
+        AppendLog("[app] Remote profile cleared (API key, model and cached model list removed).");
+        _ = RefreshModelsAsync();
+        UpdateServerUi();
+        _chatController.RefreshAvailability();
+    }
+
+    private void BehaviorCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+
+        var settings = _settingsService.Settings;
+        settings.RunAtStartup = RunAtStartupCheck.IsChecked == true;
+        settings.MinimizeToTrayOnClose = MinimizeToTrayCheck.IsChecked == true;
+        settings.OnlineMode = OnlineModeCheck.IsChecked == true;
+        settings.KeepWindowOnTopDuringTask = KeepOnTopDuringTaskCheck.IsChecked == true;
+        settings.BypassToolConfirmations = BypassConfirmationsCheck.IsChecked == true;
+        settings.WebChatEnabled = WebChatEnabledCheck.IsChecked == true;
+        settings.WebChatUseHttps = WebChatHttpsCheck.IsChecked == true;
+        settings.AllowBrowserPcRead = AllowBrowserPcReadCheck.IsChecked == true;
+
+        // Clicking Online mode rewrites the system prompt to match the new mode.
+        // Guarded by sender: this handler is shared by all GENERAL checkboxes.
+        if (ReferenceEquals(sender, OnlineModeCheck))
+        {
+            settings.SystemPrompt = AppSettings.DefaultSystemPrompt(settings.OnlineMode);
+            SystemPromptBox.Text = settings.SystemPrompt;
+        }
+
+        _settingsService.Save();
+        StartupManager.Apply(settings.RunAtStartup);
+        UpdateWebChatServer();
+        // Toggling "keep on top" applies (or stops applying) to a task already running.
+        if (ReferenceEquals(sender, KeepOnTopDuringTaskCheck)) UpdateTaskTopmost();
+    }
+
+    private void ChatController_PropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(ChatController.IsStreaming) or null or "") UpdateTaskTopmost();
+    }
+
+    /// <summary>
+    /// While a task/reply runs and the setting is on, the visible chat window stays on
+    /// top so progress (plan/activity) can be watched while the task operates other
+    /// apps: the main window joins the topmost band (the quick-chat popup is always
+    /// topmost and instead stays visible - see QuickChatWindow.HideOnFocusLoss).
+    /// Topmost only changes z-order, never focus, so it cannot steal input from the
+    /// app the task is operating. Restores the normal z-order when the task ends.
+    /// </summary>
+    private void UpdateTaskTopmost()
+    {
+        var wantMainTopmost = _settingsService.Settings.KeepWindowOnTopDuringTask
+                              && _chatController.IsStreaming
+                              && !_quickChat.IsVisible;
+        if (Topmost != wantMainTopmost) Topmost = wantMainTopmost;
+    }
+
+    private void NumericSetting_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyNumericSetting(sender as TextBox, revertIfInvalid: false);
+    }
+
+    private void NumericSetting_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyNumericSetting(sender as TextBox, revertIfInvalid: true);
+    }
+
+    private bool ApplyNumericSetting(TextBox? box, bool revertIfInvalid)
+    {
+        if (box is null) return false;
+
+        var settings = _settingsService.Settings;
+        var text = box.Text.Trim();
+
+        switch (box.Name)
+        {
+            case nameof(ContextBox):
+                if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var context) && context >= 512)
+                {
+                    if (settings.ContextSize != context)
+                    {
+                        settings.ContextSize = context;
+                        _settingsService.Save();
+                    }
+
+                    UpdateRecommendationLabels();
+                    return true;
+                }
+
+                if (revertIfInvalid) box.Text = settings.ContextSize.ToString(CultureInfo.InvariantCulture);
+                return false;
+
+            case nameof(TempBox):
+                if (TryParseSettingsDouble(box.Text, out var temperature) && temperature is >= 0 and <= 2)
+                {
+                    if (settings.Temperature != temperature)
+                    {
+                        settings.Temperature = temperature;
+                        _settingsService.Save();
+                    }
+
+                    return true;
+                }
+
+                if (revertIfInvalid) box.Text = settings.Temperature.ToString(CultureInfo.CurrentCulture);
+                return false;
+
+            case nameof(MaxTokensBox):
+                if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var maxTokens) && maxTokens >= -1)
+                {
+                    if (settings.MaxTokens != maxTokens)
+                    {
+                        settings.MaxTokens = maxTokens;
+                        _settingsService.Save();
+                    }
+
+                    UpdateRecommendationLabels();
+                    return true;
+                }
+
+                if (revertIfInvalid) box.Text = settings.MaxTokens.ToString(CultureInfo.InvariantCulture);
+                return false;
+
+            case nameof(AgentTimeLimitBox):
+                if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var agentLimit))
+                {
+                    // 0 = no limit; when set, minimum is 5 seconds.
+                    var normalizedLimit = agentLimit <= 0 ? 0 : Math.Max(5, agentLimit);
+                    if (settings.AgentTaskTimeLimitSeconds != normalizedLimit)
+                    {
+                        settings.AgentTaskTimeLimitSeconds = normalizedLimit;
+                        _settingsService.Save();
+                    }
+
+                    if (revertIfInvalid) box.Text = normalizedLimit.ToString(CultureInfo.InvariantCulture);
+                    return true;
+                }
+
+                if (revertIfInvalid) box.Text = settings.AgentTaskTimeLimitSeconds.ToString(CultureInfo.InvariantCulture);
+                return false;
+
+            case nameof(WebChatPortBox):
+                if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var webPort) &&
+                    webPort is >= 1 and <= 65535 &&
+                    webPort != settings.Port &&
+                    webPort != _server.Port)
+                {
+                    if (settings.WebChatPort != webPort)
+                    {
+                        settings.WebChatPort = webPort;
+                        _settingsService.Save();
+                        UpdateWebChatServer();
+                    }
+
+                    return true;
+                }
+
+                if (revertIfInvalid) box.Text = settings.WebChatPort.ToString(CultureInfo.InvariantCulture);
+                return false;
+        }
+
+        return false;
+    }
+
+    private void ModelsFolderBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyModelsFolder(ModelsFolderBox.Text);
+    }
+
+    private void ApplyModelsFolder(string? text)
+    {
+        var settings = _settingsService.Settings;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            ModelsFolderBox.Text = SettingsService.DisplayPath(settings.ModelsFolder);
+            return;
+        }
+
+        // Relative entries ("AiModels", "Resources", …) are next to the exe;
+        // a full path points anywhere else. Settings keep the absolute form.
+        var folder = SettingsService.ResolveRuntimePath(text);
+
+        if (string.Equals(folder, settings.ModelsFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            ModelsFolderBox.Text = SettingsService.DisplayPath(folder);
+            return;
+        }
+
+        settings.ModelsFolder = folder;
+        _settingsService.Save();
+        ModelsFolderBox.Text = SettingsService.DisplayPath(folder);
+
+        _ = RefreshModelsAsync();
+        AppendLog("[app] Models folder changed. Restart the server to apply.");
+    }
+
+    private void ResourcesFolderBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyResourcesFolder(ResourcesFolderBox.Text);
+    }
+
+    private void ApplyResourcesFolder(string? text)
+    {
+        var settings = _settingsService.Settings;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            ResourcesFolderBox.Text = SettingsService.DisplayPath(settings.ResourcesFolder);
+            return;
+        }
+
+        var folder = SettingsService.ResolveRuntimePath(text);
+
+        if (string.Equals(folder, settings.ResourcesFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            ResourcesFolderBox.Text = SettingsService.DisplayPath(folder);
+            return;
+        }
+
+        settings.ResourcesFolder = folder;
+        _settingsService.Save();
+        ResourcesFolderBox.Text = SettingsService.DisplayPath(folder);
+
+        // Reference material reloads immediately (no server restart needed).
+        _ = Task.Run(() => _resources.ReloadAsync(folder, AppendLog));
+    }
+
+    private void SystemPromptBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+
+        var settings = _settingsService.Settings;
+        var prompt = SystemPromptBox.Text.Trim();
+        if (string.Equals(prompt, settings.SystemPrompt ?? "", StringComparison.Ordinal)) return;
+
+        settings.SystemPrompt = prompt;
+        _settingsService.Save();
+    }
+
+    private void RestoreDefaults_Click(object sender, RoutedEventArgs e)
+    {
+        if (!ConfirmDialog.Ask(this, "Restore defaults",
+                "Reset every setting in this panel to its default?\n\n" +
+                "This includes the engine, models folder, the auto-detected port for the engine, context, temperature, max tokens, " +
+                "the AI source (back to Local engine; the remote API key/model are cleared), " +
+                "system prompt, behavior checkboxes and the quick chat hotkey (Ctrl+Win+Tab).\n\n" +
+                "It also clears the permissions Windows has given this app: the Windows startup entry and every " +
+                "Windows Firewall rule for LocalAiServer (an admin prompt will appear for the firewall part). " +
+                "Tool actions will ask for confirmation again."))
+        {
+            return;
+        }
+
+        if (_capturingHotkey)
+        {
+            _capturingHotkey = false;
+            _hotkey?.Resume();
+        }
+
+        var settings = _settingsService.Settings;
+        var defaults = new AppSettings();
+
+        if (string.IsNullOrWhiteSpace(defaults.ModelsFolder))
+        {
+            defaults.ModelsFolder = SettingsService.ResolveRuntimePath(SettingsService.DefaultModelsFolderName);
+        }
+
+        if (string.IsNullOrWhiteSpace(defaults.ResourcesFolder))
+        {
+            defaults.ResourcesFolder = SettingsService.ResolveRuntimePath(SettingsService.DefaultResourcesFolderName);
+        }
+
+        var detected = EngineCatalog.Detect(defaults);
+        defaults.EngineKind = detected.Count > 0 ? detected[0].ToString() : EngineKind.Basalt.ToString();
+        defaults.Port = EngineCatalog.Get(defaults.EngineKindValue).DefaultPort;
+        defaults.SystemPrompt = AppSettings.DefaultSystemPrompt(defaults.OnlineMode);
+
+        // Hotkey first: if the default combination is unavailable, abort the reset.
+        if (_hotkey is not null &&
+            !string.Equals(defaults.QuickChatHotkey, settings.QuickChatHotkey ?? "", StringComparison.OrdinalIgnoreCase) &&
+            !_hotkey.TryApply(defaults.QuickChatHotkey, out var hotkeyError))
+        {
+            ShowSettingsError(hotkeyError);
+            return;
+        }
+
+        settings.EngineKind = defaults.EngineKind;
+        settings.ModelsFolder = defaults.ModelsFolder;
+        settings.ResourcesFolder = defaults.ResourcesFolder;
+        settings.Port = defaults.Port;
+        settings.ContextSize = defaults.ContextSize;
+        settings.Temperature = defaults.Temperature;
+        settings.MaxTokens = defaults.MaxTokens;
+        settings.BasaltResidentBudgetGb = defaults.BasaltResidentBudgetGb;
+        settings.AgentTaskTimeLimitSeconds = defaults.AgentTaskTimeLimitSeconds;
+        settings.SystemPrompt = defaults.SystemPrompt;
+        settings.RunAtStartup = defaults.RunAtStartup;
+        settings.MinimizeToTrayOnClose = defaults.MinimizeToTrayOnClose;
+        settings.OnlineMode = defaults.OnlineMode;
+        settings.KeepWindowOnTopDuringTask = defaults.KeepWindowOnTopDuringTask;
+        settings.BypassToolConfirmations = defaults.BypassToolConfirmations;
+        settings.WebChatEnabled = defaults.WebChatEnabled;
+        settings.WebChatUseHttps = defaults.WebChatUseHttps;
+        settings.AllowBrowserPcRead = defaults.AllowBrowserPcRead;
+        settings.WebChatPort = defaults.WebChatPort;
+        settings.QuickChatHotkey = defaults.QuickChatHotkey;
+        settings.AiSource = defaults.AiSource;
+        settings.RemoteProvider = defaults.RemoteProvider;
+        settings.RemoteBaseUrl = defaults.RemoteBaseUrl;
+        settings.RemoteApiKeyProtected = defaults.RemoteApiKeyProtected;
+        settings.RemoteModel = defaults.RemoteModel;
+        settings.RemoteModelCache = new List<string>(defaults.RemoteModelCache);
+        settings.SpeakReplies = defaults.SpeakReplies;
+
+        _currentHotkey = defaults.QuickChatHotkey;
+
+        _settingsService.Save();
+        StartupManager.Apply(settings.RunAtStartup);
+
+        // Clear the permissions Windows has given this app: the startup entry is
+        // removed by the Apply above (RunAtStartup resets to off); now remove its
+        // Windows Firewall rules as well (best effort, needs an admin prompt).
+        try
+        {
+            RemoveAppFirewallRulesElevated();
+            AppendLog("[app] Requested removal of this app's Windows Firewall rules (approve the admin prompt).");
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] Could not remove the Windows Firewall rules: " + ex.Message +
+                      " (if you cancelled the admin prompt, remove the 'LocalAiServer Browser Chat' / LocalAiServer.exe rules manually in Windows Firewall).");
+        }
+
+        LoadSettingsIntoPanel();
+        _ = RefreshModelsAsync();
+        UpdateServerUi();
+        UpdateWebChatServer();
+        _ = Task.Run(() => _resources.ReloadAsync(settings.ResourcesFolder, AppendLog));
+        AppendLog("[app] Settings restored to defaults. Restart the server to apply server changes.");
+    }
+
+    private static bool TryParseSettingsDouble(string text, out double value)
+    {
+        return double.TryParse(text.Trim(), NumberStyles.Float, CultureInfo.CurrentCulture, out value)
+               || double.TryParse(text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+    }
+
+    private void ShowSettingsError(string message)
+    {
+        MessageBox.Show(this, message, "Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
+    }
+
+    // ---------------------------------------------------------------------
+    // Composer / attachments: window-level file drops.
+    // Drops on the chat area are handled by the ChatView itself; this covers
+    // the rest of the window (header/menu) and forwards to the same controller.
+    // ---------------------------------------------------------------------
+
+    private void Window_DragOver(object sender, DragEventArgs e)
+    {
+        var hasFiles = _chatController.IsChatAvailable && e.Data.GetDataPresent(DataFormats.FileDrop);
+        e.Effects = hasFiles ? DragDropEffects.Copy : DragDropEffects.None;
+        MainChatView.SetDragHighlight(hasFiles);
+        e.Handled = true;
+    }
+
+    private void Window_DragLeave(object sender, DragEventArgs e) => MainChatView.SetDragHighlight(false);
+
+    private void Window_Drop(object sender, DragEventArgs e)
+    {
+        MainChatView.SetDragHighlight(false);
+
+        if (!_chatController.IsChatAvailable) return;
+        if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+        if (e.Data.GetData(DataFormats.FileDrop) is not string[] paths) return;
+
+        foreach (var path in paths)
+        {
+            _chatController.AttachFile(path, showErrors: true);
+        }
+
+        e.Handled = true;
+    }
+
+    // ---------------------------------------------------------------------
+    // Helpers
+    // ---------------------------------------------------------------------
+
+    private void AppendLog(string line)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(() => AppendLog(line)));
+            return;
+        }
+
+        // Basalt can emit hundreds of near-identical warnings while loading;
+        // collapse consecutive repeats so the log stays readable.
+        var key = LogKey(line);
+        if (string.Equals(key, _lastLogKey, StringComparison.Ordinal))
+        {
+            _dupLogCount++;
+            return;
+        }
+
+        FlushLogSummary();
+        QueueLogLine(line);
+        _lastLogKey = key;
+        _dupLogCount = 0;
+    }
+
+    private void FlushLogSummary()
+    {
+        if (_dupLogCount <= 0) return;
+        QueueLogLine($"    ... ({_dupLogCount} similar lines suppressed)");
+        _dupLogCount = 0;
+    }
+
+    private void QueueLogLine(string line)
+    {
+        _pendingLog.Add(line);
+        // Bound the not-yet-drained queue too, so a burst queued while the UI is busy
+        // cannot grow without limit before the next drain (oldest queued lines drop).
+        if (_pendingLog.Count > MaxPendingLogLines)
+        {
+            _pendingLog.RemoveRange(0, _pendingLog.Count - MaxPendingLogLines);
+        }
+        if (!_logTimer.IsEnabled) _logTimer.Start();
+    }
+
+    private void FlushPendingLog()
+    {
+        _logTimer.Stop();
+
+        if (_pendingLog.Count == 0) return;
+
+        var batch = new StringBuilder();
+        foreach (var line in _pendingLog)
+        {
+            batch.Append(line).Append(Environment.NewLine);
+        }
+        _pendingLog.Clear();
+
+        var text = batch.ToString();
+        LogBox.AppendText(text);
+        _logChars += text.Length;
+        if (_logChars > MaxLogLength)
+        {
+            var trimmed = TrimLogText(LogBox.Text);
+            LogBox.Text = trimmed;
+            _logChars = trimmed.Length;
+        }
+        LogBox.ScrollToEnd();
+
+        // The expanded log is a second full buffer: only keep it in step while it
+        // is actually visible (ExpandLog_Click re-syncs it from LogBox when shown).
+        if (LogOverlay.Visibility == Visibility.Visible)
+        {
+            LogBoxBig.AppendText(text);
+            _logBigChars += text.Length;
+            if (_logBigChars > MaxLogLength)
+            {
+                var trimmed = TrimLogText(LogBoxBig.Text);
+                LogBoxBig.Text = trimmed;
+                _logBigChars = trimmed.Length;
+            }
+            LogBoxBig.ScrollToEnd();
+        }
+
+        // Status pop-out log: same live-batch treatment (no-op while hidden; reopening re-seeds).
+        _statusWindow?.AppendLogBatch(text);
+    }
+
+    private static string TrimLogText(string text)
+    {
+        var start = Math.Max(0, text.Length - 100_000);
+        // Don't split a surrogate pair at the cut; skip its trailing low surrogate.
+        if (start < text.Length && char.IsLowSurrogate(text[start])) start++;
+        return text[start..];
+    }
+
+    private static string LogKey(string line)
+    {
+        var match = LogTimestampRegex.Match(line);
+        var rest = match.Success ? line[match.Length..] : line;
+
+        // e.g. hundreds of "model has unused tensor blk.N...." warnings during load
+        if (rest.StartsWith("model has unused tensor", StringComparison.OrdinalIgnoreCase))
+        {
+            return "model has unused tensor ...";
+        }
+
+        return rest;
+    }
+
+    private void ExpandLog_Click(object sender, RoutedEventArgs e)
+    {
+        // Drain any just-queued lines into LogBox first, then mirror it in one copy.
+        FlushPendingLog();
+        LogOverlay.Visibility = Visibility.Visible;
+        LogBoxBig.Text = LogBox.Text;
+        _logBigChars = _logChars;
+        LogBoxBig.ScrollToEnd();
+        LogBoxBig.Focus();
+    }
+
+    private void ExportLog_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "Export server log",
+            Filter = "Log files|*.log|Text files|*.txt|All files|*.*",
+            FileName = "LocalAiServer.log",
+            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
+        };
+
+        if (dialog.ShowDialog(this) != true) return;
+
+        try
+        {
+            // Include any lines batched in the last 120 ms, as before batching.
+            FlushPendingLog();
+            File.WriteAllText(dialog.FileName, LogBox.Text);
+            AppendLog($"[app] Log exported to {dialog.FileName}");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "Export failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void CollapseLog_Click(object sender, RoutedEventArgs e)
+    {
+        LogOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && LogOverlay.Visibility == Visibility.Visible)
+        {
+            LogOverlay.Visibility = Visibility.Collapsed;
+            e.Handled = true;
+        }
+    }
+
+    private static string FormatSize(long bytes)
+    {
+        if (bytes <= 0) return "?";
+        double gb = bytes / 1024d / 1024d / 1024d;
+        if (gb >= 1) return $"{gb:0.0} GB";
+        double mb = bytes / 1024d / 1024d;
+        return $"{mb:0} MB";
+    }
+}

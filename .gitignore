@@ -1,0 +1,22 @@
+# Visual Studio / .NET build output
+.vs/
+bin/
+obj/
+out/
+TestResults/
+*.user
+*.userosscache
+*.suo
+*.sln.docstates
+
+# Local app settings stored next to the executable (machine-specific)
+LocalAiServer.json
+
+# Local helper scripts (not part of the project)
+github-*.bat
+
+# OS / editor noise
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/

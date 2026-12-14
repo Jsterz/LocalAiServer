@@ -1,0 +1,820 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Automation;
+
+namespace LocalAiServer.Services;
+
+/// <summary>
+/// Best-effort UI Automation read of a browser's address bar, used to verify that an
+/// <c>open_url</c> actually loaded the requested site: the window title alone is weak
+/// evidence (a reused browser window keeps the previous page's title while the new page
+/// loads). UI Automation can block on a busy or hung browser, so every read runs behind
+/// a timeout and never throws into the agent.
+/// </summary>
+internal static class BrowserPageInfo
+{
+    // AutomationIds the major browsers use for their address bar, most specific first.
+    private static readonly string[] AddressBarAutomationIds =
+    {
+        "urlbar-input", // Firefox
+        "omnibox",      // Chrome / Edge
+        "addressEditBox",
+        "address-bar"
+    };
+
+    /// <summary>
+    /// The address bar text of the browser window <paramref name="hwnd"/>, or null when it
+    /// could not be read (unknown element ids, UIA blocked/hung, no permission). Honors
+    /// <paramref name="timeout"/> so a hung browser cannot stall the agent loop, and checks
+    /// <paramref name="cancellationToken"/> between UIA calls; never throws.
+    /// </summary>
+    internal static async Task<string?> TryGetAddressBarAsync(
+        IntPtr hwnd, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+        try
+        {
+            return await Task.Run(() => ReadAddressBar(hwnd, cancellationToken))
+                .WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Timeout (UIA hung), element not found, no UIA client, cancelled: unreadable, not fatal.
+            return null;
+        }
+    }
+
+    private static string? ReadAddressBar(IntPtr hwnd, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested) return null;
+
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root is null) return null;
+
+            var element = FindAddressBarElement(root, cancellationToken);
+            if (element is null) return null;
+
+            if (cancellationToken.IsCancellationRequested) return null;
+            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) && pattern is ValuePattern value)
+            {
+                var text = (value.Current.Value ?? "").Trim();
+                if (text.Length > 0) return text;
+            }
+
+            return null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The address-bar element of the browser window, returned even when its value is empty
+    /// (a new tab's address bar holds no text). One descendant scan for any of the known ids:
+    /// four separate FindFirst calls walk the whole automation tree four times on a slow
+    /// browser. The first match may be a non-editable element of the same id, so scan a few
+    /// and use the first that actually supports ValuePattern (which writing also requires -
+    /// a read without a value and a write share the same finder). Honors
+    /// <paramref name="cancellationToken"/> between UIA calls.
+    /// </summary>
+    private static AutomationElement? FindAddressBarElement(AutomationElement root, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested) return null;
+        var conditions = new Condition[AddressBarAutomationIds.Length];
+        for (var i = 0; i < AddressBarAutomationIds.Length; i++)
+        {
+            conditions[i] = new PropertyCondition(AutomationElement.AutomationIdProperty, AddressBarAutomationIds[i]);
+        }
+
+        var elements = root.FindAll(TreeScope.Descendants, new OrCondition(conditions));
+        var scanned = 0;
+        foreach (AutomationElement element in elements)
+        {
+            if (cancellationToken.IsCancellationRequested) return null;
+            if (++scanned > 10) break;
+
+            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) && pattern is ValuePattern)
+            {
+                return element;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Outcome of writing a URL into a browser's address bar.</summary>
+    internal enum AddressBarWriteResult
+    {
+        /// <summary>The value was set and reads back as the requested URL.</summary>
+        Set,
+        /// <summary>No address-bar element was found (unknown ids, UIA blocked, no permission).</summary>
+        NotFound,
+        /// <summary>The address bar exists but is read-only (kiosk/locked-down browser).</summary>
+        ReadOnly,
+        /// <summary>The element was found but the write failed or did not read back as the URL.</summary>
+        Failed
+    }
+
+    /// <summary>
+    /// Writes <paramref name="url"/> into the address bar of browser window <paramref name="hwnd"/>
+    /// via UI Automation (SetFocus + ValuePattern.SetValue) so the EXISTING tab navigates
+    /// instead of a shell launch opening another tab. The readback decides the result: Set
+    /// only when the value, normalized (case-insensitive, scheme/trailing slash stripped),
+    /// equals the requested URL; a stale same-host value is Failed.
+    /// Every UIA call stays behind Task.Run + <paramref name="timeout"/> and this never
+    /// throws; the caller falls back to the keyboard when the element is missing/read-only
+    /// and when the write failed.
+    /// </summary>
+    internal static async Task<AddressBarWriteResult> TrySetAddressBarAsync(
+        IntPtr hwnd, string url, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (hwnd == IntPtr.Zero || string.IsNullOrWhiteSpace(url)) return AddressBarWriteResult.Failed;
+        try
+        {
+            return await Task.Run(() => WriteAddressBar(hwnd, url, cancellationToken))
+                .WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Timeout (UIA hung), no UIA client, cancelled, element vanished: the write did
+            // not complete - report it as failed, never throw into the agent.
+            return AddressBarWriteResult.Failed;
+        }
+    }
+
+    private static AddressBarWriteResult WriteAddressBar(
+        IntPtr hwnd, string url, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested) return AddressBarWriteResult.Failed;
+
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root is null) return AddressBarWriteResult.NotFound;
+
+            var element = FindAddressBarElement(root, cancellationToken);
+            if (element is null) return AddressBarWriteResult.NotFound;
+
+            if (cancellationToken.IsCancellationRequested) return AddressBarWriteResult.Failed;
+            if (!element.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) || pattern is not ValuePattern value)
+            {
+                return AddressBarWriteResult.NotFound;
+            }
+
+            if (cancellationToken.IsCancellationRequested) return AddressBarWriteResult.Failed;
+            bool readOnly;
+            try { readOnly = value.Current.IsReadOnly; }
+            catch { return AddressBarWriteResult.Failed; }
+            if (readOnly) return AddressBarWriteResult.ReadOnly;
+
+            if (cancellationToken.IsCancellationRequested) return AddressBarWriteResult.Failed;
+            // Focus before writing so the value is committed in the browser's own UI thread;
+            // a focus failure is tolerated (SetValue below is what decides).
+            try { element.SetFocus(); } catch { /* keep going: SetValue may still work */ }
+
+            if (cancellationToken.IsCancellationRequested) return AddressBarWriteResult.Failed;
+            try { value.SetValue(url); }
+            catch { return AddressBarWriteResult.Failed; }
+
+            if (cancellationToken.IsCancellationRequested) return AddressBarWriteResult.Failed;
+            string read;
+            try { read = (value.Current.Value ?? "").Trim(); }
+            catch { return AddressBarWriteResult.Failed; }
+
+            return AddressBarValueLooksLikeUrl(read, url)
+                ? AddressBarWriteResult.Set
+                : AddressBarWriteResult.Failed;
+        }
+        catch
+        {
+            return AddressBarWriteResult.Failed;
+        }
+    }
+
+    /// <summary>
+    /// Whether <paramref name="value"/> is the requested <paramref name="url"/> after
+    /// normalization (case-insensitive, scheme and one trailing slash stripped). A value that
+    /// merely contains the requested host is NOT a match: a stale same-host URL (the previous
+    /// page of the same site) must read as <see cref="AddressBarWriteResult.Failed"/> so the
+    /// caller retries through the keyboard instead of pressing Enter on an unverified bar.
+    /// </summary>
+    private static bool AddressBarValueLooksLikeUrl(string? value, string url)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        return string.Equals(
+            NormalizeAddressBarText(value),
+            NormalizeAddressBarText(url),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Address-bar value without its scheme and one trailing slash, trimmed and lowercased,
+    /// so "https://example.com/" and "example.com" compare equal.
+    /// </summary>
+    private static string NormalizeAddressBarText(string? text)
+    {
+        var value = (text ?? "").Trim();
+        var scheme = value.IndexOf("://", StringComparison.Ordinal);
+        if (scheme >= 0) value = value[(scheme + 3)..];
+        if (value.EndsWith("/", StringComparison.Ordinal)) value = value[..^1];
+        return value.ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Whether <paramref name="address"/> is the same site as <paramref name="expected"/>:
+    /// null when the address is blank/unreadable or names no usable host (unknown), true
+    /// when the hosts are equal (after stripping "www."/"m."/"ww2."/"mobile.") or one is a
+    /// subdomain of the other (a redirect from a subdomain to its parent, or a site's
+    /// music./video. host), false when it clearly points elsewhere. Only hosts are compared -
+    /// a query or path that happens to carry the site name is not evidence that the
+    /// requested site loaded.
+    /// </summary>
+    internal static bool? AddressMatches(string? address, Uri expected)
+    {
+        if (string.IsNullOrWhiteSpace(address)) return null;
+
+        var expectedHost = NormalizeHost(expected.Host);
+        // A very short expected host would match far too much by suffix ("co.uk", a typo).
+        if (expectedHost.Length < 4) return null;
+
+        var text = address.Trim();
+        if (!text.Contains("://", StringComparison.Ordinal))
+        {
+            // A bare search term ("cat videos", "weather") or a single word is not a host to
+            // compare: an address bar can hold a query being typed, which says nothing about
+            // the page, so this is unknown (null), not a mismatch.
+            var firstSegment = text;
+            var slash = firstSegment.IndexOf('/');
+            if (slash >= 0) firstSegment = firstSegment[..slash];
+            if (text.IndexOfAny(new[] { ' ', '\t', '\r', '\n' }) >= 0 || !firstSegment.Contains('.'))
+            {
+                return null;
+            }
+
+            text = "https://" + text;
+        }
+
+        // Not parseable as a URL (a search term, "about:newtab", ...): no host to compare.
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var actual)) return null;
+
+        var actualHost = NormalizeHost(actual.Host);
+        if (actualHost.Length == 0) return null;
+        if (string.Equals(actualHost, expectedHost, StringComparison.OrdinalIgnoreCase)) return true;
+
+        // A subdomain (music.youtube.com for youtube.com) is still the requested site, and a
+        // redirect from a subdomain to its parent (m. -> apex) still landed on the site; a
+        // different page of the site is not evidence of it (no query/path matching).
+        return actualHost.EndsWith("." + expectedHost, StringComparison.OrdinalIgnoreCase) ||
+               expectedHost.EndsWith("." + actualHost, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Lowercase host with any leading mobile/web prefix ("www.", "m.", "ww2.",
+    /// "mobile.") stripped in a loop, so variants like "www.m.example.com" and
+    /// "m.example.com" compare equal.
+    /// </summary>
+    private static string NormalizeHost(string? host)
+    {
+        var value = (host ?? "").Trim().ToLowerInvariant();
+        string[] prefixes = { "www.", "m.", "ww2.", "mobile." };
+        var stripped = true;
+        while (stripped)
+        {
+            stripped = false;
+            foreach (var prefix in prefixes)
+            {
+                if (value.Length > prefix.Length &&
+                    value.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    value = value[prefix.Length..];
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        return value;
+    }
+
+    // ---------------------------------------------------------------------------------
+    // Focus / tab helpers for agent typing and task-tab cleanup.
+    // ---------------------------------------------------------------------------------
+
+    /// <summary>Where keyboard text will land inside a browser window.</summary>
+    internal enum BrowserFocusKind
+    {
+        /// <summary>Could not tell (UIA unavailable, an unusual control, another window).</summary>
+        Unknown,
+        /// <summary>The browser's own address bar (typing a query there runs a web search).</summary>
+        AddressBar,
+        /// <summary>An editable field in the page, typically the site's search box.</summary>
+        PageField,
+        /// <summary>The page/document itself (no editable field focused).</summary>
+        Page
+    }
+
+    /// <summary>The focused element's kind and, for an editable element, its current value.</summary>
+    internal readonly record struct BrowserFocus(BrowserFocusKind Kind, string? Value);
+
+    /// <summary>
+    /// Best-effort UIA read of what currently has keyboard focus in browser window
+    /// <paramref name="hwnd"/>. Used before/after agent typing so a URL is not typed into a
+    /// site's search box and a site query is not typed into the address bar (a web search),
+    /// and so a field that dropped the first characters ("Konosuba" -> "uba") is caught
+    /// before Enter is pressed. Never throws; bounded by <paramref name="timeout"/>.
+    /// </summary>
+    internal static async Task<BrowserFocus?> TryGetFocusAsync(
+        IntPtr hwnd, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+        try
+        {
+            return await Task.Run(() => ReadFocus(hwnd, cancellationToken))
+                .WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static BrowserFocus? ReadFocus(IntPtr hwnd, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested) return null;
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root is null) return null;
+
+            if (cancellationToken.IsCancellationRequested) return null;
+            AutomationElement? focused;
+            try { focused = AutomationElement.FocusedElement; }
+            catch { return null; }
+            if (focused is null || !BelongsToWindow(focused, hwnd, cancellationToken)) return null;
+
+            var kind = BrowserFocusKind.Unknown;
+            AutomationElement? current = focused;
+            for (var depth = 0; current is not null && depth < 24; depth++)
+            {
+                if (cancellationToken.IsCancellationRequested) return null;
+
+                string automationId;
+                try { automationId = current.Current.AutomationId ?? ""; }
+                catch { automationId = ""; }
+                if (AddressBarAutomationIds.Any(id =>
+                        string.Equals(id, automationId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    kind = BrowserFocusKind.AddressBar;
+                    break;
+                }
+
+                if (depth == 0)
+                {
+                    try
+                    {
+                        var controlType = current.Current.ControlType;
+                        if (controlType == ControlType.Edit || controlType == ControlType.ComboBox)
+                        {
+                            kind = BrowserFocusKind.PageField;
+                        }
+                        else if (controlType == ControlType.Document)
+                        {
+                            kind = BrowserFocusKind.Page;
+                        }
+                    }
+                    catch { /* keep Unknown */ }
+                }
+
+                try { current = TreeWalker.ControlViewWalker.GetParent(current); }
+                catch { break; }
+            }
+
+            if (kind == BrowserFocusKind.Unknown) return null;
+
+            string? value = null;
+            try
+            {
+                if (focused.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) &&
+                    pattern is ValuePattern valuePattern)
+                {
+                    value = (valuePattern.Current.Value ?? "").Trim();
+                }
+            }
+            catch { /* focus kind is still useful without its value */ }
+
+            return new BrowserFocus(kind, value);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Whether <paramref name="element"/> sits inside the top-level window <paramref name="hwnd"/>.</summary>
+    private static bool BelongsToWindow(
+        AutomationElement element, IntPtr hwnd, CancellationToken cancellationToken)
+    {
+        var target = hwnd.ToInt32();
+        AutomationElement? current = element;
+        for (var depth = 0; current is not null && depth < 32; depth++)
+        {
+            if (cancellationToken.IsCancellationRequested) return false;
+            try
+            {
+                if (current.Current.NativeWindowHandle == target) return true;
+            }
+            catch { return false; }
+
+            try { current = TreeWalker.ControlViewWalker.GetParent(current); }
+            catch { return false; }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The screen rectangle of a browser window's page content (below the tab strip, address
+    /// bar and bookmarks toolbar). Clicking outside it hits browser chrome.
+    /// </summary>
+    internal readonly record struct PageContentBounds(int Left, int Top, int Right, int Bottom)
+    {
+        public bool IsEmpty => Right <= Left || Bottom <= Top;
+
+        public bool Contains(int x, int y) =>
+            !IsEmpty && x >= Left && x <= Right && y >= Top && y <= Bottom;
+    }
+
+    /// <summary>
+    /// Best-effort UIA read of where the page content of browser window <paramref name="hwnd"/>
+    /// starts and ends, used to refuse clicks that would land on the browser's own chrome
+    /// (tab strip, bookmarks toolbar, address bar). Null when UIA cannot read the window: the
+    /// caller must then allow the click rather than block a legitimate one. Honors
+    /// <paramref name="timeout"/> so a hung browser cannot stall the agent; never throws
+    /// (except cancellation). Results are cached briefly so the pre- and post-confirmation
+    /// checks of one click share a single UIA scan.
+    /// </summary>
+    internal static async Task<PageContentBounds?> TryGetPageContentBoundsAsync(
+        IntPtr hwnd, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+
+        lock (PageBoundsCacheLock)
+        {
+            if (_pageBoundsHwnd == hwnd &&
+                _pageBoundsCached is { } cached &&
+                DateTime.UtcNow - _pageBoundsAtUtc <= PageBoundsCacheTtl)
+            {
+                return cached;
+            }
+        }
+
+        try
+        {
+            var bounds = await Task.Run(() => ReadPageContentBounds(hwnd, cancellationToken))
+                .WaitAsync(timeout).ConfigureAwait(false);
+            if (bounds is { } found)
+            {
+                lock (PageBoundsCacheLock)
+                {
+                    _pageBoundsHwnd = hwnd;
+                    _pageBoundsAtUtc = DateTime.UtcNow;
+                    _pageBoundsCached = found;
+                }
+            }
+            return bounds;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static readonly object PageBoundsCacheLock = new();
+    private static readonly TimeSpan PageBoundsCacheTtl = TimeSpan.FromMilliseconds(700);
+    private static IntPtr _pageBoundsHwnd;
+    private static DateTime _pageBoundsAtUtc;
+    private static PageContentBounds? _pageBoundsCached;
+
+    private static PageContentBounds? ReadPageContentBounds(
+        IntPtr hwnd, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested) return null;
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root is null) return null;
+
+            var window = root.Current.BoundingRectangle;
+            if (window.IsEmpty || window.Width <= 1 || window.Height <= 1) return null;
+            var windowRight = window.Left + window.Width;
+            var windowBottom = window.Top + window.Height;
+
+            // Firefox names the pane that holds the page; its rect is exactly the content
+            // area (below the tab strip, nav bar and bookmarks toolbar).
+            if (cancellationToken.IsCancellationRequested) return null;
+            var panel = root.FindFirst(
+                TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.AutomationIdProperty, "tabbrowser-tabpanels"));
+            if (panel is not null)
+            {
+                System.Windows.Rect panelRect;
+                try { panelRect = panel.Current.BoundingRectangle; }
+                catch { panelRect = System.Windows.Rect.Empty; }
+
+                if (!panelRect.IsEmpty && panelRect.Width > 1 && panelRect.Height > 1)
+                {
+                    var left = (int)Math.Round(Math.Max(panelRect.Left, window.Left));
+                    var top = (int)Math.Round(Math.Max(panelRect.Top, window.Top));
+                    var right = (int)Math.Round(Math.Min(panelRect.Left + panelRect.Width, windowRight));
+                    var bottom = (int)Math.Round(Math.Min(panelRect.Top + panelRect.Height, windowBottom));
+                    var bounds = new PageContentBounds(left, top, right, bottom);
+                    if (!bounds.IsEmpty) return bounds;
+                }
+            }
+
+            // Other browsers (Chrome/Edge/Brave): the page begins below the address bar and
+            // the bookmarks toolbar (if shown). Browser chrome always lives in a narrow band
+            // at the very top of the window; a toolbar deeper in the page is page content.
+            var chromeBandBottom = window.Top + Math.Min(window.Height * 0.3, 260);
+            var topBound = window.Top;
+            System.Windows.Rect addressBarRect = System.Windows.Rect.Empty;
+            if (cancellationToken.IsCancellationRequested) return null;
+            var addressBar = FindAddressBarElement(root, cancellationToken);
+            if (addressBar is not null)
+            {
+                try { addressBarRect = addressBar.Current.BoundingRectangle; }
+                catch { addressBarRect = System.Windows.Rect.Empty; }
+
+                // A page form can carry the same automation id (in Chromium an element's
+                // automation id is its HTML id), so only a field in the chrome band counts.
+                if (addressBarRect.IsEmpty ||
+                    addressBarRect.Top > chromeBandBottom ||
+                    addressBarRect.Top < window.Top ||
+                    addressBarRect.Height > 120)
+                {
+                    addressBarRect = System.Windows.Rect.Empty;
+                }
+                else
+                {
+                    topBound = Math.Max(topBound, addressBarRect.Top + addressBarRect.Height);
+                }
+            }
+
+            if (cancellationToken.IsCancellationRequested) return null;
+            var toolbars = root.FindAll(
+                TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ToolBar));
+            foreach (AutomationElement toolbar in toolbars)
+            {
+                if (cancellationToken.IsCancellationRequested) return null;
+                System.Windows.Rect rect;
+                try { rect = toolbar.Current.BoundingRectangle; }
+                catch { continue; }
+                if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0) continue;
+
+                // Chrome rows span (nearly) the whole window and sit in the top band.
+                if (rect.Width < window.Width * 0.6) continue;
+                if (rect.Top < window.Top || rect.Top > chromeBandBottom) continue;
+
+                // Only rows above the address bar (tab strip) or a known bookmarks/nav
+                // toolbar count as chrome. A full-width ARIA toolbar inside the page does
+                // not, so the page header/search/filter above it stays clickable.
+                var isAboveAddressBar = !addressBarRect.IsEmpty && rect.Top <= addressBarRect.Top;
+                var chromeName = ToolbarLooksLikeChrome(toolbar);
+                if (!isAboveAddressBar && !chromeName) continue;
+
+                topBound = Math.Max(topBound, rect.Top + rect.Height);
+            }
+
+            var pageTop = (int)Math.Round(Math.Min(topBound, chromeBandBottom));
+            pageTop = (int)Math.Round(Math.Min(pageTop, windowBottom));
+            var pageLeft = (int)Math.Round(window.Left);
+            var pageRight = (int)Math.Round(windowRight);
+            var pageBottom = (int)Math.Round(windowBottom);
+            var page = new PageContentBounds(pageLeft, pageTop, pageRight, pageBottom);
+            return page.IsEmpty ? null : page;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Whether a toolbar is a known browser-chrome row (bookmarks/navigation).</summary>
+    private static bool ToolbarLooksLikeChrome(AutomationElement toolbar)
+    {
+        try
+        {
+            var id = (toolbar.Current.AutomationId ?? "").ToLowerInvariant();
+            var name = (toolbar.Current.Name ?? "").ToLowerInvariant();
+            return id is "personaltoolbar" or "placestoolbar" or "bookmarksbar" or
+                       "bookmarks-bar" or "nav-bar" or "tabstoolbar"
+                || id.Contains("bookmark", StringComparison.Ordinal)
+                || name.Contains("bookmark", StringComparison.Ordinal)
+                || name.Contains("bookmarks bar", StringComparison.Ordinal);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>A browser tab found through UIA: its title, UIA runtime id, selection state and strip position.</summary>
+    internal readonly record struct BrowserTab(
+        string Name, int[] RuntimeId, bool Selected, int Index, double Left);
+
+    /// <summary>
+    /// Best-effort UIA enumeration of the browser tab strip of <paramref name="hwnd"/>, in
+    /// left-to-right order. Only tab items in the browser chrome (top ~100 px of the window)
+    /// are returned, so a tab widget inside the page is ignored. Null when UIA could not read
+    /// the window; an empty list when the browser exposes no tab items (fullscreen, unknown
+    /// browser).
+    /// </summary>
+    internal static async Task<IReadOnlyList<BrowserTab>?> TryGetTabsAsync(
+        IntPtr hwnd, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (hwnd == IntPtr.Zero) return null;
+        try
+        {
+            return await Task.Run(() => ReadTabs(hwnd, cancellationToken))
+                .WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<BrowserTab>? ReadTabs(IntPtr hwnd, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested) return null;
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root is null) return null;
+
+            var windowRect = root.Current.BoundingRectangle;
+            if (windowRect.IsEmpty || windowRect.Height <= 0) return null;
+
+            var items = root.FindAll(
+                TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
+            var found = new List<BrowserTab>();
+            foreach (AutomationElement item in items)
+            {
+                if (cancellationToken.IsCancellationRequested) return null;
+
+                System.Windows.Rect rect;
+                try { rect = item.Current.BoundingRectangle; }
+                catch { continue; }
+                if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0) continue;
+
+                // Browser tabs live in the chrome at the very top of the window. Anything
+                // lower is a tab control inside the page and must never be closed as a tab.
+                var topOffset = rect.Top - windowRect.Top;
+                if (topOffset < 0 || topOffset > 100) continue;
+
+                var selected = false;
+                try
+                {
+                    if (item.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var pattern) &&
+                        pattern is SelectionItemPattern selection)
+                    {
+                        selected = selection.Current.IsSelected;
+                    }
+                }
+                catch { /* selection state is optional */ }
+
+                string name;
+                try { name = item.Current.Name ?? ""; }
+                catch { name = ""; }
+
+                int[] runtimeId;
+                try { runtimeId = item.GetRuntimeId() ?? Array.Empty<int>(); }
+                catch { runtimeId = Array.Empty<int>(); }
+
+                found.Add(new BrowserTab(name, runtimeId, selected, 0, rect.Left));
+            }
+
+            if (found.Count == 0) return found;
+            return found
+                .OrderBy(t => t.Left)
+                .Select((t, index) => t with { Index = index })
+                .ToList();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Selects the browser tab described by <paramref name="tab"/> through UIA. The caller
+    /// must verify the selection (see <see cref="TryGetTabsAsync"/>) before sending Ctrl+W:
+    /// a select that did not take effect would close the active tab instead.
+    /// </summary>
+    internal static async Task<bool> TrySelectTabAsync(
+        IntPtr hwnd, BrowserTab tab, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        try
+        {
+            return await Task.Run(() => SelectTab(hwnd, tab, cancellationToken))
+                .WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool SelectTab(IntPtr hwnd, BrowserTab tab, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested) return false;
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root is null) return false;
+
+            var items = root.FindAll(
+                TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
+            var candidates = new List<AutomationElement>();
+            foreach (AutomationElement item in items)
+            {
+                if (cancellationToken.IsCancellationRequested) return false;
+                try
+                {
+                    var rect = item.Current.BoundingRectangle;
+                    var windowRect = root.Current.BoundingRectangle;
+                    var topOffset = rect.Top - windowRect.Top;
+                    if (!rect.IsEmpty && rect.Width > 0 && rect.Height > 0 &&
+                        topOffset >= 0 && topOffset <= 100)
+                    {
+                        candidates.Add(item);
+                    }
+                }
+                catch { /* skip a vanished tab */ }
+            }
+
+            if (candidates.Count == 0) return false;
+            candidates = candidates.OrderBy(e =>
+            {
+                try { return e.Current.BoundingRectangle.Left; }
+                catch { return double.MaxValue; }
+            }).ToList();
+
+            AutomationElement? target = null;
+            if (tab.RuntimeId.Length > 0)
+            {
+                target = candidates.FirstOrDefault(e =>
+                {
+                    try { return e.GetRuntimeId().SequenceEqual(tab.RuntimeId); }
+                    catch { return false; }
+                });
+            }
+
+            if (target is null && tab.Name.Length > 0)
+            {
+                var nameMatches = candidates
+                    .Where(e => string.Equals(SafeName(e), tab.Name, StringComparison.Ordinal))
+                    .ToList();
+                if (nameMatches.Count == 1) target = nameMatches[0];
+            }
+
+            if (target is null && tab.Index >= 0 && tab.Index < candidates.Count)
+            {
+                target = candidates[tab.Index];
+            }
+
+            if (target is null) return false;
+            if (cancellationToken.IsCancellationRequested) return false;
+            if (!target.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var pattern) ||
+                pattern is not SelectionItemPattern selection)
+            {
+                return false;
+            }
+
+            selection.Select();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string SafeName(AutomationElement element)
+    {
+        try { return element.Current.Name ?? ""; }
+        catch { return ""; }
+    }
+}

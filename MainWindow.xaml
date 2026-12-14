@@ -1,0 +1,1104 @@
+<Window x:Class="LocalAiServer.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:local="clr-namespace:LocalAiServer"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d"
+        Title="Local AI Server"
+        Height="760" Width="1120"
+        MinHeight="480" MinWidth="480"
+        WindowStartupLocation="CenterScreen"
+        Icon="app.ico"
+        Background="{StaticResource BgBrush}"
+        Foreground="{StaticResource TextBrush}"
+        FontFamily="Segoe UI"
+        AllowDrop="True"
+        DragOver="Window_DragOver"
+        Drop="Window_Drop"
+        DragLeave="Window_DragLeave"
+        PreviewKeyDown="Window_PreviewKeyDown">
+
+    <Grid x:Name="RootGrid">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- ======================= App header ======================= -->
+        <Border Grid.Row="0"
+                Background="{StaticResource SidebarBrush}"
+                BorderBrush="{StaticResource BorderBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="16,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Image Source="app.ico" Width="30" Height="30" Margin="0,0,10,0" VerticalAlignment="Center" />
+                    <StackPanel VerticalAlignment="Center">
+                        <TextBlock Text="Local AI Server" FontSize="16" FontWeight="SemiBold" />
+                        <TextBlock Text="AI control panel"
+                                   FontSize="11"
+                                   Foreground="{StaticResource MutedBrush}"
+                                   Margin="0,1,0,0" />
+                    </StackPanel>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button x:Name="ToggleBtn"
+                            Content="Start"
+                            Style="{StaticResource AccentButton}"
+                            MinWidth="86"
+                            Click="ToggleServer_Click" />
+                    <Button x:Name="MenuBtn"
+                            Content="☰"
+                            Style="{StaticResource BaseButton}"
+                            Width="38"
+                            MinWidth="38"
+                            MaxWidth="38"
+                            FontSize="14"
+                            Margin="8,0,0,0"
+                            Click="MenuBtn_Click" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ======================= Status bar ======================= -->
+        <Border Grid.Row="1"
+                Background="{StaticResource CardBrush}"
+                BorderBrush="{StaticResource BorderBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="16,6">
+            <!-- Star/Auto columns so the detail text ellipsizes instead of drawing
+                 underneath the right-aligned network-chat link when space is tight. -->
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Grid Grid.Column="0" VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Ellipse x:Name="StatusDot"
+                                 Width="10" Height="10"
+                                 Fill="{StaticResource MutedBrush}"
+                                 VerticalAlignment="Center" />
+                        <TextBlock x:Name="StatusText"
+                                   Text="Stopped"
+                                   Margin="8,0,0,0"
+                                   FontWeight="SemiBold"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="1"
+                               x:Name="ServerDetailText"
+                               Text="No model selected"
+                               Foreground="{StaticResource MutedBrush}"
+                               FontSize="11"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                               Margin="10,0,0,0"
+                               VerticalAlignment="Center" />
+                </Grid>
+                <TextBlock Grid.Column="1"
+                           x:Name="WebChatText"
+                           Margin="12,0,0,0"
+                           HorizontalAlignment="Right"
+                           VerticalAlignment="Center"
+                           FontSize="11.5"
+                           Foreground="{StaticResource AccentBrush}"
+                           Cursor="Hand"
+                           ToolTip="Open the browser chat page in the default browser"
+                           MouseLeftButtonUp="WebChatText_MouseLeftButtonUp"
+                           Visibility="Collapsed" />
+            </Grid>
+        </Border>
+
+        <!-- ======================= No-engine alert (shown only when no AI engine is detected) ======================= -->
+        <Border x:Name="NoEngineBanner"
+                Grid.Row="2"
+                Visibility="Collapsed"
+                Background="{StaticResource ErrorBubbleBrush}"
+                BorderBrush="#6E2A30"
+                BorderThickness="0,0,0,1"
+                Padding="16,9">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                    <TextBlock Text="⚠  No local AI engine found"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               Foreground="{StaticResource DangerBrush}" />
+                    <TextBlock Text="Local AI Server needs a local AI engine installed on this PC (Basalt, llama.cpp or Ollama). Install one, then press Re-check: the steps are in About (☰ menu)."
+                               FontSize="11.5"
+                               Foreground="{StaticResource MutedBrush}"
+                               TextWrapping="Wrap"
+                               Margin="0,3,0,0" />
+                </StackPanel>
+                <StackPanel Grid.Column="1"
+                            Orientation="Horizontal"
+                            VerticalAlignment="Center"
+                            Margin="16,0,0,0">
+                    <Button Content="How to install"
+                            Style="{StaticResource AccentButton}"
+                            Click="OpenInstallGuide_Click" />
+                    <Button Content="Re-check"
+                            ToolTip="Look again for Basalt, llama.cpp or Ollama on this PC"
+                            Style="{StaticResource BaseButton}"
+                            Margin="8,0,0,0"
+                            Click="RecheckEngines_Click" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ======================= Chat (shared ChatView, mirrored by QuickChatWindow) ======================= -->
+        <local:ChatView x:Name="MainChatView" Grid.Row="3" />
+
+        <!-- ======================= Menu panel ======================= -->
+        <Border x:Name="MenuPanel"
+                Grid.Row="1"
+                Grid.RowSpan="3"
+                Panel.ZIndex="10"
+                Width="322"
+                HorizontalAlignment="Right"
+                Visibility="Collapsed"
+                Background="{StaticResource SidebarBrush}"
+                BorderBrush="{StaticResource BorderBrush}"
+                BorderThickness="1,0,0,0">
+            <Grid Margin="16,14,16,12">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <TextBlock Grid.Row="0" Text="MENU" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
+
+                <Button x:Name="SettingsTab"
+                        Grid.Row="1"
+                        Margin="0,12,0,0"
+                        Style="{StaticResource MenuTabButton}"
+                        Click="MenuSettings_Click">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="‹" FontSize="13" />
+                        <TextBlock Text="Settings" FontSize="12.5" Margin="8,0,0,0" />
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="StatusTab"
+                        Grid.Row="2"
+                        Margin="0,8,0,0"
+                        Style="{StaticResource MenuTabButton}"
+                        Click="MenuStatus_Click">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="‹" FontSize="13" />
+                        <TextBlock Text="Status" FontSize="12.5" Margin="8,0,0,0" />
+                        <Border Background="#14351F"
+                                CornerRadius="8"
+                                Padding="7,1"
+                                Margin="10,0,0,0"
+                                VerticalAlignment="Center">
+                            <TextBlock Text="live usage"
+                                       FontSize="10.5"
+                                       Foreground="{StaticResource SuccessBrush}" />
+                        </Border>
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="AboutTab"
+                        Grid.Row="3"
+                        Margin="0,8,0,0"
+                        Style="{StaticResource MenuTabButton}"
+                        Click="MenuAbout_Click">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="‹" FontSize="13" />
+                        <TextBlock Text="About" FontSize="12.5" Margin="8,0,0,0" />
+                        <Border Background="#2E2E2E"
+                                CornerRadius="8"
+                                Padding="7,1"
+                                Margin="10,0,0,0"
+                                VerticalAlignment="Center">
+                            <TextBlock x:Name="MenuVersionText"
+                                       Text="v0.2"
+                                       FontSize="10.5"
+                                       Foreground="{StaticResource MutedBrush}" />
+                        </Border>
+                    </StackPanel>
+                </Button>
+
+
+                <!-- Log header -->
+                <Grid Grid.Row="4" Margin="0,20,0,7">
+                    <TextBlock Text="SERVER LOG"
+                               Style="{StaticResource SectionLabel}"
+                               VerticalAlignment="Center" />
+                    <StackPanel Orientation="Horizontal"
+                                HorizontalAlignment="Right"
+                                VerticalAlignment="Center">
+                        <Button x:Name="ExportLogBtn"
+                                Content="Export"
+                                Style="{StaticResource GhostButton}"
+                                FontSize="11"
+                                Padding="8,3"
+                                Click="ExportLog_Click" />
+                        <Button x:Name="ExpandLogBtn"
+                                Content="⤢ Expand"
+                                Style="{StaticResource GhostButton}"
+                                FontSize="11"
+                                Padding="8,3"
+                                Click="ExpandLog_Click" />
+                    </StackPanel>
+                </Grid>
+
+                <!-- Log -->
+                <Border Grid.Row="5"
+                        Background="#0C0C0C"
+                        BorderBrush="{StaticResource BorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="8">
+                    <TextBox x:Name="LogBox"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             Foreground="#D9D9D9"
+                             FontFamily="Consolas"
+                             FontSize="10.5"
+                             Padding="0"
+                             IsReadOnly="True"
+                             TextWrapping="NoWrap"
+                             VerticalScrollBarVisibility="Auto"
+                             HorizontalScrollBarVisibility="Auto" />
+                </Border>
+
+            </Grid>
+        </Border>
+
+        <!-- ======================= Settings panel (expands left from the menu) ======================= -->
+        <Border x:Name="SettingsPanel"
+                Grid.Row="1"
+                Grid.RowSpan="3"
+                Panel.ZIndex="15"
+                Width="560"
+                Margin="0,0,322,0"
+                HorizontalAlignment="Right"
+                Visibility="Collapsed"
+                Background="{StaticResource SidebarBrush}"
+                BorderBrush="{StaticResource BorderBrush}"
+                BorderThickness="1,0,0,0">
+            <Grid Margin="18,14,18,14">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,12">
+                    <TextBlock Text="Settings" Style="{StaticResource SectionLabel}" FontSize="15" VerticalAlignment="Center" />
+                    <Button Content="&#x00D7;"
+                            ToolTip="Back to menu"
+                            Style="{StaticResource GhostButton}"
+                            FontSize="17"
+                            Padding="10,2"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center"
+                            Click="CloseSettings_Click" />
+                </Grid>
+
+                <ScrollViewer x:Name="SettingsScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PreviewMouseWheel="PageScrollViewer_PreviewMouseWheel">
+                    <local:ResponsiveCardPanel Margin="0,0,10,0"
+                                               MinColumnWidth="380"
+                                               MaxColumnWidth="560"
+                                               MaxColumns="4"
+                                               BalanceRows="True"
+                                               ColumnGap="14">
+                        <!-- ===== General ===== -->
+                        <Border local:ResponsiveCardPanel.Order="0" Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,12">
+                                    <TextBlock Text="General" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
+                                </Grid>
+
+                                <CheckBox x:Name="RunAtStartupCheck"
+                                          Margin="0,0,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Open at Windows startup" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="MinimizeToTrayCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Minimize to tray when closing the window" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="OnlineModeCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Online mode (web search)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="KeepOnTopDuringTaskCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Keep the chat window on top while a task is running (watch progress live)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="BypassConfirmationsCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Run task actions without asking for permission (not recommended)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <TextBlock Text="Quick chat hotkey (global)" Style="{StaticResource FieldLabel}" />
+                                <StackPanel Orientation="Horizontal">
+                                    <Button x:Name="QuickChatHotkeyBtn"
+                                            Style="{StaticResource BaseButton}"
+                                            Background="Transparent"
+                                            Padding="0"
+                                            MinWidth="0"
+                                            MinHeight="28"
+                                            VerticalAlignment="Center"
+                                            Click="QuickChatHotkeyBtn_Click"
+                                            PreviewKeyDown="QuickChatHotkeyBtn_PreviewKeyDown" />
+                                    <Button Content="&#x2715; Clear"
+                                            ToolTip="Disable the hotkey"
+                                            Style="{StaticResource GhostButton}"
+                                            VerticalAlignment="Center"
+                                            Margin="10,0,0,0"
+                                            Click="ClearQuickChatHotkey_Click" />
+                                </StackPanel>
+
+
+                                <!-- ===== AI engine / remote API (includes the local server settings in Local mode) ===== -->
+                            </StackPanel>
+                        </Border>
+                        <Border local:ResponsiveCardPanel.Order="2" Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock Text="AI Engine" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+
+                                <TextBlock Text="AI source" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
+                                <ComboBox x:Name="AiSourceCombo"
+                                          SelectionChanged="AiSourceCombo_SelectionChanged" />
+
+                                <StackPanel x:Name="RemotePanel">
+                                    <TextBlock Text="Provider" Style="{StaticResource FieldLabel}" />
+                                    <ComboBox x:Name="RemoteProviderCombo"
+                                              SelectionChanged="RemoteProviderCombo_SelectionChanged" />
+
+                                    <TextBlock Text="API base URL" Style="{StaticResource FieldLabel}" />
+                                    <TextBox x:Name="RemoteBaseUrlBox"
+                                             LostFocus="RemoteBaseUrl_LostFocus"
+                                             ToolTip="OpenAI-compatible base URL, e.g. https://generativelanguage.googleapis.com/v1beta/openai" />
+
+                                    <TextBlock Text="API key" Style="{StaticResource FieldLabel}" />
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <PasswordBox x:Name="RemoteApiKeyBox"
+                                                     LostFocus="RemoteApiKeyBox_LostFocus"
+                                                     ToolTip="Stored encrypted (Windows DPAPI) for this user, never in plain text in the settings file" />
+                                        <TextBox x:Name="RemoteApiKeyTextBox"
+                                                 Visibility="Collapsed"
+                                                 LostFocus="RemoteApiKeyTextBox_LostFocus" />
+                                        <CheckBox x:Name="RemoteShowKeyCheck"
+                                                  Grid.Column="1"
+                                                  Content="Show" Foreground="{StaticResource LabelBrush}"
+                                                  VerticalAlignment="Center"
+                                                  Margin="10,0,0,0"
+                                                  Checked="RemoteShowKeyCheck_Changed"
+                                                  Unchecked="RemoteShowKeyCheck_Changed" />
+                                    </Grid>
+
+                                    <TextBlock Text="Model" Style="{StaticResource FieldLabel}" />
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox x:Name="RemoteModelCombo"
+                                                  Grid.Column="0"
+                                                  IsEditable="True"
+                                                  LostFocus="RemoteModelCombo_LostFocus"
+                                                  ToolTip="Pick from the fetched list, or type a model id and press Tab" />
+                                        <Button x:Name="RemoteRefreshModelsBtn" MinWidth="96"
+                                                Grid.Column="1"
+                                                Content="Refresh"
+                                                Style="{StaticResource BaseButton}"
+                                                Margin="8,0,0,0"
+                                                Click="RemoteRefreshModels_Click" />
+                                    </Grid>
+
+                                    <Grid Margin="0,12,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="RemoteDeleteBtn"
+                                                Content="Delete profile"
+                                                Style="{StaticResource BaseButton}"
+                                                HorizontalAlignment="Left"
+                                                Click="RemoteDelete_Click" />
+                                        <Button x:Name="RemoteTestBtn"
+                                                Grid.Column="2"
+                                                Content="Test connection"
+                                                Style="{StaticResource AccentButton}"
+                                                Click="RemoteTest_Click" />
+                                    </Grid>
+                                    <TextBlock x:Name="RemoteStatusText"
+                                               FontSize="11.5"
+                                               TextWrapping="Wrap"
+                                               Foreground="{StaticResource MutedBrush}"
+                                               Margin="2,6,0,0"
+                                               Text="Press Refresh for models, or type one." />
+
+
+                                </StackPanel>
+
+
+                                <!-- ===== Local server settings (part of AI SOURCE; hidden in Remote mode) ===== -->
+
+                                <TextBlock x:Name="ServerSectionHint" Text="Auto-detected on startup."
+                                           FontSize="11"
+                                           TextWrapping="Wrap"
+                                           Foreground="{StaticResource LabelBrush}"
+                                           Margin="0,6,0,0" />
+
+                                <TextBlock x:Name="EngineLabel" Text="AI engine" Style="{StaticResource FieldLabel}" />
+                                <ComboBox x:Name="EngineCombo"
+                                          SelectionChanged="EngineCombo_SelectionChanged" />
+
+                                <TextBlock x:Name="ModelsFolderLabel" Text="Models folder" Style="{StaticResource FieldLabel}" />
+                                <Grid x:Name="ModelsFolderGrid">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="ModelsFolderBox"
+                                             LostFocus="ModelsFolderBox_LostFocus"
+                                             ToolTip="Relative to the app folder, default: AiModels next to the exe. Enter a full path for a folder elsewhere." />
+                                    <Button x:Name="ModelsBrowseBtn" MinWidth="96"
+                                            Grid.Column="1"
+                                            Content="Browse"
+                                            Style="{StaticResource BaseButton}"
+                                            Margin="8,0,0,0"
+                                            Click="BrowseModelsFolder_Click" />
+                                </Grid>
+
+                                <!-- Model picker -->
+                                <StackPanel x:Name="ModelSectionPanel" Margin="0,0,0,0">
+                                    <TextBlock Text="Model" Style="{StaticResource FieldLabel}" />
+                                    <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                        <ComboBox x:Name="ModelCombo"
+                                                  SelectionChanged="ModelCombo_SelectionChanged">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <TextBlock Text="{Binding Display}" TextTrimming="CharacterEllipsis" />
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <TextBlock x:Name="ModelPlaceholder"
+                                                   Text="Select a model…"
+                                                   FontSize="12.5"
+                                                   Foreground="{StaticResource MutedBrush}"
+                                                   Margin="12,0,0,0"
+                                                   VerticalAlignment="Center"
+                                                   IsHitTestVisible="False"
+                                                   Visibility="Collapsed" />
+                                    <Button x:Name="RefreshModelsBtn" MinWidth="96"
+                                            Grid.Column="1"
+                                            Content="Refresh models"
+                                            Style="{StaticResource BaseButton}"
+                                            Margin="8,0,0,0"
+                                            Click="RefreshModels_Click" />
+                                    </Grid>
+                            <Border x:Name="NoModelsHintBorder" Background="#2A2100" BorderBrush="#7A5C14" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,6,0,0" Visibility="Collapsed">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="⚠" Foreground="#E8B93E" FontSize="14" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="NoModelsHint"
+                                                   Grid.Column="1"
+                                                   Text="No .basalt models found. Drop Basalt model files (.basalt) into the models folder or change the folder in Settings."
+                                                   FontSize="11"
+                                                   TextWrapping="Wrap"
+                                                   Foreground="{StaticResource MutedBrush}"
+                                                   />
+                                    </Grid>
+                                            <Button x:Name="OpenModelsFolderBtn" VerticalAlignment="Center"
+                                                    Grid.Column="1"
+                                                    Content="Open folder"
+                                                    Style="{StaticResource BaseButton}"
+                                                    Click="OpenModelsFolder_Click" />
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <TextBlock x:Name="PortLabel" Text="Port (auto-detected)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="0" Margin="2,12,10,5" />
+                                    <TextBlock x:Name="ContextLabel" Text="Max context" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" />
+
+                                    <TextBox x:Name="PortBox" Grid.Row="1" Grid.Column="0" Margin="0,0,10,0"
+                                             IsReadOnly="True"
+                                             ToolTip="Detected from the running engine. Defaults: 8080 for Basalt / llama.cpp, 11434 for Ollama." />
+                                    <TextBox x:Name="ContextBox" Grid.Row="1" Grid.Column="1"
+                                             TextChanged="NumericSetting_TextChanged"
+                                             LostFocus="NumericSetting_LostFocus" />
+
+                                    <TextBlock x:Name="ContextRecommendationText" Grid.Row="2" Grid.Column="1"
+                                               FontSize="10.5" TextWrapping="Wrap"
+                                               Foreground="{StaticResource MutedBrush}"
+                                               Margin="2,6,0,0" Text="Checking PC…" />
+                                </Grid>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <TextBlock x:Name="TempLabel" Text="Temperature (0 - 2)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="0" Margin="2,12,10,5" />
+                                    <TextBlock x:Name="MaxTokensLabel" Text="Max tokens (-1 = unlimited)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" />
+
+                                    <TextBox x:Name="TempBox" Grid.Row="1" Grid.Column="0" Margin="0,0,10,0"
+                                             TextChanged="NumericSetting_TextChanged"
+                                             LostFocus="NumericSetting_LostFocus" />
+                                    <TextBox x:Name="MaxTokensBox" Grid.Row="1" Grid.Column="1"
+                                             TextChanged="NumericSetting_TextChanged"
+                                             LostFocus="NumericSetting_LostFocus"
+                                             ToolTip="An upper bound, not a fixed value: each request automatically uses only what is left after the prompt, so a long agent task never exceeds the Max context window (which would be rejected). -1 = as much as fits." />
+
+                                    <TextBlock x:Name="MaxTokensRecommendationText" Grid.Row="2" Grid.Column="1"
+                                               FontSize="10.5" TextWrapping="Wrap"
+                                               Foreground="{StaticResource MutedBrush}"
+                                               Margin="2,6,0,0" Text="Checking PC…" />
+                                </Grid>
+
+
+
+
+                                <!-- ===== System operation ===== -->
+                            </StackPanel>
+                        </Border>
+                        <Border local:ResponsiveCardPanel.Order="1" Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock Text="System Operation" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+
+                                <TextBlock Text="Resources folder" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="ResourcesFolderBox"
+                                             LostFocus="ResourcesFolderBox_LostFocus"
+                                             ToolTip="Relative to the app folder, default: Resources next to the exe. Enter a full path for a folder elsewhere." />
+                                    <Button x:Name="ResourcesBrowseBtn" MinWidth="96"
+                                            Grid.Column="1"
+                                            Content="Browse"
+                                            Style="{StaticResource BaseButton}"
+                                            Margin="8,0,0,0"
+                                            Click="BrowseResourcesFolder_Click" />
+                                </Grid>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                        <TextBlock Text="Agent inactivity timeout (seconds)" Style="{StaticResource FieldLabel}" />
+                                        <TextBox x:Name="AgentTimeLimitBox"
+                                                 TextChanged="NumericSetting_TextChanged"
+                                                 LostFocus="NumericSetting_LostFocus"
+                                                 ToolTip="How long a tool-using (agent) task in desktop chat may go without progress before it is stopped, so tasks cannot loop or stall forever. Progress means a plan step changing status (set_plan/update_plan: in-progress, done, failed, blocked) or an action tool succeeding (open/click/type/run/write…); each resets the countdown shown above the chat composer. Read-only checks (screenshots, listing, reading) do not reset it. 0 = no limit; when set, minimum is 5 seconds. The clock runs while approval dialogs are open, but a step you already approved still finishes." />
+                                    </StackPanel>
+                                </Grid>
+
+                                <TextBlock Text="System prompt" Style="{StaticResource FieldLabel}" />
+                                <TextBox x:Name="SystemPromptBox"
+                                         LostFocus="SystemPromptBox_LostFocus"
+                                         AcceptsReturn="True"
+                                         TextWrapping="Wrap"
+                                         MinHeight="70"
+                                         VerticalScrollBarVisibility="Auto" />
+                            </StackPanel>
+                        </Border>
+
+
+                        <Border local:ResponsiveCardPanel.Order="3" Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock Text="Network Chat" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+
+                                <CheckBox x:Name="WebChatEnabledCheck"
+                                          Margin="0,0,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Allow browser chat on this network" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="WebChatHttpsCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Use HTTPS (self-signed)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="AllowBrowserPcReadCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed"
+                                          ToolTip="When on, LAN browser chat gets the same read-only PC tools as desktop chat (system info, finding/reading files, display/window info, volume read, screenshots). Write, edit, delete, download, open, run and click/type tools stay unavailable in the browser: read-only. Anyone who can open the browser page can read files and see screenshots while this is on, so keep it off on untrusted networks.">
+                                    <TextBlock Text="Allow browser chat to READ this PC (files + screen, read-only - never write/edit/delete)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <TextBlock Text="Network chat port" Style="{StaticResource FieldLabel}" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="WebChatPortBox" Width="110"
+                                             LostFocus="NumericSetting_LostFocus"
+                                             ToolTip="Must differ from the AI server port (8080 for Basalt / llama.cpp, 11434 for Ollama)." />
+                                    <Button Grid.Column="1"
+                                            Content="Allow through Windows Firewall…"
+                                            Style="{StaticResource BaseButton}"
+                                            HorizontalAlignment="Left"
+                                            Margin="8,0,0,0"
+                                            ToolTip="Shows a Windows admin prompt (UAC) once to allow incoming network-chat connections from this network on the port at left"
+                                            Click="AllowFirewall_Click" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                    </local:ResponsiveCardPanel>
+                </ScrollViewer>
+
+                <Grid Grid.Row="2" Margin="0,14,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Button Content="⟳ Restore defaults"
+                            Style="{StaticResource BaseButton}"
+                            HorizontalAlignment="Left"
+                            Click="RestoreDefaults_Click" />
+                    <TextBlock Grid.Column="1"
+                               Text="✓ Changes are saved automatically."
+                               FontSize="11"
+                               Foreground="{StaticResource MutedBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center"
+                               Margin="12,0,0,0" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- ======================= About panel (expands left from the menu, like Settings) ======================= -->
+        <Border x:Name="AboutPanel"
+                Grid.Row="1"
+                Grid.RowSpan="3"
+                Panel.ZIndex="16"
+                Width="560"
+                Margin="0,0,322,0"
+                HorizontalAlignment="Right"
+                Visibility="Collapsed"
+                Background="{StaticResource SidebarBrush}"
+                BorderBrush="{StaticResource BorderBrush}"
+                BorderThickness="1,0,0,0">
+            <Grid Margin="18,14,18,14">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,12">
+                    <TextBlock Text="About" Style="{StaticResource SectionLabel}" FontSize="15" VerticalAlignment="Center" />
+                    <Button Content="&#x00D7;"
+                            ToolTip="Back to menu"
+                            Style="{StaticResource GhostButton}"
+                            FontSize="17"
+                            Padding="10,2"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center"
+                            Click="CloseAbout_Click" />
+                </Grid>
+
+                <ScrollViewer x:Name="AboutScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PreviewMouseWheel="PageScrollViewer_PreviewMouseWheel">
+                    <local:ResponsiveCardPanel Margin="0,0,10,0"
+                                               MinColumnWidth="380"
+                                               MaxColumnWidth="560"
+                                               MaxColumns="4"
+                                               BalanceRows="True"
+                                               ColumnGap="14">
+                        <Border Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <Grid>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Image Source="app.ico" Width="38" Height="38" Margin="0,0,12,0" VerticalAlignment="Center" />
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="Local AI Server" FontSize="17" FontWeight="SemiBold" />
+                                            <Border Background="{StaticResource CardHoverBrush}" CornerRadius="10" Padding="8,2" Margin="0,3,0,0" HorizontalAlignment="Left">
+                                                <TextBlock x:Name="AboutVersionText" Text="v0.2" FontSize="10.5" Foreground="{StaticResource MutedBrush}" />
+                                            </Border>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Grid>
+
+                                <TextBlock Text="DEVELOPER" Style="{StaticResource SectionLabel}" Foreground="{StaticResource LabelBrush}" Margin="0,14,0,6" />
+                                <TextBlock Text="Jonathan Wong" FontSize="14" FontWeight="SemiBold" Margin="0,8,0,0" />
+                                <TextBlock Text="Embedded Firmware Developer · Melbourne, Australia"
+                                           FontSize="11.5"
+                                           Foreground="{StaticResource MutedBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,2,0,0" />
+                                <TextBlock Text="Local AI Server is a desktop tool designed to combine multiple actions and tasks, simplify it into one single request." FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" />
+                            </StackPanel>
+                        </Border>
+
+
+
+
+                        <Border Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,6">
+                                    <TextBlock x:Name="InstallGuideHeading"
+                                               Text="Basalt"
+                                               FontSize="13"
+                                               FontWeight="SemiBold"
+                                               VerticalAlignment="Center" />
+                                    <Border HorizontalAlignment="Right"
+                                            VerticalAlignment="Center"
+                                            Background="#2E2E2E"
+                                            CornerRadius="8"
+                                            Padding="8,2">
+                                        <TextBlock Text="Blackwell GPU + CUDA 13"
+                                                   FontSize="10.5"
+                                                   Foreground="{StaticResource MutedBrush}" />
+                                    </Border>
+                                </Grid>
+                                <Grid Margin="4,6,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="1" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Install " />
+                                        <Hyperlink NavigateUri="https://www.nvidia.com/drivers"
+                                                   RequestNavigate="ExternalLink_RequestNavigate"
+                                                   ToolTip="Open download page"
+                                                   Foreground="{StaticResource AccentBrush}">NVIDIA driver</Hyperlink>
+                                        <Run Text=" (a Blackwell GPU is required)" />
+                                    </TextBlock>
+                                </Grid>
+                                <Grid Margin="4,4,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="2" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Install " />
+                                        <Hyperlink NavigateUri="https://developer.nvidia.com/cuda-downloads"
+                                                   RequestNavigate="ExternalLink_RequestNavigate"
+                                                   ToolTip="Open download page"
+                                                   Foreground="{StaticResource AccentBrush}">CUDA 13</Hyperlink>
+                                    </TextBlock>
+                                </Grid>
+                                <Grid Margin="4,4,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="3" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Install " />
+                                        <Hyperlink NavigateUri="https://www.python.org/downloads/"
+                                                   RequestNavigate="ExternalLink_RequestNavigate"
+                                                   ToolTip="Open download page"
+                                                   Foreground="{StaticResource AccentBrush}">Python 3.12</Hyperlink>
+                                        <Run Text=", tick “Add to PATH”" />
+                                    </TextBlock>
+                                </Grid>
+                                <Grid Margin="4,4,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="4" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Download " />
+                                        <Hyperlink NavigateUri="https://github.com/jesdga95/basalt/releases"
+                                                   RequestNavigate="ExternalLink_RequestNavigate"
+                                                   ToolTip="Open download page"
+                                                   Foreground="{StaticResource AccentBrush}">Basalt</Hyperlink>
+                                        <Run Text=", unzip to C:\Basalt or C:\Development\AiModel" />
+                                    </TextBlock>
+                                </Grid>
+                                <Grid Margin="4,4,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="5" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Download a " />
+                                        <Hyperlink NavigateUri="https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"
+                                                   RequestNavigate="ExternalLink_RequestNavigate"
+                                                   ToolTip="Open model page"
+                                                   Foreground="{StaticResource AccentBrush}">.basalt model</Hyperlink>
+                                        <Run Text=" into your models folder" />
+                                    </TextBlock>
+                                </Grid>
+                                <Grid Margin="4,4,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="6" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Re-check" FontWeight="SemiBold" />
+                                        <Run Text=", select Basalt in Settings, press Start" />
+                                    </TextBlock>
+                                </Grid>
+                                <Border Background="#1B2A3A" BorderBrush="#33506E" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="4,10,0,0">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="24" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="ⓘ" Foreground="#7FB3E8" FontSize="14" VerticalAlignment="Top" />
+                                        <TextBlock Grid.Column="1" Text="No manual Python step: on first Start the app creates Basalt's .venv and installs requirements.txt automatically when they are missing (one-time, needs network); basalt serve starts the Python server itself."
+                                                   FontSize="11.5"
+                                                   Foreground="{StaticResource TextBrush}"
+                                                   TextWrapping="Wrap" />
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,6">
+                                    <TextBlock Text="llama.cpp"
+                                               FontSize="13"
+                                               FontWeight="SemiBold"
+                                               VerticalAlignment="Center" />
+                                    <Border HorizontalAlignment="Right"
+                                            VerticalAlignment="Center"
+                                            Background="#2E2E2E"
+                                            CornerRadius="8"
+                                            Padding="8,2">
+                                        <TextBlock Text="CPU / CUDA / Vulkan prebuilt"
+                                                   FontSize="10.5"
+                                                   Foreground="{StaticResource MutedBrush}" />
+                                    </Border>
+                                </Grid>
+                                <Grid Margin="4,6,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="1" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Run " />
+                                        <Hyperlink Tag="winget install ggml.llamacpp"
+                                                   Click="CopyCommand_Click"
+                                                   ToolTip="Click to copy"
+                                                   Foreground="{StaticResource AccentBrush}"
+                                                   FontFamily="Consolas" Background="#242424"
+                                                   FontSize="12">winget install ggml.llamacpp</Hyperlink>
+                                        <Run Text=", or download the " />
+                                        <Hyperlink NavigateUri="https://github.com/ggml-org/llama.cpp/releases"
+                                                   RequestNavigate="ExternalLink_RequestNavigate"
+                                                   ToolTip="Open download page"
+                                                   Foreground="{StaticResource AccentBrush}">zip</Hyperlink>
+                                    </TextBlock>
+                                </Grid>
+                                <Grid Margin="4,4,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="2" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="If unzipped: add its folder to PATH" />
+                                    </TextBlock>
+                                </Grid>
+                                <Grid Margin="4,4,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="3" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Download a .gguf model into your models folder" />
+                                    </TextBlock>
+                                </Grid>
+                                <Grid Margin="4,4,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="4" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Re-check" FontWeight="SemiBold" />
+                                        <Run Text=", select llama.cpp in Settings, press Start" />
+                                    </TextBlock>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,6">
+                                    <TextBlock Text="Ollama"
+                                               FontSize="13"
+                                               FontWeight="SemiBold"
+                                               VerticalAlignment="Center" />
+                                    <Border HorizontalAlignment="Right"
+                                            VerticalAlignment="Center"
+                                            Background="#2E2E2E"
+                                            CornerRadius="8"
+                                            Padding="8,2">
+                                        <TextBlock Text="simplest install"
+                                                   FontSize="10.5"
+                                                   Foreground="{StaticResource MutedBrush}" />
+                                    </Border>
+                                </Grid>
+                                <Grid Margin="4,6,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="1" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Install " />
+                                        <Hyperlink NavigateUri="https://ollama.com/download"
+                                                   RequestNavigate="ExternalLink_RequestNavigate"
+                                                   ToolTip="Open download page"
+                                                   Foreground="{StaticResource AccentBrush}">Ollama</Hyperlink>
+                                        <Run Text=", or run " />
+                                        <Hyperlink Tag="irm https://ollama.com/install.ps1 | iex"
+                                                   Click="CopyCommand_Click"
+                                                   ToolTip="Click to copy"
+                                                   Foreground="{StaticResource AccentBrush}"
+                                                   FontFamily="Consolas" Background="#242424"
+                                                   FontSize="11.5">irm https://ollama.com/install.ps1 | iex</Hyperlink>
+                                    </TextBlock>
+                                </Grid>
+                                <Grid Margin="4,4,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="2" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Run " />
+                                        <Hyperlink Tag="ollama pull llama3.1"
+                                                   Click="CopyCommand_Click"
+                                                   ToolTip="Click to copy"
+                                                   Foreground="{StaticResource AccentBrush}"
+                                                   FontFamily="Consolas" Background="#242424"
+                                                   FontSize="12">ollama pull llama3.1</Hyperlink>
+                                    </TextBlock>
+                                </Grid>
+                                <Grid Margin="4,4,0,0">
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="3" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
+                                        <Run Text="Re-check" FontWeight="SemiBold" />
+                                        <Run Text=", select Ollama in Settings, press Start" />
+                                    </TextBlock>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+
+                    </local:ResponsiveCardPanel>
+                </ScrollViewer>
+            </Grid>
+        </Border>
+
+        <!-- ======================= Status panel (expands left from the menu, like Settings) ======================= -->
+        <!-- Content is the StatusView, assigned in code (it needs the server/web/chat wiring). -->
+        <Border x:Name="StatusPanel"
+                Grid.Row="1"
+                Grid.RowSpan="3"
+                Panel.ZIndex="17"
+                Width="560"
+                Margin="0,0,322,0"
+                HorizontalAlignment="Right"
+                Visibility="Collapsed"
+                Background="{StaticResource SidebarBrush}"
+                BorderBrush="{StaticResource BorderBrush}"
+                BorderThickness="1,0,0,0" />
+
+        <!-- Full-window server log (toggled by the Expand button / Esc) -->
+        <Border x:Name="LogOverlay"
+                Grid.RowSpan="4"
+                Visibility="Collapsed"
+                Panel.ZIndex="20"
+                Background="{StaticResource BgBrush}">
+            <Grid Margin="20,16">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid>
+                    <TextBlock Text="Server log"
+                               FontSize="16"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+                    <Button Content="Close  (Esc)"
+                            Style="{StaticResource BaseButton}"
+                            HorizontalAlignment="Right"
+                            Click="CollapseLog_Click" />
+                </Grid>
+                <Border Grid.Row="1"
+                        Margin="0,12,0,0"
+                        Background="#0C0C0C"
+                        BorderBrush="{StaticResource BorderBrush}"
+                        BorderThickness="1"
+                        CornerRadius="10"
+                        Padding="10">
+                    <TextBox x:Name="LogBoxBig"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             Foreground="#D9D9D9"
+                             FontFamily="Consolas"
+                             FontSize="12"
+                             IsReadOnly="True"
+                             TextWrapping="Wrap"
+                             VerticalScrollBarVisibility="Auto"
+                             HorizontalScrollBarVisibility="Disabled" />
+                </Border>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

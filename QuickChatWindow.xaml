@@ -1,0 +1,25 @@
+<Window x:Class="LocalAiServer.QuickChatWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:local="clr-namespace:LocalAiServer"
+        mc:Ignorable="d"
+        Title="Local AI Server: Chat"
+        Width="420" Height="580"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Topmost="True"
+        WindowStartupLocation="Manual"
+        Icon="app.ico"
+        Background="{StaticResource BgBrush}"
+        Foreground="{StaticResource TextBrush}"
+        FontFamily="Segoe UI"
+        PreviewKeyDown="Window_PreviewKeyDown"
+        Closing="Window_Closing">
+
+    <!-- Just the chat itself: no heading/chrome. Behaves like a search box:
+         it hides itself when it loses focus. -->
+    <local:ChatView x:Name="QuickChatView" ShowHeader="False" />
+</Window>

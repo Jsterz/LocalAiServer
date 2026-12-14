@@ -1,0 +1,94 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>LocalAiServer</AssemblyName>
+    <RootNamespace>LocalAiServer</RootNamespace>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest.xml</ApplicationManifest>
+    <Product>Local AI Server</Product>
+    <AssemblyTitle>Local AI Server</AssemblyTitle>
+    <Version>0.2.0</Version>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <!-- Restore RID assets for both debug and release so Clean/Publish do not fail after switching configurations. -->
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+  </PropertyGroup>
+
+  <!--
+    Release builds publish a single self-contained exe into bin\Release.
+    Debug builds keep the normal bin\Debug\net10.0-windows layout.
+  -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <OutputPath>$(MSBuildProjectDirectory)\bin\Release\_build\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <PublishDir>$(MSBuildProjectDirectory)\bin\Release\</PublishDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="app.ico" />
+    <!-- System.Security.Cryptography.ProtectedData ships in the shared framework (no PackageReference needed). -->
+    <PackageReference Include="System.Speech" Version="10.0.0" />
+  </ItemGroup>
+
+  <!-- Runs the single-file publish after a successful Release build, then starts the new exe. -->
+  <Target Name="PublishSingleExeAfterBuild"
+          AfterTargets="Build"
+          Condition="'$(Configuration)' == 'Release' and '$(DesignTimeBuild)' != 'true' and '$(PublishOnBuildRunning)' != 'true'">
+    <MSBuild Projects="$(MSBuildProjectFullPath)"
+             Targets="Publish"
+             Properties="Configuration=$(Configuration);NoBuild=true;PublishOnBuildRunning=true" />
+
+    <!-- Short delay lets a pending "dotnet publish" finish writing before the exe is started. -->
+    <Exec Command="cmd /c start &quot;&quot; /min powershell -NoProfile -WindowStyle Hidden -Command &quot;Start-Sleep -Milliseconds 1500; Start-Process -FilePath '$(PublishDir)LocalAiServer.exe'&quot;"
+          ContinueOnError="true" />
+  </Target>
+
+  <!--
+    Clean empties bin\$(Configuration), including the untracked
+    LocalAiServer.json that lives next to the exe.
+
+    Release: everything inside bin\Release is deleted, the published exe,
+    the _build output, and the runtime folders (AiModels, Resources) with
+    their contents, and bin\Release is recreated empty. So keep any model
+    or reference files that must survive a Release clean out of bin\Release
+    (e.g. in a custom folder elsewhere).
+
+    Debug: the runtime folders (AiModels, Resources, in the tfm subfolder
+    in Debug, or under _build) are EXCLUDED from the file deletion: AiModels
+    can hold the user's actual Basalt install and model files and Resources
+    their reference documents, which a Debug clean must never delete. The
+    folders themselves (and the tfm/_build shells) are removed only when no
+    runtime files remain anywhere, i.e. when the runtime folders are empty.
+  -->
+  <Target Name="CleanConfigurationOutput" AfterTargets="Clean">
+    <!-- Release: remove the whole configuration folder, then recreate it empty. -->
+    <RemoveDir Directories="$(MSBuildProjectDirectory)\bin\$(Configuration)"
+               Condition="'$(Configuration)' == 'Release' and Exists('$(MSBuildProjectDirectory)\bin\$(Configuration)')" />
+    <MakeDir Directories="$(MSBuildProjectDirectory)\bin\$(Configuration)"
+             Condition="'$(Configuration)' == 'Release'" />
+
+    <ItemGroup Condition="'$(Configuration)' != 'Release'">
+      <_RuntimeFolderFiles Include="$(MSBuildProjectDirectory)\bin\$(Configuration)\AiModels\**\*.*;$(MSBuildProjectDirectory)\bin\$(Configuration)\Resources\**\*.*;$(MSBuildProjectDirectory)\bin\$(Configuration)\$(TargetFramework)\AiModels\**\*.*;$(MSBuildProjectDirectory)\bin\$(Configuration)\$(TargetFramework)\Resources\**\*.*;$(MSBuildProjectDirectory)\bin\$(Configuration)\_build\AiModels\**\*.*;$(MSBuildProjectDirectory)\bin\$(Configuration)\_build\Resources\**\*.*" />
+      <_ConfigurationOutput Include="$(MSBuildProjectDirectory)\bin\$(Configuration)\**\*.*"
+                            Exclude="@(_RuntimeFolderFiles)" />
+    </ItemGroup>
+    <Delete Files="@(_ConfigurationOutput)"
+            Condition="'$(Configuration)' != 'Release'" />
+    <RemoveDir Directories="$(MSBuildProjectDirectory)\bin\$(Configuration)\AiModels;$(MSBuildProjectDirectory)\bin\$(Configuration)\Resources;$(MSBuildProjectDirectory)\bin\$(Configuration)\$(TargetFramework);$(MSBuildProjectDirectory)\bin\$(Configuration)\_build"
+               Condition="'$(Configuration)' != 'Release' and '@(_RuntimeFolderFiles)' == ''" />
+  </Target>
+
+</Project>

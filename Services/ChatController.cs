@@ -1,0 +1,2555 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Speech.Synthesis;
+using System.Windows;
+using System.Windows.Media.Imaging;
+using LocalAiServer.Models;
+
+namespace LocalAiServer.Services;
+
+/// <summary>
+/// Shared chat state and logic for the main window and the quick-chat popup.
+/// Both views bind to the same <see cref="Messages"/>/<see cref="Attachments"/>/
+/// <see cref="DraftText"/> instances, so the two windows are exact mirrors:
+/// sending from either one shows up live in the other.
+/// </summary>
+public sealed class ChatController : INotifyPropertyChanged
+{
+    private const long MaxImageBytes = 25 * 1024 * 1024;
+
+    // Chat retention caps: oldest bubbles are dropped automatically past these limits
+    // so the (non-virtualized) message list cannot grow without bound. Each kept image
+    // counts as ImageHistoryChars of text (vision cost is far above plain text), and no
+    // more than MaxChatImages data URIs stay alive across the whole log.
+    private const int MaxChatMessages = 120;
+    private const int MaxChatTextChars = 500_000;
+    private const int MaxChatImages = 12;
+
+    // What one kept image costs when the retention caps are computed (vision is far more
+    // expensive than plain text).
+    private const int ImageHistoryChars = 1500;
+
+    // Below this much free physical RAM a new request is very likely to hit the
+    // engine's own memory guard, so refuse it early with a clear explanation
+    // (the draft is kept, nothing is sent). Agent tasks hold screenshots and tool
+    // output on top of the model, so this is above the 512 MiB the engine itself wants.
+    private const ulong MinFreeRamBytes = 1UL * 1024 * 1024 * 1024;
+
+    private static readonly string[] ImageExtensions =
+        [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"];
+
+    private static readonly string[] TextExtensions =
+        [".txt", ".md", ".json", ".cs", ".log", ".xml", ".yaml", ".yml", ".csv", ".ini"];
+
+    private readonly SettingsService _settingsService;
+    private readonly EngineServerManager _server;
+    private readonly ResourceStore _resources;
+    private readonly ChatClient _chat;
+    private readonly Func<string> _modelNameForChat;
+    private readonly Func<Window?> _ownerProvider;
+    private readonly Action<string> _log;
+
+    private CancellationTokenSource? _streamCts;
+    private string _draftText = "";
+    private string _subtitle = "Begin service to start chatting.";
+    private bool _isStreaming;
+    private bool _isServerRunning;
+    private ServerState _serverState = ServerState.Stopped;
+
+    // Session approval for one agent task (one reply): once the user approves the
+    // first action tool, the rest of that reply's actions run without asking again,
+    // until the task finishes or the agent no-progress timeout stops it. Reset in SendAsync.
+    private bool _agentActionsApproved;
+
+    // No-progress deadline for the reply being generated (null when no limit is
+    // set): created per send just before streaming starts, disposed when it ends.
+    // ChatClient reports progress on it (plan step advanced / action succeeded);
+    // ChatView reads it for the countdown above the composer.
+    private AgentDeadlineTracker? _agentDeadline;
+
+    // Live agent plan (set_plan/update_plan) for the reply being generated. Rendered
+    // into the assistant bubble's Activity line. Displayed live, not stored as history:
+    // a carried plan restored into the current epoch is rendered again, and BuildHistory
+    // may prepend that Activity to the assistant turn (a failed task closes the epoch and
+    // only its one-shot continuation summary + carried plan survive).
+    private ChatMessage? _currentAssistant;
+    private string _planGoal = "";
+    private readonly List<string> _planSteps = [];
+    private readonly Dictionary<int, string> _planStatuses = [];
+    private readonly Dictionary<int, string> _planNotes = [];
+
+    // True when the running reply touched the plan (set_plan/update_plan). Only a plan
+    // this reply touched can count as "unfinished", so a carried plan from an earlier
+    // attempt never makes a fresh answer look incomplete (see HasUnfinishedTouchedPlan).
+    private bool _planTouchedThisReply;
+
+    // One-shot retry state of a failed/incomplete agent task: instead of resending the
+    // whole transcript, the next request carries a compact summary of the attempt (plus
+    // its plan checklist) exactly once. See BuildContinuationSummary / SendAsync.
+    private const int MaxContinuationSummaryChars = 1600;
+    private string? _continuationSummary;
+    private PlanCarry? _carriedPlan;
+
+    /// <summary>Plan state of a failed attempt, restored into the next reply so it can continue it.</summary>
+    private sealed record PlanCarry(
+        string Goal,
+        List<string> Steps,
+        Dictionary<int, string> Statuses,
+        Dictionary<int, string> Notes);
+
+    // Region/monitor of the most recent screenshot (screenshot tool, or one attached
+    // to a wait/click/scroll result) in the current reply. click_at/scroll_at/wait
+    // calls that omit their region inherit it instead of defaulting to the primary
+    // monitor, so coordinates aimed from a monitor-2 screenshot cannot land on primary.
+    private string? _lastScreenshotRegion;
+
+    // Zoom crop of the most recent screenshot when the model asked for a cropped view:
+    // click_at/scroll_at coordinates aimed from that image map inside this crop (when
+    // they omit crop_*). Every full-monitor result (wait/click/scroll/key/type/open)
+    // clears it, matching the full-monitor screenshot such results attach.
+    private PcTools.ScreenshotCrop? _lastScreenshotCrop;
+
+    // Task epoch: only messages in the current epoch are sent to the model. A reply
+    // that used tools (an agent task) closes the epoch whether it finished or failed, so
+    // the next task starts with a fresh, small prompt instead of resending every previous
+    // task's text/screenshots. A failed task hands over a compact one-shot summary of what
+    // was attempted (see _continuationSummary) rather than its transcript.
+    // Plain conversation keeps the epoch (and a rolling trimmed history) so follow-ups work.
+    private int _epoch;
+    private bool _replyUsedTools;
+
+    // Desktop text-to-speech (Speak replies). The synthesizer is created on the
+    // speech task's thread; CancelSpeech reaches it via this field.
+    private volatile SpeechSynthesizer? _activeSynthesizer;
+
+    public ChatController(
+        SettingsService settingsService,
+        EngineServerManager server,
+        ResourceStore resources,
+        Func<string> modelNameForChat,
+        Func<Window?> ownerProvider,
+        Action<string> log)
+    {
+        _settingsService = settingsService;
+        _server = server;
+        _resources = resources;
+        _chat = new ChatClient(resources);
+        _modelNameForChat = modelNameForChat;
+        _ownerProvider = ownerProvider;
+        _log = log;
+
+        _serverState = _server.State;
+        _isServerRunning = _serverState == ServerState.Running;
+        _server.StateChanged += (_, state) => SetServerState(state);
+
+        // ESC/ENTER while the input lock is active interrupt the running task.
+        InputLock.InterruptRequested += () => _streamCts?.Cancel();
+    }
+
+    public ObservableCollection<ChatMessage> Messages { get; } = new();
+
+    public ObservableCollection<PendingImage> Attachments { get; } = new();
+
+    /// <summary>Shared composer text: typing in either window mirrors into the other.</summary>
+    public string DraftText
+    {
+        get => _draftText;
+        set
+        {
+            if (_draftText == value) return;
+            _draftText = value;
+            OnPropertyChanged(nameof(DraftText));
+        }
+    }
+
+    /// <summary>Chat header subtitle (the shared state message: begin/starting/ready), set by the main window.</summary>
+    public string Subtitle
+    {
+        get => _subtitle;
+        set
+        {
+            if (_subtitle == value) return;
+            _subtitle = value;
+            OnPropertyChanged(nameof(Subtitle));
+        }
+    }
+
+    /// <summary>True only while the server is actually running (not starting/stopped/failed).</summary>
+    public bool IsServerRunning
+    {
+        get => _isServerRunning;
+        private set
+        {
+            if (_isServerRunning == value) return;
+            _isServerRunning = value;
+            OnPropertyChanged(nameof(IsServerRunning));
+            OnPropertyChanged(nameof(IsChatAvailable));
+        }
+    }
+
+    /// <summary>Current local engine state (Stopped/Starting/Running/Failed); unused in remote mode.</summary>
+    public ServerState ServerState => _serverState;
+
+    /// <summary>True while the local server is starting (model loading); chat is not available yet.</summary>
+    public bool IsServerStarting => _serverState == ServerState.Starting;
+
+    private void SetServerState(ServerState state)
+    {
+        if (_serverState == state) return;
+        _serverState = state;
+        IsServerRunning = state == ServerState.Running;
+        OnPropertyChanged(nameof(ServerState));
+        OnPropertyChanged(nameof(IsServerStarting));
+    }
+
+    /// <summary>True when the AI source is the remote API (no local engine needed to chat).</summary>
+    public bool IsRemoteMode => _settingsService.Settings.IsRemoteMode;
+
+    /// <summary>Chat can be sent: remote mode is always available; local mode needs the server running.</summary>
+    public bool IsChatAvailable => IsRemoteMode || _isServerRunning;
+
+    /// <summary>Read desktop assistant replies aloud when a reply finishes.</summary>
+    public bool SpeakReplies
+    {
+        get => _settingsService.Settings.SpeakReplies;
+        set
+        {
+            if (SpeakReplies == value) return;
+            _settingsService.Settings.SpeakReplies = value;
+            _settingsService.Save();
+            OnPropertyChanged(nameof(SpeakReplies));
+            if (!value) CancelSpeech();
+        }
+    }
+
+    /// <summary>Keep the active chat window on top/visible while a task runs (Settings → General). Read live.</summary>
+    public bool KeepWindowOnTopDuringTask => _settingsService.Settings.KeepWindowOnTopDuringTask;
+
+    /// <summary>Run agent actions without Allow/Deny confirmations (Settings → General). Read live; off by default.</summary>
+    public bool BypassToolConfirmations => _settingsService.Settings.BypassToolConfirmations;
+
+    /// <summary>Re-raises availability properties after the AI source / remote profile changes in Settings.</summary>
+    public void RefreshAvailability()
+    {
+        OnPropertyChanged(nameof(IsRemoteMode));
+        OnPropertyChanged(nameof(IsChatAvailable));
+        OnPropertyChanged(nameof(ServerState));
+        OnPropertyChanged(nameof(IsServerStarting));
+        OnPropertyChanged(nameof(SpeakReplies));
+        OnPropertyChanged(nameof(KeepWindowOnTopDuringTask));
+        OnPropertyChanged(nameof(BypassToolConfirmations));
+    }
+
+    public bool IsStreaming
+    {
+        get => _isStreaming;
+        private set
+        {
+            if (_isStreaming == value) return;
+            _isStreaming = value;
+            OnPropertyChanged(nameof(IsStreaming));
+        }
+    }
+
+    /// <summary>True while the running reply has a finite no-progress timeout (its countdown is shown in chat).</summary>
+    public bool HasAgentDeadline => _agentDeadline is { HasLimit: true };
+
+    /// <summary>Time left before the running task times out for lack of progress (zero when there is no deadline).</summary>
+    public TimeSpan AgentDeadlineRemaining => _agentDeadline?.Remaining ?? TimeSpan.Zero;
+
+    /// <summary>Raised whenever a view should scroll its message list to the end.</summary>
+    public event Action? ScrollRequested;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void OnPropertyChanged(string name) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+
+    private void RequestScroll() => ScrollRequested?.Invoke();
+
+    // ---------------------------------------------------------------------
+    // Sending / streaming
+    // ---------------------------------------------------------------------
+
+    public async Task SendAsync()
+    {
+        if (_streamCts is not null) return;
+
+        // A new reply is a new task: action confirmations start fresh (the first
+        // action of the reply asks again, whenever it happens), and only a plan this
+        // reply touches can count as unfinished.
+        _agentActionsApproved = false;
+        _replyUsedTools = false;
+        _planTouchedThisReply = false;
+
+        var text = DraftText.Trim();
+        if (text.Length == 0 && Attachments.Count == 0) return;
+
+        var unavailable = ChatTargetResolver.UnavailableReason(
+            _settingsService.Settings, _server.State == ServerState.Running);
+        if (unavailable is not null)
+        {
+            AddSystemMessage(unavailable);
+            return;
+        }
+
+        // Local engine only: refuse outright when free RAM is critically low instead of
+        // letting the engine's guard kill the request mid-task. Remote mode runs in the
+        // cloud, so this PC's RAM does not gate it.
+        if (!_settingsService.Settings.IsRemoteMode && TryGetFreeRamBytes(out var freeRam) && freeRam < MinFreeRamBytes)
+        {
+            AddSystemMessage(
+                $"Not enough free RAM to start this task ({freeRam / (1024 * 1024):N0} MiB free). " +
+                "Close some other programs (a fullscreen video/browser uses a lot), then send again - " +
+                "your draft is kept. Clearing the chat (Clear button) also drops this app's remembered context.");
+            return;
+        }
+
+        CancelSpeech();
+
+        // A new request gets its own dedicated browser tab; an explicit resume/retry of a
+        // paused/failed task keeps the tab it was already working in (see _carriedPlan below).
+        PcTools.BeginAgentTask(continuing: _carriedPlan is not null && LooksLikeContinuation(text));
+
+        var userMessage = new ChatMessage(ChatRole.User, text, _epoch);
+        foreach (var attachment in Attachments.ToList())
+        {
+            userMessage.Images.Add(new ChatImage(attachment.DataUri, attachment.Thumbnail));
+        }
+
+        Messages.Add(userMessage);
+
+        DraftText = "";
+        Attachments.Clear();
+
+        var assistant = new ChatMessage(ChatRole.Assistant, "", _epoch, isThinking: true);
+        _currentAssistant = assistant;
+
+        // A carried plan (the failed attempt this reply continues) is restored so the
+        // checklist and the plan-incomplete nudge work on the real plan; otherwise the
+        // plan starts empty.
+        if (_carriedPlan is { } carried)
+        {
+            _planGoal = carried.Goal;
+            _planSteps.Clear();
+            _planSteps.AddRange(carried.Steps);
+            _planStatuses.Clear();
+            foreach (var (step, status) in carried.Statuses) _planStatuses[step] = status;
+            _planNotes.Clear();
+            foreach (var (step, note) in carried.Notes) _planNotes[step] = note;
+            _carriedPlan = null;
+        }
+        else
+        {
+            _planGoal = "";
+            _planSteps.Clear();
+            _planStatuses.Clear();
+            _planNotes.Clear();
+        }
+
+        _lastScreenshotRegion = null;
+        _lastScreenshotCrop = null;
+        Messages.Add(assistant);
+        RenderPlanActivity(); // no-op unless a carried plan was restored
+        PruneOldMessages();
+        RequestScroll();
+
+        var cancellation = new CancellationTokenSource();
+        _streamCts = cancellation;
+        IsStreaming = true;
+
+        var builder = new StringBuilder();
+
+        // Why this reply failed, for the compact continuation summary (set in the catches;
+        // inferred from the plan/deadline state otherwise).
+        string? failureReason = null;
+
+        // True when the engine rejected the request for context size (see the catch below).
+        // Kept outside the catch so the finally can close the epoch even for a plain
+        // (tool-free) oversized message, which has no transcript worth resending.
+        bool overflowed = false;
+
+        try
+        {
+            var history = BuildHistory(assistant);
+
+            var currentSettings = _settingsService.Settings;
+
+            // Reference material first: make sure the Resources folder is preloaded, then
+            // inject the excerpts most relevant to this conversation into the system prompt.
+            await _resources.EnsureLoadedAsync(currentSettings.ResourcesFolder, _log);
+            var resourceQuery = string.Join("\n", Messages
+                .Where(m => m.Epoch == _epoch && !ReferenceEquals(m, assistant) && !m.IsError)
+                .TakeLast(4)
+                .Select(m => m.Text));
+            var resourceContext = await _resources.BuildPromptContextAsync(
+                resourceQuery, Math.Clamp(EffectiveContextTokens() / 2, 1500, 8000), cancellation.Token);
+            // The continuation summary is inserted after trimming and is not trimmed itself,
+            // so reserve its tokens up front: the transcript is trimmed to the normal budget
+            // minus the summary, and the prompt as sent still fits.
+            var summaryReserve = string.IsNullOrEmpty(_continuationSummary)
+                ? 0
+                : ChatClient.EstimateTurnTokens(_continuationSummary.Length, 0);
+            TrimHistory(history, summaryReserve);
+
+            // A failed attempt's compact summary rides on top of the trimmed history for
+            // exactly one request (so a retry knows what was tried without resending the
+            // transcript). Inserted after trimming so it can never be dropped, and
+            // consumed only once the request is actually under way (see below): an
+            // exception during target resolution or the environment probe leaves it for
+            // the next send.
+            if (!string.IsNullOrEmpty(_continuationSummary))
+            {
+                history.Insert(0, new ChatTurn("user", _continuationSummary, new List<string>()));
+            }
+
+            LogContextSize(history, summaryReserve);
+
+            var target = ChatTargetResolver.Resolve(currentSettings, _server.Port, _modelNameForChat());
+            // PC tools are always offered on desktop chat (local and remote alike);
+            // confirmations still apply per tool.
+            var includePcTools = true;
+            var environmentContext = includePcTools
+                ? await Task.Run(() => EnvironmentProbe.Summary(), cancellation.Token)
+                : null;
+
+            // No-progress deadline for this reply (none when the setting is 0):
+            // starts now that generation is about to begin, and ChatClient resets
+            // it whenever the task makes progress (a plan step changes status or
+            // an action tool succeeds), so it bounds time without progress rather
+            // than the task's total runtime.
+            _agentDeadline = currentSettings.AgentTaskTimeLimitSeconds > 0
+                ? new AgentDeadlineTracker(currentSettings.AgentTaskTimeLimitSeconds, cancellation.Token)
+                : null;
+            OnPropertyChanged(nameof(HasAgentDeadline));
+
+            var stream = _chat.StreamWithToolsAsync(
+                target, history, currentSettings, ExecuteToolAsync, currentSettings.OnlineMode, cancellation.Token,
+                resourceContext: resourceContext, agentDeadline: _agentDeadline,
+                includePcTools: includePcTools, environmentContext: environmentContext,
+                contextTokens: EffectiveContextTokens(), planIncomplete: HasActionableTouchedPlan);
+
+            // The request is now under way: consume the one-shot summary. Doing this after
+            // the stream is created (not right after inserting it) means an exception in
+            // target resolution or the environment probe still leaves it for the next send.
+            _continuationSummary = null;
+
+            var lastPaint = System.Diagnostics.Stopwatch.StartNew();
+            await foreach (var chunk in stream)
+            {
+                if (chunk.Length == 0) continue;
+                builder.Append(chunk);
+                if (lastPaint.ElapsedMilliseconds < 50) continue;   // ~20 fps max
+                assistant.Text = builder.ToString();
+                RequestScroll();
+                lastPaint.Restart();
+            }
+
+            assistant.Text = builder.ToString();                     // final paint
+            RequestScroll();
+
+            if (builder.Length == 0)
+            {
+                assistant.Text = "(empty response)";
+            }
+            else if (SpeakReplies)
+            {
+                SpeakAssistantText(builder.ToString());
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Flush any coalesced tail that had not reached the 50 ms paint yet,
+            // so stopping keeps everything received so far (as per-token publishing did).
+            if (builder.Length > 0)
+            {
+                assistant.Text = builder.ToString();
+            }
+
+            assistant.Text = string.IsNullOrEmpty(assistant.Text)
+                ? "[generation stopped]"
+                : assistant.Text + "\n\n[generation stopped]";
+        }
+        catch (Exception ex)
+        {
+            assistant.IsError = true;
+
+            if (ChatClient.IsContextOverflowError(ex.Message))
+            {
+                // The per-round budget and compaction normally prevent this; reaching it
+                // means even the tool-history-free prompt no longer fits (very small
+                // context or configured values). Say what to do, keep the raw text in the log.
+                _log("[app] context overflow: " + ex.Message);
+                overflowed = true;
+                failureReason = "context window exceeded";
+
+                // Only an agent task leaves a continuation summary worth carrying; a plain
+                // oversized message has no plan/status, so it is simply dropped and must be
+                // shortened instead of promising a summary that does not exist.
+                assistant.Text = _replyUsedTools
+                    ? "The task outgrew the model's context window. I kept a compact summary: " +
+                      "type a short instruction (for example \"continue\") and press Send, or press Clear " +
+                      "for a fresh start. Raising Max context (or lowering Max tokens) in Settings gives " +
+                      "the task more room."
+                    : "That message was too large for the model's context window, so it was not sent. " +
+                      "Shorten it (fewer images or less text) and press Send, or press Clear for a fresh start.";
+            }
+            else
+            {
+                failureReason = "engine error: " + FirstLine(ex.Message, 120);
+                assistant.Text = "Error: " + ex.Message;
+
+                // The running Ollama server simply does not have this model in its store
+                // (e.g. it was pulled into a different Ollama server's store).
+                if (!_settingsService.Settings.IsRemoteMode &&
+                    _settingsService.Settings.EngineKindValue == EngineKind.Ollama &&
+                    ex.Message.Contains("not found", StringComparison.OrdinalIgnoreCase))
+                {
+                    var modelName = _modelNameForChat();
+                    assistant.Text +=
+                        $"\n\nThe running Ollama server doesn't have '{modelName}'. Pull it with `ollama pull {modelName}`, " +
+                        "or pick another model from the menu.";
+                }
+            }
+        }
+        finally
+        {
+            // Classify before the per-reply state is cleared. A HARD failure is an engine
+            // error, the inactivity deadline passing, or a plan step this reply marked
+            // failed/blocked. A task that merely stopped while its plan still had
+            // pending/in_progress steps (for example the model asked a question) is NOT
+            // failed: its countdown still had time left, so it is reported as paused and
+            // resumed from its compact summary instead.
+            var hardFailed = _replyUsedTools && TaskFailedHard(assistant);
+            var incompleteTask = _replyUsedTools && !hardFailed && HasUnfinishedTouchedPlan();
+
+            // Capture the retry state while the plan/deadline/status still exist: a
+            // hard-failed or paused task carries a one-shot summary plus its plan into the
+            // next epoch. Pure string work, no model call, and no await between classify
+            // and capture.
+            var failureSummaryReason = "";
+            var carriedPlanDone = 0;
+            var carriedPlanTotal = 0;
+            if (hardFailed || incompleteTask)
+            {
+                failureSummaryReason = incompleteTask
+                    ? "plan steps unfinished"
+                    : failureReason ?? InferFailureReason();
+                carriedPlanDone = _planStatuses.Values.Count(s => s == "done");
+                carriedPlanTotal = _planSteps.Count;
+                _carriedPlan = new PlanCarry(
+                    _planGoal,
+                    new List<string>(_planSteps),
+                    new Dictionary<int, string>(_planStatuses),
+                    new Dictionary<int, string>(_planNotes));
+                _continuationSummary = BuildContinuationSummary(assistant, text, failureSummaryReason);
+            }
+
+            // A paused task gets a non-error info bubble instead of a red "failed" banner.
+            // It is stamped with the CURRENT epoch here, before the bump below closes it,
+            // so it stays visible but can never leak into the next request's history
+            // (BuildHistory skips other epochs - and this bubble is not IsError).
+            if (incompleteTask)
+            {
+                AddInfoMessage(
+                    "This task paused with steps unfinished. I kept a compact summary of the goal, plan and " +
+                    "last action, so type \"continue\" to resume, or press Clear for a fresh start.");
+            }
+
+            _currentAssistant = null;
+            _agentDeadline?.Dispose();
+            _agentDeadline = null;
+            OnPropertyChanged(nameof(HasAgentDeadline));
+
+            // Restore any browser layout the task changed (e.g. the bookmarks sidebar) so the
+            // browser ends in the state it had before the task started. Best-effort cleanup,
+            // done before the reply is marked idle so a new request cannot race it.
+            await PcTools.RestoreTaskLayoutAsync();
+
+            // Close the extra site tabs a browsing task left behind (one per failed candidate
+            // site), keeping the final page open. Only tabs that appeared after the task tab
+            // was adopted, on hosts the task itself visited, are touched; the user's existing
+            // tabs and unrelated tabs stay.
+            try
+            {
+                var closedTaskTabs = await PcTools.CloseLeftoverTaskTabsAsync(CancellationToken.None);
+                if (closedTaskTabs > 0)
+                {
+                    _log($"[app] closed {closedTaskTabs} leftover task tab(s)");
+                }
+            }
+            catch (Exception ex)
+            {
+                _log($"[app] leftover task tab cleanup failed: {ex.Message}");
+            }
+
+            _streamCts = null;
+            cancellation.Dispose();
+            IsStreaming = false;
+
+            // Task bookkeeping is per-reply: drop it now (the plan checklist stays visible
+            // as text on the finished bubble, and a failure kept its own copy above) so no
+            // screenshot region/approval leaks into the next task.
+            var finishedAgentTask = _replyUsedTools && !hardFailed && !incompleteTask;
+            _agentActionsApproved = false;
+            _planGoal = "";
+            _planSteps.Clear();
+            _planStatuses.Clear();
+            _planNotes.Clear();
+            _planTouchedThisReply = false;
+            _lastScreenshotRegion = null;
+            _lastScreenshotCrop = null;
+
+            if ((_replyUsedTools && (finishedAgentTask || hardFailed || incompleteTask)) || overflowed)
+            {
+                // An agent task ended, finished or not: the next user message starts a fresh
+                // epoch, so this task's detailed context (tool text, screenshots) is no longer
+                // resent to the model. A failed/paused task continues from
+                // _continuationSummary / _carriedPlan instead of its transcript. A plain
+                // message the engine rejected as too large closes the epoch too, so the
+                // oversized turn is not re-sent on the next attempt (there is no summary for
+                // it: nothing worth carrying).
+                // The bubbles stay on screen until Clear/pruning, but they leave the model's
+                // context.
+                _epoch++;
+
+                // Old-epoch bubbles are never sent again, so their base64 image data can be
+                // released right away. The thumbnails stay (the bubble keeps showing and
+                // exporting its image count), only the heavy data URI is dropped.
+                foreach (var message in Messages)
+                {
+                    if (message.Epoch == _epoch) continue;
+                    for (var i = 0; i < message.Images.Count; i++)
+                    {
+                        var image = message.Images[i];
+                        if (image.DataUri.Length == 0) continue;
+                        message.Images[i] = new ChatImage(string.Empty, image.Thumbnail);
+                    }
+                }
+
+                ReleaseMemory();
+            }
+
+            if (hardFailed)
+            {
+                _log($"[app] task failed: compact summary kept ({failureSummaryReason}); context reset");
+                _log($"[app] continuation: {_continuationSummary?.Length ?? 0} chars, " +
+                     $"plan {carriedPlanDone}/{carriedPlanTotal} done");
+
+                // The assistant bubble already shows the error (engine error / overflow), so
+                // only a task that stopped without an error bubble gets the banner - one red
+                // bubble, never two. An error bubble that does not mention the summary yet
+                // gets the follow-up appended instead.
+                if (!assistant.IsError)
+                {
+                    AddSystemMessage(
+                        "This task didn't finish. I kept a compact summary of the goal, plan and last verified " +
+                        "step, so your next message continues from it without resending the whole task. " +
+                        "Clear starts a fresh conversation.");
+                }
+                else if (!assistant.Text.Contains("summary", StringComparison.OrdinalIgnoreCase))
+                {
+                    assistant.Text +=
+                        "\n\nI kept a compact summary of this attempt; your next message continues from it.";
+                }
+            }
+            else if (incompleteTask)
+            {
+                // Not a failure: no red banner. The info bubble above already explains how to
+                // resume; only the log records that a summary was carried.
+                _log("[app] task incomplete: compact summary kept (plan steps unfinished); context reset");
+                _log($"[app] continuation: {_continuationSummary?.Length ?? 0} chars, " +
+                     $"plan {carriedPlanDone}/{carriedPlanTotal} done");
+            }
+
+            // The reply is over (text/streaming already hid the indicator in the
+            // usual paths); make sure a finished bubble never keeps it.
+            assistant.IsThinking = false;
+            RequestScroll();
+        }
+    }
+
+    public void Stop()
+    {
+        _streamCts?.Cancel();
+        CancelSpeech();
+    }
+
+    /// <summary>Reads a finished reply aloud (desktop TTS); failures are logged, never shown as chat errors.</summary>
+    private void SpeakAssistantText(string text)
+    {
+        var spoken = text.Trim();
+        if (spoken.Length == 0) return;
+        if (spoken.Length > 4000) spoken = spoken[..4000];
+        CancelSpeech();
+        _ = Task.Run(() =>
+        {
+            SpeechSynthesizer? synthesizer = null;
+            try
+            {
+                synthesizer = new SpeechSynthesizer { Volume = 100, Rate = 0 };
+                _activeSynthesizer = synthesizer;
+                synthesizer.Speak(spoken);
+            }
+            catch (Exception ex)
+            {
+                _log("[app] Speak replies failed (no speech voice available?): " + ex.Message);
+            }
+            finally
+            {
+                if (ReferenceEquals(_activeSynthesizer, synthesizer)) _activeSynthesizer = null;
+                synthesizer?.Dispose();
+            }
+        });
+    }
+
+    private void CancelSpeech()
+    {
+        try { _activeSynthesizer?.SpeakAsyncCancelAll(); } catch { /* already finished */ }
+    }
+
+    /// <summary>
+    /// Hard reset of the conversation: stops any running reply, clears the message log
+    /// (which is also the exact history sent to the model on the next request), the
+    /// composer draft, any attachments, and all per-task state (plan, screenshot
+    /// region, approvals, deadline) - then compacts memory so the dropped strings,
+    /// data URIs and thumbnails are actually released. Shared by both windows, so
+    /// clearing in one clears the context in the other too.
+    /// Does not touch the server log or settings.
+    /// </summary>
+    public void Clear()
+    {
+        _streamCts?.Cancel();
+        CancelSpeech();
+
+        _agentDeadline?.Dispose();
+        _agentDeadline = null;
+        OnPropertyChanged(nameof(HasAgentDeadline));
+
+        foreach (var message in Messages) message.Images.Clear();
+        Messages.Clear();
+
+        _epoch++;
+        _replyUsedTools = false;
+        _agentActionsApproved = false;
+        _currentAssistant = null;
+        _planGoal = "";
+        _planSteps.Clear();
+        _planStatuses.Clear();
+        _planNotes.Clear();
+        _planTouchedThisReply = false;
+        _continuationSummary = null;
+        _carriedPlan = null;
+        _lastScreenshotRegion = null;
+        _lastScreenshotCrop = null;
+
+        // The next conversation must not steer its browser into this conversation's task tab.
+        PcTools.ForgetTaskTab();
+        PcTools.ResetTaskPageHistory();
+        // Clear stops the reply; still put back any browser layout the stopped task changed.
+        _ = PcTools.RestoreTaskLayoutAsync();
+
+        DraftText = "";
+        Attachments.Clear();
+
+        // Forget LAN browser sessions too; open browser pages see the bumped clear
+        // epoch on their next status poll and drop their own history.
+        AppStatusService.ClearWebSessions();
+
+        ReleaseMemory();
+    }
+
+    /// <summary>
+    /// Forces a compacting collection so large dropped allocations (base64 screenshots,
+    /// payload copies) leave the working set instead of lingering until pressure ends.
+    /// Only called at task boundaries / on Clear, never mid-stream.
+    /// </summary>
+    internal static void ReleaseMemory()
+    {
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryStatusEx
+    {
+        public uint Length;
+        public uint MemoryLoad;
+        public ulong TotalPhys;
+        public ulong AvailPhys;
+        public ulong TotalPageFile;
+        public ulong AvailPageFile;
+        public ulong TotalVirtual;
+        public ulong AvailVirtual;
+        public ulong AvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx buffer);
+
+    private static bool TryGetFreeRamBytes(out ulong freeBytes)
+    {
+        var status = new MemoryStatusEx { Length = (uint)Marshal.SizeOf<MemoryStatusEx>() };
+        if (GlobalMemoryStatusEx(ref status))
+        {
+            freeBytes = status.AvailPhys;
+            return true;
+        }
+
+        freeBytes = 0;
+        return false;
+    }
+
+    /// <summary>Writes a line to the server log (for views reporting actions like downloads).</summary>
+    public void WriteLog(string line) => _log(line);
+
+    /// <summary>
+    /// Red, error-styled assistant bubble (an engine/tool failure the user must act on).
+    /// Error bubbles are skipped when history is rebuilt for the model (see BuildHistory).
+    /// </summary>
+    public void AddSystemMessage(string text)
+    {
+        Messages.Add(new ChatMessage(ChatRole.Assistant, text, _epoch) { IsError = true });
+        PruneOldMessages();
+        RequestScroll();
+    }
+
+    /// <summary>
+    /// Informational (non-error, not red) assistant bubble, e.g. the "task paused" notice.
+    /// Unlike <see cref="AddSystemMessage"/> it stays in the visible transcript AND would be
+    /// sent to the model, so callers only use it for a reply that closes its epoch right
+    /// after: the epoch bump then excludes the bubble from the next request's history while
+    /// the bubble stays on screen.
+    /// </summary>
+    public void AddInfoMessage(string text)
+    {
+        Messages.Add(new ChatMessage(ChatRole.Assistant, text, _epoch));
+        PruneOldMessages();
+        RequestScroll();
+    }
+
+    /// <summary>
+    /// Drops the oldest messages while the count or total text length is over the retention
+    /// caps. Each kept image counts as <see cref="ImageHistoryChars"/> of text, and at most
+    /// <see cref="MaxChatImages"/> data URIs stay alive (cleared from the oldest bubbles
+    /// first; the bubble text stays). The newest two entries are always kept, so the exchange
+    /// that triggered pruning (just-sent user message + its pending reply, or a new system
+    /// message) is never deleted or stripped of its images.
+    /// Pruned messages leave the display, the export, and the history sent to the model alike.
+    /// </summary>
+    private void PruneOldMessages()
+    {
+        var totalChars = Messages.Sum(m => m.Text.Length + m.Images.Count * ImageHistoryChars);
+        while (Messages.Count > 2 &&
+               (Messages.Count > MaxChatMessages || totalChars > MaxChatTextChars))
+        {
+            totalChars -= Messages[0].Text.Length + Messages[0].Images.Count * ImageHistoryChars;
+            Messages.RemoveAt(0);
+        }
+
+        // Image cap: evict the vision cost of the oldest bubbles that still carry images.
+        var imageCount = Messages.Sum(m => m.Images.Count);
+        for (var i = 0; i < Messages.Count - 2 && imageCount > MaxChatImages; i++)
+        {
+            if (Messages[i].Images.Count == 0) continue;
+            imageCount -= Messages[i].Images.Count;
+            Messages[i].Images.Clear();
+        }
+    }
+
+    public string BuildExportText()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"Local AI Server chat export: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+        sb.AppendLine();
+
+        foreach (var message in Messages)
+        {
+            sb.AppendLine($"[{message.Time}] {message.DisplayName}:");
+            if (message.Images.Count > 0)
+            {
+                sb.AppendLine($"[image ×{message.Images.Count}]");
+            }
+
+            sb.AppendLine(message.Text);
+            sb.AppendLine();
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Context tokens the engine will actually honor: Basalt/llama.cpp get the configured
+    /// size at launch, but an adopted Ollama server runs at its own default (4096) and the
+    /// OpenAI endpoint ignores num_ctx, budget prompts for that so nothing is truncated away.
+    /// </summary>
+    private int EffectiveContextTokens()
+    {
+        var settings = _settingsService.Settings;
+        if (settings.IsRemoteMode) return settings.ContextSize;
+        return settings.EngineKindValue == EngineKind.Ollama
+            ? Math.Min(settings.ContextSize, 4096)
+            : settings.ContextSize;
+    }
+
+    /// <summary>
+    /// Drops the oldest history turns when the conversation outgrows its share of the
+    /// context budget (a fraction of the window, leaving room for the system prompt,
+    /// tool definitions and the answer), so the system prompt is never pushed out.
+    /// Costs are tokens: text at the conservative chars-per-token ratio and each image
+    /// at the fixed vision cost. The newest turn is always kept.
+    /// <paramref name="reserveTokens"/> is room kept for a turn inserted after trimming
+    /// (the one-shot continuation summary), so the final prompt still fits the budget.
+    /// </summary>
+    private void TrimHistory(List<ChatTurn> turns, int reserveTokens = 0)
+    {
+        var budget = Math.Max(2000,
+            (int)(EffectiveContextTokens() * ChatClient.HistoryBudgetFraction) - reserveTokens);
+        var total = 0;
+        var keepFrom = turns.Count;
+        for (var i = turns.Count - 1; i >= 0; i--)
+        {
+            var cost = ChatClient.EstimateTurnTokens(turns[i].Text.Length, turns[i].Images.Count);
+            if (total + cost > budget && i < turns.Count - 1) break;
+            total += cost;
+            keepFrom = i;
+        }
+
+        if (keepFrom > 0) turns.RemoveRange(0, keepFrom);
+    }
+
+    /// <summary>
+    /// Whether the reply that just finished was a HARD-failed agent task: the engine errored
+    /// (including a context overflow), the inactivity deadline passed, or one of its plan
+    /// steps ended failed/blocked. A task that merely stopped with pending/in_progress steps
+    /// is not hard-failed (see HasUnfinishedTouchedPlan / the incomplete branch in SendAsync).
+    /// Must be called before the per-reply plan state and deadline are cleared.
+    /// </summary>
+    private bool TaskFailedHard(ChatMessage assistant)
+    {
+        if (assistant.IsError) return true;
+        if (_agentDeadline is { HasLimit: true } && _agentDeadline.IsPastDeadline) return true;
+        // Only a plan this reply touched can count: a carried plan the model never modified
+        // must not fail every later reply.
+        return _planTouchedThisReply && _planStatuses.Values.Any(status => status is "failed" or "blocked");
+    }
+
+    /// <summary>
+    /// Whether this reply's own plan is unfinished. A plan carried over from a failed attempt
+    /// does not count until this reply touches it, so a fresh answer is never nudged about it.
+    /// </summary>
+    private bool HasUnfinishedTouchedPlan() => _planTouchedThisReply && PlanIncomplete();
+
+    /// <summary>
+    /// Whether this reply's own plan still has ACTIONABLE steps (pending/in_progress) - the
+    /// condition ChatClient polls to nudge/force a tool call. Steps already done, failed or
+    /// blocked are settled, so a model that closes every remaining step as failed/blocked
+    /// (and asks the user) is never force-nudged into another tool call.
+    /// </summary>
+    private bool HasActionableTouchedPlan() => _planTouchedThisReply && PlanHasActionableSteps();
+
+    /// <summary>
+    /// Whether the current reply's plan has at least one step that is not done/failed/blocked
+    /// (a missing status means pending). Tolerant of Clear() racing it (returns false).
+    /// </summary>
+    private bool PlanHasActionableSteps()
+    {
+        try
+        {
+            if (_planSteps.Count == 0) return false;
+            for (var stepNumber = 1; stepNumber <= _planSteps.Count; stepNumber++)
+            {
+                var status = _planStatuses.TryGetValue(stepNumber, out var value) ? value : "pending";
+                if (status is not ("done" or "failed" or "blocked")) return true;
+            }
+
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether the current reply's plan still has steps that are not done. Polled (via
+    /// <see cref="HasUnfinishedTouchedPlan"/>) by ChatController when classifying a finished
+    /// reply as incomplete; tolerant of Clear() racing it (returns false on any surprise).
+    /// </summary>
+    private bool PlanIncomplete()
+    {
+        try
+        {
+            return _planSteps.Count > 0 &&
+                   _planStatuses.Values.Count(status => status == "done") < _planSteps.Count;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Best-effort reason a failed agent task stopped, for the compact continuation summary.
+    /// Must be called before the per-reply plan state and deadline are cleared.
+    /// </summary>
+    private string InferFailureReason()
+    {
+        if (_currentAssistant is not { } assistant) return "the task did not finish";
+        if (assistant.IsError)
+        {
+            return assistant.Text.Contains("context", StringComparison.OrdinalIgnoreCase)
+                ? "context window exceeded"
+                : "engine error";
+        }
+
+        if (_agentDeadline is { HasLimit: true } && _agentDeadline.IsPastDeadline)
+        {
+            return "no progress before the inactivity timeout";
+        }
+
+        if (_planTouchedThisReply && _planStatuses.Values.Any(status => status is "failed" or "blocked"))
+        {
+            return "a plan step failed or blocked";
+        }
+
+        return "plan steps unfinished";
+    }
+
+    /// <summary>
+    /// Compact, one-shot description of an unfinished attempt (goal, plan checklist, last
+    /// action and reply, reason) sent as a single user turn on the next request instead of
+    /// the whole transcript. Built from strings only - never a model call - and hard-capped
+    /// at <see cref="MaxContinuationSummaryChars"/>.
+    /// </summary>
+    private string BuildContinuationSummary(ChatMessage assistant, string userText, string reason)
+    {
+        var goal = string.IsNullOrWhiteSpace(_planGoal) ? userText.Trim() : _planGoal.Trim();
+        if (goal.Length > 200) goal = goal[..200].TrimEnd() + "…";
+        if (goal.Length == 0) goal = "(not recorded)";
+
+        // Same markers/notes as RenderPlanActivity so the model reads the checklist it wrote.
+        var planLines = new List<string>();
+        for (var i = 0; i < _planSteps.Count; i++)
+        {
+            var stepNumber = i + 1;
+            var status = _planStatuses.TryGetValue(stepNumber, out var value) ? value : "pending";
+            var marker = status switch
+            {
+                "done" => "[x]",
+                "failed" => "[!]",
+                "blocked" => "[!]",
+                "in_progress" => "[~]",
+                _ => "[ ]"
+            };
+            var note = _planStatuses.ContainsKey(stepNumber) &&
+                       _planNotes.TryGetValue(stepNumber, out var noteText) && noteText.Length > 0
+                ? $" ({noteText})"
+                : "";
+            planLines.Add($"{marker} {_planSteps[i]}{note}");
+        }
+
+        var lastReply = assistant.Text.Trim();
+        if (lastReply.Length == 0) lastReply = "(no reply text)";
+        if (lastReply.Length > 400) lastReply = lastReply[..400].TrimEnd() + "…";
+
+        var sb = new StringBuilder();
+        sb.AppendLine("[app] Summary of the previous unfinished attempt (continue from this state):");
+        sb.AppendLine("Goal: " + goal);
+        if (planLines.Count == 0)
+        {
+            sb.AppendLine("Plan: (no plan was recorded)");
+        }
+        else
+        {
+            sb.AppendLine("Plan:");
+            foreach (var line in planLines) sb.AppendLine(line);
+        }
+
+        sb.AppendLine("Last action: " + (string.IsNullOrWhiteSpace(assistant.Status) ? "unknown" : assistant.Status));
+        sb.AppendLine("Last reply: " + lastReply);
+        sb.AppendLine("Reason: " + reason);
+        sb.Append("Continue from this state: verify before acting, do not repeat an action that showed no change, " +
+                  "and try a different approach if the last one failed.");
+
+        var summary = sb.ToString();
+        return summary.Length <= MaxContinuationSummaryChars
+            ? summary
+            : summary[..MaxContinuationSummaryChars].TrimEnd() + "…";
+    }
+
+    private List<ChatTurn> BuildHistory(ChatMessage pendingAssistant)
+    {
+        var turns = new List<ChatTurn>();
+
+        foreach (var message in Messages)
+        {
+            if (message.Epoch != _epoch) continue; // completed agent tasks are not resent
+            if (ReferenceEquals(message, pendingAssistant)) continue;
+            if (message.IsError) continue;
+            if (message.Role == ChatRole.User && string.IsNullOrWhiteSpace(message.Text) && message.Images.Count == 0) continue;
+
+            // A failed task closes its epoch but keeps two things for the next attempt: a
+            // one-shot continuation summary (inserted as a single user turn) and the plan
+            // itself (_carriedPlan). A carried plan restored into the current epoch is
+            // rendered into this bubble's Activity line, and its done/failed/blocked state
+            // tells the next attempt which methods were already tried; so BuildHistory may
+            // prepend that Activity here. (Assistant bubbles with an activity line in the
+            // current epoch belong to such a task; a completed task would have closed the
+            // epoch.)
+            var text = message.Text;
+            if (message.Role == ChatRole.Assistant && !string.IsNullOrWhiteSpace(message.Activity))
+            {
+                text = "Plan status from the previous attempt:\n" + message.Activity + "\n\n" + text;
+            }
+
+            if (message.Role == ChatRole.Assistant && string.IsNullOrWhiteSpace(text)) continue;
+
+            turns.Add(new ChatTurn(
+                message.RoleName,
+                text,
+                message.Images.Select(i => i.DataUri).ToList()));
+        }
+
+        // Only the newest user turn keeps its images: earlier attachments cost the same
+        // vision budget at every request but the model has already answered them. Tool and
+        // screenshot images come from the transcript text, not from ChatMessage.Images.
+        // The newest user turn may be text-only, in which case no user turn keeps images.
+        var newestUser = turns.FindLastIndex(t => t.Role == "user");
+        for (var i = 0; i < turns.Count; i++)
+        {
+            if (i == newestUser || turns[i].Role != "user" || turns[i].Images.Count == 0) continue;
+            turns[i] = turns[i] with { Images = new List<string>() };
+        }
+
+        return turns;
+    }
+
+    /// <summary>
+    /// Logs the exact prompt size about to be sent (epoch, turns, ~tokens, budget, images).
+    /// <paramref name="reservedTokens"/> is the room kept for a turn inserted after trimming
+    /// (the continuation summary), shown next to the budget.
+    /// Best-effort: logging must never break a send.
+    /// </summary>
+    private void LogContextSize(List<ChatTurn> history, int reservedTokens = 0)
+    {
+        try
+        {
+            var tokens = history.Sum(turn => ChatClient.EstimateTurnTokens(turn.Text.Length, turn.Images.Count));
+            var images = history.Sum(turn => turn.Images.Count);
+            var budget = Math.Max(2000, (int)(EffectiveContextTokens() * ChatClient.HistoryBudgetFraction));
+            _log($"[app] context: epoch {_epoch}, {history.Count} turn(s), ~{tokens} tokens " +
+                 $"(budget {budget}, reserve {reservedTokens}, {images} image(s))");
+        }
+        catch
+        {
+            // Size logging is diagnostics only.
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Tools (identical for both windows; confirmations attach to whichever
+    // chat window is currently visible)
+    // ---------------------------------------------------------------------
+
+    private static string NormalizeRegion(string? region) =>
+        string.IsNullOrWhiteSpace(region) ? "primary" : region.Trim();
+
+    /// <summary>Explicit region argument if given, else the last screenshot's region (see _lastScreenshotRegion).</summary>
+    private string? ResolveRegion(string? explicitRegion) =>
+        !string.IsNullOrWhiteSpace(explicitRegion) ? explicitRegion.Trim() : _lastScreenshotRegion;
+
+    /// <summary>
+    /// Remembers the view a result's screenshot shows: its region always, and its zoom
+    /// crop when given (only the screenshot tool passes one). Full-monitor results
+    /// (wait/click/scroll/key/type/open) therefore clear any remembered zoom.
+    /// </summary>
+    private void RememberScreenshotRegion(string? region, ToolResult result, PcTools.ScreenshotCrop? crop = null)
+    {
+        if (!string.IsNullOrEmpty(result.ImageDataUri))
+        {
+            _lastScreenshotRegion = NormalizeRegion(region);
+            _lastScreenshotCrop = crop;
+        }
+    }
+
+    /// <summary>Parses optional crop_x/crop_y/crop_width/crop_height tool arguments (none given = full monitor).</summary>
+    private static bool TryParseScreenshotCrop(ToolCall call, out PcTools.ScreenshotCrop? crop, out string error)
+    {
+        crop = null;
+        error = "";
+        double? Num(string name)
+        {
+            var value = GetNumberArg(call.Arguments, name, double.NaN);
+            return double.IsFinite(value) ? value : null;
+        }
+        var x = Num("crop_x");
+        var y = Num("crop_y");
+        var width = Num("crop_width");
+        var height = Num("crop_height");
+        if (x is null && y is null && width is null && height is null) return true;
+        if (!PcTools.ScreenshotCrop.TryNormalize(x, y, width, height, out var parsed, out error)) return false;
+        crop = parsed;
+        return true;
+    }
+
+    /// <summary>
+    /// The crop a click/scroll aims inside: the explicitly passed crop_* values, else the
+    /// remembered zoom when the click targets the same region that zoom was taken on.
+    /// </summary>
+    private PcTools.ScreenshotCrop? ResolveEffectiveCrop(string? resolvedRegion, PcTools.ScreenshotCrop? explicitCrop)
+    {
+        if (explicitCrop is not null) return explicitCrop;
+        if (_lastScreenshotCrop is { } remembered &&
+            string.Equals(NormalizeRegion(resolvedRegion), NormalizeRegion(_lastScreenshotRegion), StringComparison.OrdinalIgnoreCase))
+        {
+            return remembered;
+        }
+        return null;
+    }
+
+    /// <summary>Logs what a settle poll observed (screen changed / navigated / settled / title), when known.</summary>
+    private void LogActionOutcome(string tool, ToolResult result)
+    {
+        if (result.ScreenChanged is null && result.Navigated is null && result.PageTitle is null &&
+            result.Settled is null)
+        {
+            return;
+        }
+
+        static string Bool(bool? value) => value is null ? "-" : value.Value ? "true" : "false";
+        _log($"[app] {tool} result: changed={Bool(result.ScreenChanged)} navigated={Bool(result.Navigated)} settled={Bool(result.Settled)}" +
+             (string.IsNullOrEmpty(result.PageTitle) ? "" : $" title=\"{result.PageTitle.Replace("\"", "'")}\""));
+    }
+
+    // Status lines are display-only (never model history) and stay short: one line, ~140 chars.
+    private const int MaxStatusLength = 140;
+
+    /// <summary>Writes the factual action status line onto the current assistant bubble (display-only).</summary>
+    private void SetActionStatus(string status)
+    {
+        var assistant = _currentAssistant;
+        if (assistant is null) return;
+        var bounded = Shorten(status);
+        if (assistant.Status == bounded) return;
+        assistant.Status = bounded;
+        RequestScroll();
+    }
+
+    /// <summary>Describes a tool result factually and shows it as the bubble's status line.</summary>
+    /// <param name="overrideStatus">When set, shown instead of <see cref="DescribeActionStatus"/>.</param>
+    private ToolResult WithStatus(string tool, ToolResult result, string? overrideStatus = null)
+    {
+        SetActionStatus(overrideStatus ?? DescribeActionStatus(tool, result));
+        return result;
+    }
+
+    /// <summary>
+    /// True for a Ctrl+L address-bar focus (bare or as "control + l"), which is expected to
+    /// barely change the screen and so must not be reported as a failed/unverified navigation.
+    /// </summary>
+    private static bool IsAddressBarFocusKey(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var normalized = value.Trim().Replace(" ", "").ToLowerInvariant().Replace("control", "ctrl");
+        return normalized == "ctrl+l";
+    }
+
+    /// <summary>
+    /// One-line, factual status from a tool result only (no guesses). Empty results text may
+    /// still describe what the settle poll observed.
+    /// </summary>
+    private static string DescribeActionStatus(string tool, ToolResult result)
+    {
+        var text = result.Text ?? "";
+        if (text.StartsWith("Error", StringComparison.Ordinal))
+        {
+            // The ✗ line already labels the failure, so drop a leading "Error:" label
+            // from the message (most tools return their errors that way) instead of
+            // rendering it twice as "✗ tool: Error: ...".
+            return Shorten($"✗ {tool}: {WithoutErrorLabel(FirstLine(text, 120))}");
+        }
+
+        switch (tool)
+        {
+            case "open_url":
+            {
+                if (text.Contains("does NOT match", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "⚠ open_url: address does not match — page not verified";
+                }
+
+                // Only the failure sentence ("no existing window matched") means no
+                // window was located; the success reuse text also mentions that no new
+                // window appeared, so matching that phrase misreported loaded pages.
+                if (text.Contains("no existing window matched", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "⚠ open_url: no browser window located — verify";
+                }
+
+                if (result.Navigated == true && result.Settled == true)
+                {
+                    return Shorten($"✓ open_url: page loaded and settled{TitleSuffix(result.PageTitle)}");
+                }
+
+                if (result.Navigated == true)
+                {
+                    return "… open_url: navigated — may still be loading";
+                }
+
+                if (result.ScreenChanged == true && result.Settled == true)
+                {
+                    return Shorten($"✓ open_url: page loaded and settled{TitleSuffix(result.PageTitle)}");
+                }
+
+                if (result.ScreenChanged == true)
+                {
+                    return "… open_url: page still loading — waiting for it to settle";
+                }
+
+                if (result.ScreenChanged is null)
+                {
+                    return "… open_url: result could not be observed — verify with a screenshot";
+                }
+
+                return "⚠ open_url: no visible page change";
+            }
+            case "click_at":
+            case "type_text":
+            case "key_press":
+            case "scroll_at":
+            case "video_fullscreen":
+            {
+                if (result.Navigated == true)
+                {
+                    var title = string.IsNullOrWhiteSpace(result.PageTitle) ? "unknown" : result.PageTitle;
+                    var settle = result.Settled == true ? "settled" : "loading";
+                    return Shorten($"✓ {tool}: navigated — title \"{title}\" ({settle})");
+                }
+
+                if (result.ScreenChanged == true && result.Settled == true)
+                {
+                    return $"✓ {tool}: screen changed and settled";
+                }
+
+                if (result.ScreenChanged == true && result.Settled != true)
+                {
+                    return $"… {tool}: screen still changing (loading)";
+                }
+
+                if (result.ScreenChanged == false)
+                {
+                    return $"⚠ {tool}: no visible change — verify with a screenshot";
+                }
+
+                return $"… {tool}: result could not be observed — verify";
+            }
+            case "wait":
+                if (result.ScreenChanged == true) return "✓ wait: screen changed/settled";
+                if (result.ScreenChanged == false) return "✓ wait: screen already stable";
+                return "… wait: could not observe the screen";
+            case "set_volume":
+                return "✓ volume set (read back)";
+            case "set_window_state":
+                return Shorten($"✓ set_window_state: {FirstLine(text, 100)}");
+            case "activate_window":
+                return text.Contains("kept focus elsewhere", StringComparison.OrdinalIgnoreCase)
+                    ? "⚠ activate_window: Windows kept focus elsewhere"
+                    : Shorten($"✓ activate_window: {FirstLine(text, 100)}");
+            case "open_application":
+                return Shorten($"✓ open_application: {FirstLine(text, 100)}");
+            default:
+                return Shorten($"✓ {tool}: {FirstLine(text, 100)}");
+        }
+    }
+
+    /// <summary>
+    /// True for a short resume request after a paused/failed task, which keeps that task's
+    /// browser tab. Any other message is a fresh request and starts a fresh task tab.
+    /// </summary>
+    private static bool LooksLikeContinuation(string text)
+    {
+        var value = (text ?? "").Trim().ToLowerInvariant();
+        if (value.Length == 0) return false;
+        return value.Contains("continue", StringComparison.Ordinal) ||
+               value.Contains("resume", StringComparison.Ordinal) ||
+               value.Contains("go on", StringComparison.Ordinal) ||
+               value.Contains("keep going", StringComparison.Ordinal) ||
+               value.Contains("carry on", StringComparison.Ordinal) ||
+               value.Contains("try again", StringComparison.Ordinal) ||
+               value.Contains("retry", StringComparison.Ordinal) ||
+               value.Contains("pick up", StringComparison.Ordinal);
+    }
+
+    /// <summary>First non-empty line of a result text, truncated for a one-line status.</summary>
+    private static string FirstLine(string text, int maxChars)
+    {
+        var line = text;
+        var newline = line.IndexOfAny(new[] { '\r', '\n' });
+        if (newline >= 0) line = line[..newline];
+        line = line.Trim();
+        return line.Length <= maxChars ? line : line[..maxChars].TrimEnd() + "…";
+    }
+
+    /// <summary>Drops a leading "Error:" label (with an optional space) from a status message.</summary>
+    private static string WithoutErrorLabel(string line)
+    {
+        const string label = "Error:";
+        if (!line.StartsWith(label, StringComparison.OrdinalIgnoreCase)) return line;
+        var rest = line[label.Length..].TrimStart();
+        return rest.Length == 0 ? line : rest;
+    }
+
+    private static string TitleSuffix(string? pageTitle) =>
+        string.IsNullOrWhiteSpace(pageTitle) ? "" : $" - {pageTitle.Trim()}";
+
+    private static string Shorten(string status) =>
+        status.Length <= MaxStatusLength ? status : status[..MaxStatusLength].TrimEnd() + "…";
+
+    /// <summary>
+    /// Read-only tool execution for LAN browser chat: only the PC-read/screen-read tools
+    /// (see <see cref="ChatClient.BrowserReadToolNames"/>) may run, and only when
+    /// Settings allows browser PC reads. Everything else - write/edit/delete/download,
+    /// open/run, click/type/key, window/volume changes - is refused here even if a
+    /// client somehow calls it directly. The shared screenshot-region state is saved
+    /// and restored so a browser screenshot cannot redirect a later desktop click.
+    /// </summary>
+    public async Task<ToolResult> ExecuteBrowserReadToolAsync(ToolCall call, CancellationToken cancellationToken)
+    {
+        if (!ChatClient.BrowserReadToolNames.Contains(call.Name))
+        {
+            _log($"[app] {call.Name} (browser) refused: browser chat is read-only");
+            return $"Error: tool \"{call.Name}\" is not available in browser chat. Browser chat is read-only: " +
+                   "it cannot write, edit, delete, download, open, run or click anything. Use desktop chat for that.";
+        }
+
+        if (!_settingsService.Settings.AllowBrowserPcRead)
+        {
+            _log($"[app] {call.Name} (browser) refused: browser PC reads are off in Settings");
+            return $"Error: reading this PC from browser chat is turned off in Settings (Network Chat). This chat has web/resources access only.";
+        }
+
+        var savedRegion = _lastScreenshotRegion;
+        var savedCrop = _lastScreenshotCrop;
+        var savedReplyToolFlag = _replyUsedTools;
+        try
+        {
+            _log($"[app] {call.Name} (browser, read-only)");
+            return await ExecuteToolAsync(call, cancellationToken);
+        }
+        finally
+        {
+            _lastScreenshotRegion = savedRegion;
+            _lastScreenshotCrop = savedCrop;
+            _replyUsedTools = savedReplyToolFlag;
+        }
+    }
+
+    private async Task<ToolResult> ExecuteToolAsync(ToolCall call, CancellationToken cancellationToken)
+    {
+        // Any tool call marks this reply as an agent task: when it finishes the epoch
+        // closes (see SendAsync) so its context is not carried into the next task.
+        _replyUsedTools = true;
+
+        try
+        {
+            switch (call.Name)
+            {
+                case "web_search":
+                {
+                    if (!_settingsService.Settings.OnlineMode) return "Error: Online mode is off; web tools are unavailable.";
+                    var query = GetStringArg(call.Arguments, "query");
+                    _log($"[app] web_search: \"{query}\"");
+                    return await WebTools.SearchAsync(query);
+                }
+                case "web_fetch":
+                {
+                    if (!_settingsService.Settings.OnlineMode) return "Error: Online mode is off; web tools are unavailable.";
+                    var url = GetStringArg(call.Arguments, "url");
+                    _log($"[app] web_fetch: {url}");
+                    return await WebTools.FetchAsync(url);
+                }
+                case "system_info":
+                    _log("[app] system_info");
+                    return await PcTools.SystemInfoAsync();
+                case "list_directory":
+                {
+                    var path = GetStringArg(call.Arguments, "path");
+                    _log($"[app] list_directory: {path}");
+                    return PcTools.ListDirectory(path);
+                }
+                case "find_files":
+                {
+                    var folder = GetStringArg(call.Arguments, "folder");
+                    var pattern = GetStringArg(call.Arguments, "pattern");
+                    _log($"[app] find_files: \"{pattern}\" in {folder}");
+                    return PcTools.FindFiles(folder, pattern);
+                }
+                case "read_text_file":
+                {
+                    var filePath = GetStringArg(call.Arguments, "path");
+                    _log($"[app] read_text_file: {filePath}");
+                    return PcTools.ReadTextFile(filePath);
+                }
+                case "list_bookmarks":
+                {
+                    var query = GetStringArg(call.Arguments, "query");
+                    var limit = GetNumberArg(call.Arguments, "limit", 100);
+                    _log($"[app] list_bookmarks: \"{query}\" limit={limit:0}");
+                    return PcTools.ListBookmarks(query, (int)Math.Clamp(limit <= 0 ? 100 : limit, 1, 300));
+                }
+                case "write_text_file":
+                {
+                    var path = GetStringArg(call.Arguments, "path");
+                    var content = GetStringArg(call.Arguments, "content");
+                    if (!await ConfirmToolAsync("Write file",
+                            $"Path: {path}\n\n--- content ({content.Length} chars) ---\n{Truncate(content, 2000)}"))
+                    {
+                        _log($"[app] write_text_file: {path} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] write_text_file: {path}");
+                    return WithStatus("write_text_file", PcTools.WriteTextFile(path, content));
+                }
+                case "edit_text_file":
+                {
+                    var path = GetStringArg(call.Arguments, "path");
+                    var oldText = GetStringArg(call.Arguments, "old_text");
+                    var newText = GetStringArg(call.Arguments, "new_text");
+                    if (!await ConfirmToolAsync("Edit file",
+                            $"Path: {path}\n\n--- replace ---\n{Truncate(oldText, 500)}\n\n--- with ---\n{Truncate(newText, 500)}"))
+                    {
+                        _log($"[app] edit_text_file: {path} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] edit_text_file: {path}");
+                    return WithStatus("edit_text_file", PcTools.EditTextFile(path, oldText, newText));
+                }
+                case "delete_file":
+                {
+                    var path = GetStringArg(call.Arguments, "path");
+                    if (!await ConfirmToolAsync("Delete file", $"Path: {path}\n\nThis permanently deletes the file."))
+                    {
+                        _log($"[app] delete_file: {path} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] delete_file: {path}");
+                    return WithStatus("delete_file", PcTools.DeleteFile(path));
+                }
+                case "download_file":
+                {
+                    var url = GetStringArg(call.Arguments, "url");
+                    var destination = GetStringArg(call.Arguments, "destination");
+                    var detail = string.IsNullOrWhiteSpace(url)
+                        ? $"Generate a random 1 MiB test file\nDestination: {destination}"
+                        : $"URL: {url}\nDestination: {destination}";
+                    if (!await ConfirmToolAsync("Download file", detail))
+                    {
+                        _log($"[app] download_file: {destination} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] download_file: {destination}");
+                    return WithStatus("download_file", await PcTools.DownloadFileAsync(url, destination));
+                }
+                case "open_application":
+                {
+                    var name = GetStringArg(call.Arguments, "name");
+                    var arguments = GetStringArg(call.Arguments, "arguments");
+                    if (!await ConfirmToolAsync("Open application", $"Application: {name}\nArguments: {arguments}"))
+                    {
+                        _log($"[app] open_application: {name} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] open_application: {name}");
+                    var openedApp = await PcTools.OpenApplicationAndLocateAsync(name, arguments, cancellationToken);
+                    if (openedApp.Region is not null)
+                    {
+                        RememberScreenshotRegion(openedApp.Region, openedApp.Result);
+                        _log($"[app] open_application: located window on monitor {openedApp.Region}");
+                    }
+                    return WithStatus("open_application", openedApp.Result);
+                }
+                case "open_url":
+                {
+                    var url = GetStringArg(call.Arguments, "url");
+                    var browser = GetStringArg(call.Arguments, "browser");
+                    var newWindow = GetBoolArg(call.Arguments, "new_window");
+                    var detail = url +
+                                 (newWindow ? "\n(in a new browser window)" : "") +
+                                 (!string.IsNullOrWhiteSpace(browser) ? $"\nBrowser: {browser}" : "");
+                    if (!await ConfirmToolAsync("Open URL", detail))
+                    {
+                        _log($"[app] open_url: {url} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] open_url: {url} browser={browser} new_window={newWindow}");
+                    SetActionStatus("… open_url: loading " + url);
+                    var openedUrl = await PcTools.OpenUrlInBrowserAndLocateAsync(url, browser, newWindow, cancellationToken);
+                    if (openedUrl.Region is not null)
+                    {
+                        RememberScreenshotRegion(openedUrl.Region, openedUrl.Result);
+                        _log($"[app] open_url: located window on monitor {openedUrl.Region}");
+                    }
+                    LogActionOutcome("open_url", openedUrl.Result);
+                    return WithStatus("open_url", openedUrl.Result);
+                }
+                case "run_command":
+                {
+                    var command = GetStringArg(call.Arguments, "command");
+                    if (!await ConfirmToolAsync("Run command", Truncate(command, 4000)))
+                    {
+                        _log($"[app] run_command (denied): {Truncate(command, 200)}");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] run_command: {Truncate(command, 200)}");
+                    return WithStatus("run_command", await PcTools.RunCommandAsync(command, cancellationToken));
+                }
+                case "wait":
+                {
+                    var seconds = GetNumberArg(call.Arguments, "seconds", -1);
+                    var monitor = GetStringArg(call.Arguments, "monitor");
+                    var region = ResolveRegion(!string.IsNullOrWhiteSpace(monitor)
+                        ? monitor
+                        : GetStringArg(call.Arguments, "region"));
+
+                    // Keep the wait inside the remaining inactivity budget (with a 2s
+                    // safety margin): a long wait that outlasts the countdown would be
+                    // cancelled mid-sleep and look like a failed task instead of progress.
+                    var effectiveSeconds = seconds;
+                    string? capNote = null;
+                    if (_agentDeadline is { HasLimit: true } && seconds > 0)
+                    {
+                        var budget = Math.Max(0, _agentDeadline.Remaining.TotalSeconds - 2);
+                        if (seconds > budget)
+                        {
+                            effectiveSeconds = budget;
+                            capNote = $" (Requested {seconds:0.#} seconds was capped to {effectiveSeconds:0.#} seconds so the wait stays within the agent inactivity timeout.)";
+                        }
+                    }
+
+                    _log($"[app] wait: {effectiveSeconds:0.#} seconds (polling {NormalizeRegion(region)} screen)" +
+                         (capNote is null ? "" : $" (requested {seconds:0.#}, capped to the inactivity budget)"));
+                    SetActionStatus($"… wait: {effectiveSeconds:0.#}s");
+                    var waitResult = await PcTools.WaitAsync(effectiveSeconds, region, cancellationToken);
+                    if (capNote is not null) waitResult = waitResult with { Text = waitResult.Text + capNote };
+                    RememberScreenshotRegion(region, waitResult);
+                    return WithStatus("wait", waitResult);
+                }
+                case "screenshot":
+                {
+                    if (!TryParseScreenshotCrop(call, out var crop, out var cropError))
+                    {
+                        _log($"[app] screenshot: invalid crop_* ({cropError})");
+                        return WithStatus("screenshot",
+                            $"Error: invalid crop_* values: {cropError} Omit crop_* for a full-monitor screenshot.");
+                    }
+                    var monitor = GetStringArg(call.Arguments, "monitor");
+                    var region = !string.IsNullOrWhiteSpace(monitor)
+                        ? monitor
+                        : GetStringArg(call.Arguments, "region");
+                    _log($"[app] screenshot: {(string.IsNullOrWhiteSpace(region) ? "primary" : region)}" +
+                         (crop is { } zoom ? $" (zoomed {PcTools.DescribeCrop(zoom)})" : ""));
+                    var shot = await PcTools.TakeScreenshotAsync(region, crop);
+                    _log($"[app] screenshot captured {shot.Width}x{shot.Height} (shown to the model)" +
+                         (crop is { } taken ? $" (zoomed {PcTools.DescribeCrop(taken)} on {NormalizeRegion(region)})" : ""));
+                    var screenshotResult = new ToolResult(shot.Text, shot.ImageDataUri);
+                    RememberScreenshotRegion(region, screenshotResult, shot.Crop);
+                    return screenshotResult;
+                }
+                case "click_at":
+                {
+                    var cx = GetNumberArg(call.Arguments, "x", -1);
+                    var cy = GetNumberArg(call.Arguments, "y", -1);
+                    if (double.IsNaN(cx) || double.IsNaN(cy) || cx < 0 || cx > 1000 || cy < 0 || cy > 1000)
+                    {
+                        _log("[app] click_at: invalid coordinates");
+                        return WithStatus("click_at",
+                            "Error: x and y must be numbers between 0 and 1000 (normalized screenshot coordinates). Take a screenshot first.");
+                    }
+
+                    if (!TryParseScreenshotCrop(call, out var crop, out var cropError))
+                    {
+                        _log($"[app] click_at: invalid crop_* ({cropError})");
+                        return WithStatus("click_at",
+                            $"Error: invalid crop_* values: {cropError} Omit crop_* to click in the full screenshot.");
+                    }
+
+                    var button = GetStringArg(call.Arguments, "button");
+                    var doubleClick = GetBoolArg(call.Arguments, "double_click");
+                    var region = ResolveRegion(GetStringArg(call.Arguments, "region"));
+                    var effectiveCrop = ResolveEffectiveCrop(region, crop);
+                    var (px, py) = PcTools.MapNormalizedToScreen(cx, cy, PcTools.GetViewBounds(region, effectiveCrop));
+
+                    // Input lands in whatever window is foreground: never let it reach the
+                    // user's browser tab, and never click the browser's own chrome (tab strip,
+                    // bookmarks/address bar). Stale crop coordinates mapped to the top of the
+                    // window and opened an unrelated HP bookmark in a real task. Both are
+                    // checked before asking the user to confirm an input that must not be sent.
+                    var clickConflict = PcTools.InputTargetConflictAtPoint(px, py);
+                    if (clickConflict is not null)
+                    {
+                        _log($"[app] click_at refused: foreground browser is not the task tab");
+                        return WithStatus("click_at", clickConflict, "✗ click_at: refused — not the task tab");
+                    }
+
+                    var ownWindowConflict = PcTools.OwnWindowConflictAtPoint(px, py);
+                    if (ownWindowConflict is not null)
+                    {
+                        _log($"[app] click_at refused: target is this chat window");
+                        return WithStatus("click_at", ownWindowConflict, "✗ click_at: refused — target is this chat window");
+                    }
+
+                    var chromeConflict = await PcTools.BrowserChromeConflictAtPointAsync(
+                        px, py, cancellationToken);
+                    if (chromeConflict is not null)
+                    {
+                        _log($"[app] click_at refused: browser chrome at screen ({px},{py})");
+                        return WithStatus("click_at", chromeConflict, "✗ click_at: refused — browser chrome");
+                    }
+
+                    var detail =
+                        $"{(doubleClick ? "Double-click" : "Click")} ({(string.IsNullOrWhiteSpace(button) ? "left" : button)}) at normalized ({cx:0}, {cy:0}) = screen ({px}, {py}) on the {NormalizeRegion(region)} monitor." +
+                        (effectiveCrop is { } zoomedClick ? $"\nAimed inside the zoomed view ({PcTools.DescribeCrop(zoomedClick)}); coordinates are across that zoomed image." : "") +
+                        "\n\nApprove only if the latest screenshot shows that position is the intended target.";
+                    if (!await ConfirmToolAsync("Click screen", detail))
+                    {
+                        _log($"[app] click_at ({cx:0},{cy:0}) denied");
+                        return ToolDenied(call.Name);
+                    }
+
+                    // Re-check right before sending: the approval interval may have let the
+                    // user switch to another tab/browser.
+                    var clickLateConflict = await PcTools.InputTargetConflictAtPointAsync(
+                        px, py, cancellationToken);
+                    if (clickLateConflict is not null)
+                    {
+                        _log("[app] click_at refused: target browser is not the task tab");
+                        return WithStatus("click_at", clickLateConflict, "✗ click_at: refused — not the task tab");
+                    }
+
+                    // The chat window can regain the foreground while the confirmation is open.
+                    var clickLateOwnWindow = PcTools.OwnWindowConflictAtPoint(px, py);
+                    if (clickLateOwnWindow is not null)
+                    {
+                        _log("[app] click_at refused: target is this chat window (late check)");
+                        return WithStatus("click_at", clickLateOwnWindow, "✗ click_at: refused — target is this chat window");
+                    }
+
+                    // Re-check the page rectangle too: the approval interval or a reflow may
+                    // have moved the chrome, and a click must not land on browser controls.
+                    var clickLateChrome = await PcTools.BrowserChromeConflictAtPointAsync(
+                        px, py, cancellationToken);
+                    if (clickLateChrome is not null)
+                    {
+                        _log($"[app] click_at refused: browser chrome at screen ({px},{py}) (late check)");
+                        return WithStatus("click_at", clickLateChrome, "✗ click_at: refused — browser chrome");
+                    }
+
+                    _log($"[app] click_at: normalized ({cx:0},{cy:0}) button={button} double={doubleClick} region={NormalizeRegion(region)}" +
+                         (effectiveCrop is { } zoomedLog ? $" {PcTools.DescribeCrop(zoomedLog)}" : ""));
+                    var windowsBefore = WindowTools.SnapshotHandles();
+                    var clickResult = await PcTools.ClickAtAsync(cx, cy, button, doubleClick, region, cancellationToken, effectiveCrop);
+                    await PcTools.NoteTaskTabAddressAsync(
+                        WindowTools.ForegroundHandle(), cancellationToken);
+                    RememberScreenshotRegion(region, clickResult);
+                    LogActionOutcome("click_at", clickResult);
+                    var popupNote = WindowTools.NewWindowNote(windowsBefore);
+                    // A real task lost count of which result cards it had already tried
+                    // ("1st", then "2nd", then back to "1st"). Lead with the bounded factual
+                    // list of pages this task already opened so it survives tool-result
+                    // truncation and the model can pick a different card.
+                    var attemptsNote = PcTools.DescribeTaskPageAttempts();
+                    var attemptsPrefix = attemptsNote.Length == 0 ? "" : attemptsNote + "\n\n";
+                    return WithStatus("click_at", clickResult with
+                    {
+                        Text = attemptsPrefix + clickResult.Text + popupNote
+                    });
+                }
+                case "type_text":
+                {
+                    var text = GetStringArg(call.Arguments, "text");
+                    // submit=true types the text and presses Enter in the same round, so a
+                    // search box / address bar is actually submitted (an unsubmitted query
+                    // was read as "no results" in a real log).
+                    var submit = GetBoolArg(call.Arguments, "submit");
+                    // Shortcut notation reaches the key handler in TypeTextAndObserveAsync;
+                    // label the confirmation by what will actually happen.
+                    var shortcutText = PcTools.IsShortcutNotation(text);
+                    if (PcTools.IsLayoutShortcut(text))
+                    {
+                        _log("[app] type_text refused: browser layout shortcut");
+                        return WithStatus("type_text",
+                            "Refused: do not change the browser's layout (bookmarks/history sidebar or bookmarks toolbar). " +
+                            "Call list_bookmarks to read the bookmarks; the user's browser layout must stay as it was.");
+                    }
+                    // Never type into the user's browser tab (Ctrl+T to create the task tab
+                    // is the one allowed shortcut).
+                    var typeConflict = PcTools.InputTargetConflict(WindowTools.ForegroundHandle());
+                    if (typeConflict is not null && !PcTools.IsTabCreateShortcut(text))
+                    {
+                        _log("[app] type_text refused: foreground browser is not the task tab");
+                        return WithStatus("type_text", typeConflict);
+                    }
+                    if (PcTools.IsTabCreateShortcut(text) && PcTools.HasLiveTaskTab())
+                    {
+                        _log("[app] type_text refused: task tab already exists");
+                        return WithStatus("type_text",
+                            "Refused: the task already has its own browser tab. Reuse it (open_url) or activate its window instead of opening another tab.");
+                    }
+                    // Typing a URL into a site search box (or a site query into the browser
+                    // address bar) cannot work: check what actually has focus first.
+                    if (!shortcutText)
+                    {
+                        var browserTextConflict = await PcTools.BrowserTextInputConflictAsync(text, cancellationToken);
+                        if (browserTextConflict is not null)
+                        {
+                            _log("[app] type_text refused: wrong browser field focused");
+                            return WithStatus("type_text", browserTextConflict);
+                        }
+                    }
+                    // A bare Ctrl+L focuses the address bar and barely changes the screen: label
+                    // it as a focused address bar instead of a failed/no-change navigation.
+                    var typeStatusOverride = IsAddressBarFocusKey(text)
+                        ? "… type_text: address bar focused — type the query, then press Enter (or use open_url)"
+                        : null;
+                    var typeDetail = shortcutText
+                        ? $"Press: {text.Trim()} (keyboard shortcut - sent as a key press, not typed as text)"
+                        : $"Type at the current cursor position:\n\n{Truncate(text, 2000)}";
+                    if (submit && !shortcutText) typeDetail += "\nThen press Enter to submit.";
+                    if (!await ConfirmToolAsync(shortcutText ? "Press key" : "Type text", typeDetail))
+                    {
+                        _log("[app] type_text denied");
+                        return ToolDenied(call.Name);
+                    }
+
+                    // Re-check right before sending: the approval interval may have let the
+                    // user switch windows/tabs. Ctrl+T with no task tab yet is the one bypass.
+                    if (!(PcTools.IsTabCreateShortcut(text) && !PcTools.HasLiveTaskTab()))
+                    {
+                        var typeLateConflict = await PcTools.InputTargetConflictAsync(
+                            WindowTools.ForegroundHandle(), cancellationToken);
+                        if (typeLateConflict is not null)
+                        {
+                            _log("[app] type_text refused: target browser is not the task tab");
+                            return WithStatus("type_text", typeLateConflict, typeStatusOverride);
+                        }
+                    }
+
+                    _log($"[app] type_text: {Truncate(text, 200)}" + (submit ? " (submit=True)" : ""));
+                    var typeRegion = ResolveRegion(GetStringArg(call.Arguments, "region"));
+                    var typeForeground = WindowTools.ForegroundHandle();
+                    var typeTabBefore = PcTools.IsTabCreateShortcut(text)
+                        ? await PcTools.SnapshotBrowserTabAsync(typeForeground, cancellationToken)
+                        : null;
+                    var typeResult = await PcTools.TypeTextAndObserveAsync(text, typeRegion, cancellationToken, submit);
+                    if (shortcutText)
+                    {
+                        await PcTools.NoteKeyPressedAsync(
+                            text, typeForeground, typeTabBefore, typeResult.Text, cancellationToken);
+                        if (!typeResult.Text.StartsWith("Error", StringComparison.Ordinal))
+                        {
+                            PcTools.NoteLayoutToggle(text, typeForeground);
+                        }
+                    }
+                    await PcTools.NoteTaskTabAddressAsync(
+                        WindowTools.ForegroundHandle(), cancellationToken);
+                    RememberScreenshotRegion(typeRegion, typeResult);
+                    LogActionOutcome("type_text", typeResult);
+                    return WithStatus("type_text", typeResult, typeStatusOverride);
+                }
+                case "key_press":
+                {
+                    var keys = GetStringArg(call.Arguments, "keys");
+                    if (PcTools.IsLayoutShortcut(keys))
+                    {
+                        _log("[app] key_press refused: browser layout shortcut");
+                        return WithStatus("key_press",
+                            "Refused: do not change the browser's layout (bookmarks/history sidebar or bookmarks toolbar). " +
+                            "Call list_bookmarks to read the bookmarks; the user's browser layout must stay as it was.");
+                    }
+                    var keyConflict = PcTools.InputTargetConflict(WindowTools.ForegroundHandle());
+                    if (keyConflict is not null && !PcTools.IsTabCreateShortcut(keys))
+                    {
+                        _log("[app] key_press refused: foreground browser is not the task tab");
+                        return WithStatus("key_press", keyConflict);
+                    }
+                    if (PcTools.IsTabCreateShortcut(keys) && PcTools.HasLiveTaskTab())
+                    {
+                        _log("[app] key_press refused: task tab already exists");
+                        return WithStatus("key_press",
+                            "Refused: the task already has its own browser tab. Reuse it (open_url) or activate its window instead of opening another tab.");
+                    }
+                    if (!await ConfirmToolAsync("Press key", $"Press: {keys}"))
+                    {
+                        _log($"[app] key_press denied: {keys}");
+                        return ToolDenied(call.Name);
+                    }
+
+                    // Re-check right before sending: the approval interval may have let the
+                    // user switch windows/tabs. Ctrl+T with no task tab yet is the one bypass.
+                    if (!(PcTools.IsTabCreateShortcut(keys) && !PcTools.HasLiveTaskTab()))
+                    {
+                        var keyLateConflict = await PcTools.InputTargetConflictAsync(
+                            WindowTools.ForegroundHandle(), cancellationToken);
+                        if (keyLateConflict is not null)
+                        {
+                            _log("[app] key_press refused: target browser is not the task tab");
+                            return WithStatus("key_press", keyLateConflict);
+                        }
+                    }
+
+                    _log($"[app] key_press: {keys}");
+                    var windowsBefore = WindowTools.SnapshotHandles();
+                    var keyRegion = ResolveRegion(GetStringArg(call.Arguments, "region"));
+                    var keyForeground = WindowTools.ForegroundHandle();
+                    var keyTabBefore = PcTools.IsTabCreateShortcut(keys)
+                        ? await PcTools.SnapshotBrowserTabAsync(keyForeground, cancellationToken)
+                        : null;
+                    var keyResult = await PcTools.PressKeyAndObserveAsync(keys, keyRegion, cancellationToken);
+                    await PcTools.NoteKeyPressedAsync(
+                        keys, keyForeground, keyTabBefore, keyResult.Text, cancellationToken);
+                    if (!keyResult.Text.StartsWith("Error", StringComparison.Ordinal))
+                    {
+                        PcTools.NoteLayoutToggle(keys, keyForeground);
+                    }
+                    await PcTools.NoteTaskTabAddressAsync(
+                        WindowTools.ForegroundHandle(), cancellationToken);
+                    RememberScreenshotRegion(keyRegion, keyResult);
+                    LogActionOutcome("key_press", keyResult);
+                    var popupNote = WindowTools.NewWindowNote(windowsBefore);
+                    // A bare Ctrl+L focus barely changes the screen; say what it was.
+                    var keyStatusOverride = IsAddressBarFocusKey(keys)
+                        ? "… key_press: address bar focused — type the query, then press Enter (or use open_url)"
+                        : null;
+                    return WithStatus("key_press", popupNote.Length == 0 ? keyResult : keyResult with { Text = keyResult.Text + popupNote }, keyStatusOverride);
+                }
+                case "scroll_at":
+                {
+                    var sx = GetNumberArg(call.Arguments, "x", -1);
+                    var sy = GetNumberArg(call.Arguments, "y", -1);
+                    var delta = GetNumberArg(call.Arguments, "delta_y", 0);
+                    if (double.IsNaN(sx) || double.IsNaN(sy) || sx < 0 || sx > 1000 || sy < 0 || sy > 1000)
+                    {
+                        _log("[app] scroll_at: invalid coordinates");
+                        return WithStatus("scroll_at",
+                            "Error: x and y must be numbers between 0 and 1000 (normalized screenshot coordinates). Take a screenshot first.");
+                    }
+
+                    if (!TryParseScreenshotCrop(call, out var crop, out var cropError))
+                    {
+                        _log($"[app] scroll_at: invalid crop_* ({cropError})");
+                        return WithStatus("scroll_at",
+                            $"Error: invalid crop_* values: {cropError} Omit crop_* to scroll in the full screenshot.");
+                    }
+
+                    var region = ResolveRegion(GetStringArg(call.Arguments, "region"));
+                    var effectiveCrop = ResolveEffectiveCrop(region, crop);
+                    var (px, py) = PcTools.MapNormalizedToScreen(sx, sy, PcTools.GetViewBounds(region, effectiveCrop));
+                    var scrollConflict = PcTools.InputTargetConflictAtPoint(px, py);
+                    if (scrollConflict is not null)
+                    {
+                        _log("[app] scroll_at refused: foreground browser is not the task tab");
+                        return WithStatus("scroll_at", scrollConflict);
+                    }
+                    var detail = $"Scroll {(delta > 0 ? "down" : "up")} {Math.Abs(delta):0} wheel click(s) at normalized ({sx:0}, {sy:0}) = screen ({px}, {py}) on the {NormalizeRegion(region)} monitor." +
+                                 (effectiveCrop is { } zoomedScroll ? $" Aimed inside the zoomed view ({PcTools.DescribeCrop(zoomedScroll)})." : "");
+                    if (!await ConfirmToolAsync("Scroll screen", detail))
+                    {
+                        _log($"[app] scroll_at ({sx:0},{sy:0}) denied");
+                        return ToolDenied(call.Name);
+                    }
+
+                    var scrollLateConflict = await PcTools.InputTargetConflictAtPointAsync(
+                        px, py, cancellationToken);
+                    if (scrollLateConflict is not null)
+                    {
+                        _log("[app] scroll_at refused: target browser is not the task tab");
+                        return WithStatus("scroll_at", scrollLateConflict);
+                    }
+
+                    _log($"[app] scroll_at: normalized ({sx:0},{sy:0}) delta_y={delta:0} region={NormalizeRegion(region)}" +
+                         (effectiveCrop is { } zoomedScrollLog ? $" {PcTools.DescribeCrop(zoomedScrollLog)}" : ""));
+                    var scrollResult = await PcTools.ScrollAtAsync(sx, sy, delta, region, cancellationToken, effectiveCrop);
+                    RememberScreenshotRegion(region, scrollResult);
+                    LogActionOutcome("scroll_at", scrollResult);
+                    return WithStatus("scroll_at", scrollResult);
+                }
+                case "search_resources":
+                {
+                    var query = GetStringArg(call.Arguments, "query");
+                    _log($"[app] search_resources: \"{query}\"");
+                    return await _resources.SearchAsync(query, cancellationToken);
+                }
+                case "read_resource":
+                {
+                    var path = GetStringArg(call.Arguments, "path");
+                    var offset = (int)Math.Max(0, GetNumberArg(call.Arguments, "offset", 0));
+                    _log($"[app] read_resource: {path}");
+                    return await _resources.ReadAsync(path, offset, ct: cancellationToken);
+                }
+                case "set_plan":
+                {
+                    var goal = GetStringArg(call.Arguments, "goal");
+                    var steps = GetStringArrayArg(call.Arguments, "steps");
+                    if (steps.Count == 0) steps = GetStringArrayArg(call.Arguments, "plan");
+                    if (steps.Count == 0) return "Error: set_plan needs at least one step (argument 'steps': an array of step strings).";
+                    _planGoal = goal.Trim();
+                    _planSteps.Clear();
+                    _planSteps.AddRange(steps.Select(s => s.Trim()).Where(s => s.Length > 0));
+                    _planStatuses.Clear();
+                    _planNotes.Clear();
+                    _log($"[app] set_plan: {_planSteps.Count} step(s)" +
+                         (string.IsNullOrWhiteSpace(_planGoal) ? "" : $", {_planGoal}"));
+                    _planTouchedThisReply = true;
+                    RenderPlanActivity();
+                    return $"Plan recorded ({_planSteps.Count} steps) and shown to the user. " +
+                           "Now execute step 1 (the first action tool will ask the user to confirm).";
+                }
+                case "update_plan":
+                {
+                    var stepNumber = (int)Math.Round(GetNumberArg(call.Arguments, "step", -1));
+                    var status = GetStringArg(call.Arguments, "status").Trim().ToLowerInvariant();
+                    var note = GetStringArg(call.Arguments, "note").Trim();
+                    if (stepNumber < 1 || stepNumber > _planSteps.Count)
+                    {
+                        return _planSteps.Count == 0
+                            ? "Error: no plan exists yet. Call set_plan first."
+                            : $"Error: step {stepNumber} is out of range (the plan has {_planSteps.Count} steps, numbered 1-{_planSteps.Count}).";
+                    }
+                    if (status is not ("pending" or "in_progress" or "in progress" or "done" or "failed" or "blocked"))
+                    {
+                        return $"Error: unknown plan status '{status}' (use in_progress, done, failed or blocked).";
+                    }
+                    if (status == "in progress") status = "in_progress";
+                    _planStatuses[stepNumber] = status;
+                    if (note.Length > 0) _planNotes[stepNumber] = note;
+                    _log($"[app] update_plan: step {stepNumber} -> {status}" +
+                         (note.Length > 0 ? $" ({note})" : ""));
+                    _planTouchedThisReply = true;
+                    RenderPlanActivity();
+                    return status == "blocked"
+                        ? $"Step {stepNumber} marked blocked. Explain the blocker to the user and ask how to proceed; do not guess past it."
+                        : $"Step {stepNumber} marked {status}. Continue with the next step.";
+                }
+                case "display_info":
+                    _log("[app] display_info");
+                    return await Task.Run(() => EnvironmentProbe.Summary(), cancellationToken);
+                case "list_windows":
+                    _log("[app] list_windows");
+                    return WindowTools.ListWindows();
+                case "activate_window":
+                {
+                    var window = GetStringArg(call.Arguments, "window");
+
+                    // Resolve before confirming so the dialog can say whether this minimized
+                    // browser will also get a dedicated task tab (the user's page is untouched).
+                    var target = WindowTools.FindWindow(window);
+                    var wasMinimized = target is not null && WindowTools.IsWindowMinimized(target.Handle);
+                    var opensTaskTab = wasMinimized && target is not null &&
+                                       PcTools.IsBrowserProcess(target.ProcessName) &&
+                                       !PcTools.TaskTabIsElsewhere(target.Handle) &&
+                                       !PcTools.IsTaskTabWindow(target.Handle);
+                    var activateDetail = $"Window: {window}" + (opensTaskTab
+                        ? "\n\nThis minimized browser will also get a NEW TAB for the task; the tab that was already open is left untouched."
+                        : "");
+                    if (!await ConfirmToolAsync("Activate window", activateDetail))
+                    {
+                        _log($"[app] activate_window denied: {window}");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] activate_window: {window}" + (wasMinimized ? " (was minimized)" : ""));
+                    var activationText = target is not null
+                        ? WindowTools.ActivateWindowByHandle(target.Handle)
+                        : WindowTools.ActivateWindow(window);
+                    var activationResult = new ToolResult(activationText);
+                    string? tabStatusOverride = null;
+                    if (target is not null)
+                    {
+                        var tabNote = await PcTools.PrepareBrowserWindowForTaskAsync(
+                            target, createTab: wasMinimized, cancellationToken);
+                        if (tabNote is not null)
+                        {
+                            _log($"[app] activate_window browser tab: {FirstLine(tabNote.TrimStart(), 120)}");
+                            activationResult = activationResult with { Text = activationText + tabNote };
+                            if (tabNote.Contains("WARNING", StringComparison.OrdinalIgnoreCase) ||
+                                tabNote.Contains("could not", StringComparison.OrdinalIgnoreCase))
+                            {
+                                tabStatusOverride = "⚠ activate_window: task tab not verified — use open_url or key_press 'ctrl+t'";
+                            }
+                        }
+                    }
+                    return WithStatus("activate_window", activationResult, tabStatusOverride);
+                }
+                case "move_window":
+                {
+                    var window = GetStringArg(call.Arguments, "window");
+                    var monitor = GetStringArg(call.Arguments, "monitor");
+                    if (!await ConfirmToolAsync("Move window", $"Window: {window}\nMonitor: {monitor}", alwaysAsk: true))
+                    {
+                        _log($"[app] move_window denied: {window} -> {monitor}");
+                        return ToolDenied(call.Name);
+                    }
+                    _log($"[app] move_window: {window} -> {monitor}");
+                    return WithStatus("move_window", WindowTools.MoveWindow(window, monitor));
+                }
+                case "set_window_state":
+                {
+                    var window = GetStringArg(call.Arguments, "window");
+                    var state = GetStringArg(call.Arguments, "state");
+                    if (!await ConfirmToolAsync("Set window state", $"Window: {window}\nState: {state}", alwaysAsk: true))
+                    {
+                        _log($"[app] set_window_state denied: {window} -> {state}");
+                        return ToolDenied(call.Name);
+                    }
+                    _log($"[app] set_window_state: {window} -> {state}");
+                    return WithStatus("set_window_state", WindowTools.SetWindowState(window, state));
+                }
+                case "video_fullscreen":
+                {
+                    var window = GetStringArg(call.Arguments, "window");
+                    var detail = (string.IsNullOrWhiteSpace(window)
+                                     ? "Active window"
+                                     : $"Window: {window}") +
+                                 "\nToggle the video player's OWN fullscreen (the 'f' player shortcut), " +
+                                 "so the video itself fills the screen - not the browser window.";
+                    if (!await ConfirmToolAsync("Fullscreen video", detail, alwaysAsk: true))
+                    {
+                        _log($"[app] video_fullscreen denied: {(string.IsNullOrWhiteSpace(window) ? "(active window)" : window)}");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] video_fullscreen: {(string.IsNullOrWhiteSpace(window) ? "(active window)" : window)}");
+                    var fullscreenRegion = ResolveRegion(GetStringArg(call.Arguments, "region"));
+                    var fullscreenResult = await PcTools.VideoFullscreenAndObserveAsync(window, fullscreenRegion, cancellationToken);
+                    RememberScreenshotRegion(fullscreenRegion, fullscreenResult);
+                    LogActionOutcome("video_fullscreen", fullscreenResult);
+                    return WithStatus("video_fullscreen", fullscreenResult);
+                }
+                case "get_volume":
+                {
+                    _log("[app] get_volume");
+                    var volume = await Task.Run(() => AudioControl.GetVolume(), cancellationToken);
+                    return FormatVolume(volume);
+                }
+                case "set_volume":
+                {
+                    var percent = GetNumberArg(call.Arguments, "percent", double.NaN);
+                    if (double.IsNaN(percent)) return WithStatus("set_volume", "Error: set_volume needs a numeric 'percent' (0-100).");
+                    var clamped = Math.Clamp(percent, 0, 100);
+                    if (!await ConfirmToolAsync("Set volume", $"Set the default audio output volume to {clamped:0}%.", alwaysAsk: true))
+                    {
+                        _log($"[app] set_volume denied: {clamped:0}%");
+                        return ToolDenied(call.Name);
+                    }
+                    _log($"[app] set_volume: {clamped:0}%");
+                    var volume = await Task.Run(() => AudioControl.SetVolumePercent(clamped), cancellationToken);
+                    return WithStatus("set_volume", FormatVolume(volume));
+                }
+                case "set_mute":
+                {
+                    var muted = GetBoolArg(call.Arguments, "muted");
+                    if (!await ConfirmToolAsync(muted ? "Mute audio" : "Unmute audio",
+                            muted ? "Mute the default audio output?" : "Unmute the default audio output?", alwaysAsk: true))
+                    {
+                        _log($"[app] set_mute denied: muted={muted}");
+                        return ToolDenied(call.Name);
+                    }
+                    _log($"[app] set_mute: muted={muted}");
+                    var volume = await Task.Run(() => AudioControl.SetMuted(muted), cancellationToken);
+                    return WithStatus("set_mute", FormatVolume(volume));
+                }
+                case "media_control":
+                {
+                    var action = GetStringArg(call.Arguments, "action").Trim().ToLowerInvariant();
+                    var key = action switch
+                    {
+                        "play_pause" or "playpause" or "play" or "pause" or "toggle" => "playpause",
+                        "next" or "next_track" or "nexttrack" => "nexttrack",
+                        "previous" or "prev" or "previous_track" or "prevtrack" => "prevtrack",
+                        "stop" => "mediastop",
+                        _ => ""
+                    };
+                    if (key.Length == 0)
+                    {
+                        return WithStatus("media_control",
+                            $"Error: unknown media action '{action}' (use play_pause, next, previous or stop).");
+                    }
+                    if (!await ConfirmToolAsync("Media control", $"Media key: {action}", alwaysAsk: true))
+                    {
+                        _log($"[app] media_control denied: {action}");
+                        return ToolDenied(call.Name);
+                    }
+                    _log($"[app] media_control: {action}");
+                    return WithStatus("media_control", PcTools.KeyPress(key));
+                }
+                default:
+                    return $"Error: unknown tool \"{call.Name}\".";
+            }
+        }
+        catch (Exception ex)
+        {
+            _log($"[app] {call.Name} failed: {ex.Message}");
+            SetActionStatus($"✗ {call.Name}: {ex.Message}");
+            return $"Error: {call.Name} failed: {ex.Message}";
+        }
+    }
+
+    private async Task<bool> ConfirmToolAsync(string action, string detail, bool alwaysAsk = false)
+    {
+        // Settings bypass: the user opted out of permission prompts entirely, so every
+        // action runs immediately (the log still records each one).
+        if (_settingsService.Settings.BypassToolConfirmations)
+        {
+            _log($"[app] {action} auto-approved (permission bypass is on in Settings)");
+            _agentActionsApproved = true;
+            return true;
+        }
+
+        // One approval covers the rest of this task: the first action the user
+        // approves in a reply auto-approves the remaining actions of that reply
+        // (until it finishes or the agent no-progress timeout stops it). A denial approves
+        // nothing, the next action asks again. Side-effect tools (volume, mute, fullscreen,
+        // window move/state, media keys) pass alwaysAsk=true: those are never auto-approved,
+        // so an unrequested layout/audio change is always visible to the user.
+        if (_agentActionsApproved && !alwaysAsk)
+        {
+            _log($"[app] {action} auto-approved (first action already confirmed for this task)");
+            return true;
+        }
+
+        var owner = _ownerProvider();
+        // The quick-chat popup hides on focus loss; don't let it vanish under this dialog.
+        (owner as QuickChatWindow)?.BeginModal();
+        bool approved;
+        try
+        {
+            approved = await Application.Current.Dispatcher.InvokeAsync(() => ConfirmDialog.Ask(owner!, action, detail));
+        }
+        finally
+        {
+            (owner as QuickChatWindow)?.EndModal();
+        }
+
+        if (approved && !alwaysAsk)
+        {
+            _agentActionsApproved = true;
+        }
+
+        return approved;
+    }
+
+    /// <summary>Renders the current plan into the assistant bubble's activity line (display-only).</summary>
+    private void RenderPlanActivity()
+    {
+        if (_currentAssistant is null || _planSteps.Count == 0) return;
+        var done = _planStatuses.Values.Count(s => s == "done");
+        var lines = new List<string>
+        {
+            string.IsNullOrWhiteSpace(_planGoal)
+                ? $"Plan ({done}/{_planSteps.Count} done):"
+                : $"Plan: {_planGoal} ({done}/{_planSteps.Count} done):",
+            ""
+        };
+        for (var i = 0; i < _planSteps.Count; i++)
+        {
+            var stepNumber = i + 1;
+            var status = _planStatuses.TryGetValue(stepNumber, out var value) ? value : "pending";
+            var marker = status switch
+            {
+                "done" => "[x]",
+                "failed" => "[!]",
+                "blocked" => "[!]",
+                "in_progress" => "[~]",
+                _ => "[ ]"
+            };
+            var note = _planStatuses.TryGetValue(stepNumber, out _) &&
+                       _planNotes.TryGetValue(stepNumber, out var noteText) && noteText.Length > 0
+                ? $" ({noteText})"
+                : "";
+            lines.Add($"{marker} {_planSteps[i]}{note}");
+        }
+        _currentAssistant.Activity = string.Join("\n", lines);
+        RequestScroll();
+    }
+
+    private static string FormatVolume(AudioControl.VolumeState volume) =>
+        volume.Success
+            ? $"{volume.Device}: volume {volume.Percent:0}%, {(volume.Muted ? "muted" : "not muted")}."
+            : $"Error: audio control failed ({volume.Error}). The volume could not be read/changed; continue without it or use run_command.";
+
+    /// <summary>Result for a declined confirmation: also shows the denial as the bubble's status line.</summary>
+    private string ToolDenied(string name)
+    {
+        SetActionStatus($"✗ {name}: the user declined");
+        return $"Error: the user declined the {name} operation in the confirmation dialog. " +
+               "Do not retry it; explain what you wanted to do and ask how to proceed.";
+    }
+
+    private static string Truncate(string text, int maxChars) =>
+        text.Length <= maxChars ? text : text[..maxChars] + "\n…[truncated]";
+
+    private static string GetStringArg(string json, string name)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty(name, out var value) &&
+                value.ValueKind == JsonValueKind.String)
+            {
+                return value.GetString() ?? "";
+            }
+        }
+        catch
+        {
+            // Malformed arguments: treat as empty; the tool itself reports the problem.
+        }
+
+        return "";
+    }
+
+    /// <summary>Reads a string-array tool argument (also accepts a newline-separated string).</summary>
+    private static List<string> GetStringArrayArg(string json, string name)
+    {
+        var results = new List<string>();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty(name, out var value))
+            {
+                if (value.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in value.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String)
+                        {
+                            var text = item.GetString()?.Trim() ?? "";
+                            if (text.Length > 0) results.Add(text);
+                        }
+                    }
+                }
+                else if (value.ValueKind == JsonValueKind.String)
+                {
+                    foreach (var line in (value.GetString() ?? "").Split('\n'))
+                    {
+                        var text = line.Trim().TrimStart('•', '-', '*', ' ').Trim();
+                        if (text.Length > 0) results.Add(text);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Malformed arguments: treat as empty; the tool itself reports the problem.
+        }
+
+        return results;
+    }
+
+    private static double GetNumberArg(string json, string name, double fallback)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty(name, out var value))
+            {
+                if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number))
+                {
+                    return number;
+                }
+                if (value.ValueKind == JsonValueKind.String &&
+                    double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+                {
+                    return parsed;
+                }
+            }
+        }
+        catch
+        {
+            // Malformed arguments: fall back; the tool itself reports the problem.
+        }
+
+        return fallback;
+    }
+
+    private static bool GetBoolArg(string json, string name)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty(name, out var value))
+            {
+                if (value.ValueKind == JsonValueKind.True) return true;
+                if (value.ValueKind == JsonValueKind.String &&
+                    bool.TryParse(value.GetString(), out var parsed))
+                {
+                    return parsed;
+                }
+            }
+        }
+        catch
+        {
+            // Malformed arguments: treat as false.
+        }
+
+        return false;
+    }
+
+    // ---------------------------------------------------------------------
+    // Composer / attachments
+    // ---------------------------------------------------------------------
+
+    /// <summary>Attaches a dropped/pasted file: images become attachments, text files are appended to the draft.</summary>
+    public bool AttachFile(string path, bool showErrors)
+    {
+        var extension = Path.GetExtension(path).ToLowerInvariant();
+
+        if (ImageExtensions.Contains(extension))
+        {
+            return TryAddImage(path);
+        }
+
+        if (TextExtensions.Contains(extension))
+        {
+            try
+            {
+                var content = File.ReadAllText(path);
+                if (content.Length > 100_000) content = content[..100_000];
+
+                var draft = DraftText;
+                if (draft.Length > 0 && !draft.EndsWith('\n'))
+                {
+                    draft += Environment.NewLine;
+                }
+
+                DraftText = draft + content;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (showErrors) AddSystemMessage($"Could not read {Path.GetFileName(path)}: {ex.Message}");
+            }
+        }
+        else if (showErrors)
+        {
+            AddSystemMessage($"Ignored unsupported file: {Path.GetFileName(path)}");
+        }
+
+        return false;
+    }
+
+    public bool TryAddImage(string path)
+    {
+        try
+        {
+            var bytes = File.ReadAllBytes(path);
+            if (bytes.Length > MaxImageBytes)
+            {
+                AddSystemMessage($"{Path.GetFileName(path)} is too large (max 25 MB).");
+                return false;
+            }
+
+            var extension = Path.GetExtension(path).ToLowerInvariant();
+            string dataUri;
+
+            if (extension is ".png" or ".jpg" or ".jpeg")
+            {
+                var mime = extension == ".png" ? "image/png" : "image/jpeg";
+                dataUri = $"data:{mime};base64,{Convert.ToBase64String(bytes)}";
+            }
+            else
+            {
+                // Re-encode everything else as PNG so Basalt can decode it.
+                var png = EncodePng(LoadBitmap(bytes));
+                dataUri = "data:image/png;base64," + Convert.ToBase64String(png);
+            }
+
+            Attachments.Add(new PendingImage
+            {
+                DataUri = dataUri,
+                Thumbnail = LoadBitmap(bytes),
+                Name = Path.GetFileName(path)
+            });
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            AddSystemMessage($"Could not load {Path.GetFileName(path)}: {ex.Message}");
+            return false;
+        }
+    }
+
+    /// <returns>true when an image was taken from the clipboard.</returns>
+    public bool TryAddClipboardImage()
+    {
+        try
+        {
+            if (!Clipboard.ContainsImage()) return false;
+
+            var source = Clipboard.GetImage();
+            if (source is null) return false;
+
+            var png = EncodePng(source);
+            Attachments.Add(new PendingImage
+            {
+                DataUri = "data:image/png;base64," + Convert.ToBase64String(png),
+                Thumbnail = LoadBitmap(png),
+                Name = "clipboard.png"
+            });
+
+            return true;
+        }
+        catch
+        {
+            // Clipboard access can fail if another app is holding the image.
+            return false;
+        }
+    }
+
+    public void RemoveAttachment(PendingImage image) => Attachments.Remove(image);
+
+    internal static BitmapImage LoadBitmap(byte[] bytes)
+    {
+        using var stream = new MemoryStream(bytes);
+        var image = new BitmapImage();
+        image.BeginInit();
+        image.CacheOption = BitmapCacheOption.OnLoad;
+        image.StreamSource = stream;
+        image.EndInit();
+        image.Freeze();
+        return image;
+    }
+
+    internal static byte[] EncodePng(BitmapSource source)
+    {
+        var encoder = new PngBitmapEncoder();
+        encoder.Frames.Add(BitmapFrame.Create(source));
+        using var stream = new MemoryStream();
+        encoder.Save(stream);
+        return stream.ToArray();
+    }
+}

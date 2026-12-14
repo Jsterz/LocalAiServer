@@ -1,0 +1,1643 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Net;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Xml;
+
+namespace LocalAiServer.Services;
+
+/// <summary>
+/// Reference material from the user's Resources folder (manuals, notes, documents).
+/// Only file metadata (path, size, timestamp) is indexed; contents are read one file
+/// at a time on demand so the folder is never preloaded into memory. The model is
+/// steered to check this material first: a short index notice and the best matching
+/// excerpt are injected into each chat request (<see cref="BuildPromptContextAsync"/>),
+/// and the search/read tools (<see cref="SearchAsync"/>/<see cref="ReadAsync"/>) let it
+/// dig deeper. Read-only, and only ever reads inside the configured Resources folder.
+/// </summary>
+public sealed class ResourceStore
+{
+    private const int MaxFiles = 500;
+    private const long MaxFileBytes = 20 * 1024 * 1024;
+    private const int MaxStoredCharsPerFile = 200_000;
+    private const int MaxPromptContextChars = 8_000;
+    private const int MaxSearchScanFiles = 40;
+    private const int MaxSearchScanChars = 2_000_000;
+    private const int MaxPromptScanFiles = 6;
+    private const int MaxPromptScanChars = 800_000;
+    private const int MaxReadChunkChars = 8_000;
+    private const int MaxEchoChars = 200;
+
+    private static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml",
+        ".ini", ".log", ".html", ".htm", ".cs", ".ps1", ".bat", ".rtf", ".tex"
+    };
+
+    private static readonly string[] StopWords =
+    [
+        "the", "and", "for", "are", "but", "not", "you", "all", "can", "was", "one",
+        "our", "out", "how", "what", "when", "where", "which", "with", "this", "that",
+        "from", "have", "has", "had", "will", "would", "there", "their", "about",
+        "into", "does", "tell", "give", "show", "want", "need", "please", "using",
+        "set", "step", "steps", "brand", "new", "user", "manual", "guide"
+    ];
+
+    /// <summary>Vocabulary bridges: manuals often use different words than the question.</summary>
+    private static readonly Dictionary<string, string[]> Synonyms = new()
+    {
+        ["online"] = ["network", "internet", "connection", "connect"],
+        ["offline"] = ["network", "internet", "connection"],
+        ["connect"] = ["network", "internet", "online", "connection"],
+        ["connected"] = ["network", "internet", "online", "connection"],
+        ["connectivity"] = ["network", "internet", "online", "connection"],
+        ["connection"] = ["network", "internet", "connect", "online"],
+        ["setup"] = ["config", "setting", "settings", "configure", "configuration"],
+        ["configure"] = ["setup", "config", "setting", "settings", "configuration"],
+        ["configuration"] = ["config", "setup", "setting", "settings"],
+        ["fix"] = ["troubleshoot", "fault", "issue", "error", "reset", "restart"],
+        ["problem"] = ["fault", "issue", "error", "troubleshoot"]
+    };
+
+    public sealed record ResourceDocument(string RelativePath, long SizeBytes, long ModifiedUtcTicks);
+
+    // One immutable snapshot is published by a single reference assignment, so readers
+    // never see a folder paired with another snapshot's documents/signature.
+    private sealed record StoreSnapshot(IReadOnlyList<ResourceDocument> Documents, string? Folder, string? Signature);
+
+    private volatile StoreSnapshot _snapshot = new([], null, null);
+    private readonly SemaphoreSlim _reloadGate = new(1, 1);
+
+    public bool IsLoadedFor(string? folder)
+    {
+        if (folder is null) return false;
+        var snapshot = _snapshot;
+        return string.Equals(snapshot.Folder, folder, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public IReadOnlyList<ResourceDocument> Documents => _snapshot.Documents;
+
+    /// <summary>
+    /// Indexes file metadata (path, size, timestamp) under <paramref name="folder"/>. File
+    /// contents are NOT read here: they are read one file at a time on demand (search, read
+    /// and the prompt context), so a growing folder never sits in memory.
+    /// </summary>
+    public async Task ReloadAsync(string folder, Action<string>? log = null)
+    {
+        // One reload at a time: concurrent reloads would otherwise interleave and
+        // publish mismatched folder/signature/document snapshots.
+        await _reloadGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var documents = new List<ResourceDocument>();
+            var skipped = 0;
+            long totalBytes = 0;
+            var signature = new StringBuilder();
+
+            // A missing folder is NOT created here (no default folders on startup or
+            // server start): it simply yields no documents, reported below.
+            try
+            {
+                if (Directory.Exists(folder))
+                {
+                    var files = Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
+                        .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                        .Take(MaxFiles)
+                        .ToList();
+
+                    foreach (var file in files)
+                    {
+                        try
+                        {
+                            // Stat only: no contents are opened or read here.
+                            var info = new FileInfo(file);
+                            var length = info.Length;
+                            var modifiedTicks = info.LastWriteTimeUtc.Ticks;
+                            var relative = Path.GetRelativePath(folder, file).Replace('\\', '/');
+
+                            // Build the signature from the same stat: a file that vanished or
+                            // became unreadable is skipped (caught below) instead of aborting
+                            // the whole reload, so one deletion cannot empty the index.
+                            if (signature.Length > 0) signature.Append(';');
+                            signature.Append(relative).Append('|').Append(length).Append('|').Append(modifiedTicks);
+
+                            if (length > MaxFileBytes)
+                            {
+                                skipped++;
+                                continue;
+                            }
+
+                            var extension = Path.GetExtension(file);
+                            var supported = extension.ToLowerInvariant() switch
+                            {
+                                ".pdf" or ".docx" or ".xlsx" or ".pptx" or ".html" or ".htm" => true,
+                                _ => TextExtensions.Contains(extension)
+                            };
+                            if (!supported)
+                            {
+                                skipped++;
+                                continue;
+                            }
+
+                            documents.Add(new ResourceDocument(relative, length, modifiedTicks));
+                            totalBytes += length;
+                        }
+                        catch (Exception ex)
+                        {
+                            // Keep the signature format aligned with ComputeSignature: a file that
+                            // cannot be stat'ed contributes the same stable "?" marker there.
+                            if (signature.Length > 0) signature.Append(';');
+                            signature.Append('?');
+
+                            skipped++;
+                            log?.Invoke($"[app] Resources: skipped {Path.GetFileName(file)}: {ex.Message}");
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                // Enumeration itself failed: publish the same empty signature ComputeSignature
+                // reports, so EnsureLoadedAsync does not loop on a random sentinel value.
+                signature.Clear();
+                log?.Invoke($"[app] Resources reload failed: {ex.Message}");
+            }
+
+            // Whatever was collected is published in one assignment.
+            _snapshot = new StoreSnapshot(documents, folder, signature.ToString());
+
+            var totalMb = totalBytes / (1024.0 * 1024.0);
+            log?.Invoke(documents.Count == 0
+                ? Directory.Exists(folder)
+                    ? $"[app] Resources: no readable reference files in {folder} (drop manuals/notes there; txt, md, pdf, docx supported)."
+                    : $"[app] Resources: folder {folder} does not exist (create it and drop manuals/notes there if wanted; txt, md, pdf, docx supported)."
+                : $"[app] Resources: indexed {documents.Count} file(s) from {folder} ({totalMb:0.0} MB total, read on demand" +
+                  (skipped > 0 ? $", {skipped} skipped" : "") + "). The model checks this folder first.");
+        }
+        finally
+        {
+            _reloadGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Reloads only when the folder changed or its contents changed (file added,
+    /// removed or modified), so emptying the folder takes effect on the next
+    /// message without a server restart, falling back to generic knowledge. The
+    /// signature is computed off the caller thread (it enumerates the folder).
+    /// </summary>
+    public async Task EnsureLoadedAsync(string folder, Action<string>? log = null)
+    {
+        var signature = await Task.Run(() => ComputeSignature(folder)).ConfigureAwait(false);
+        var snapshot = _snapshot;
+        if (!string.Equals(snapshot.Folder, folder, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(snapshot.Signature, signature, StringComparison.Ordinal))
+        {
+            await ReloadAsync(folder, log).ConfigureAwait(false);
+        }
+    }
+
+    private static string ComputeSignature(string folder)
+    {
+        // Enumerate first so a failure here yields "" instead of a half-written signature.
+        List<string> files;
+        try
+        {
+            if (!Directory.Exists(folder)) return "";
+            files = Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                .Take(MaxFiles)
+                .ToList();
+        }
+        catch
+        {
+            return "";
+        }
+
+        // Same shape as ReloadAsync's signature: relative|length|lastWriteTicks joined by ';',
+        // with a stable "?" part for files that vanish or become unreadable between steps.
+        // Numbers go through StringBuilder.Append(long) exactly like ReloadAsync, so both
+        // signatures stay byte-identical even under a culture with non-Latin digits.
+        var builder = new StringBuilder();
+        var partBuilder = new StringBuilder();
+        foreach (var file in files)
+        {
+            partBuilder.Clear();
+            try
+            {
+                var info = new FileInfo(file);
+                var relative = Path.GetRelativePath(folder, file).Replace('\\', '/');
+                partBuilder.Append(relative).Append('|')
+                    .Append(info.Length).Append('|')
+                    .Append(info.LastWriteTimeUtc.Ticks);
+            }
+            catch
+            {
+                partBuilder.Clear().Append('?');
+            }
+
+            if (builder.Length > 0) builder.Append(';');
+            builder.Append(partBuilder.ToString());
+        }
+
+        return builder.ToString();
+    }
+
+    // ---------------------------------------------------------------------
+    // Search / read (used by the model's resource tools and prompt injection)
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// Keyword search over the indexed folder; reads candidate files one at a time on
+    /// demand (bounded) and returns ranked excerpts. Contents are never kept between calls.
+    /// </summary>
+    public async Task<string> SearchAsync(string query, CancellationToken ct = default)
+    {
+        var snapshot = _snapshot;
+        var documents = snapshot.Documents;
+        if (documents.Count == 0)
+        {
+            return "No reference material is loaded. The Resources folder is empty or has no readable files.";
+        }
+
+        var folder = snapshot.Folder;
+        var terms = Tokenize(query);
+        var phrase = query.Trim().ToLowerInvariant();
+
+        // Rank by file name first (cheap, metadata only), then scan a bounded number of
+        // candidates one at a time, keeping only the best five and displaying the top three.
+        var candidates = documents
+            .Select(d => (Document: d, PathScore: ScorePath(d.RelativePath, terms, phrase)))
+            .OrderByDescending(c => c.PathScore)
+            .ThenBy(c => c.Document.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var hits = new List<(string RelativePath, int Score, string Excerpt)>();
+        var filesScanned = 0;
+        long charsScanned = 0;
+
+        foreach (var candidate in candidates)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (folder is null) break;
+            if (filesScanned >= MaxSearchScanFiles) break;
+            if (charsScanned >= MaxSearchScanChars) break;
+            if (filesScanned >= 15 && hits.Count >= 3) break;
+
+            var fullPath = ResolveFullPath(folder, candidate.Document);
+            if (fullPath is null) continue;
+
+            // Count the attempt first so corrupt/missing files still consume the budget.
+            filesScanned++;
+            string text;
+            try
+            {
+                text = (await ExtractTextAsync(fullPath, MaxStoredCharsPerFile, ct).ConfigureAwait(false)).Text;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                continue;
+            }
+
+            charsScanned += text.Length;
+            if (string.IsNullOrWhiteSpace(text)) continue;
+
+            var lower = text.ToLowerInvariant();
+            var score = ScoreText(text, lower, terms, phrase);
+            if (score > 0)
+            {
+                var excerpt = ExcerptAround(text, lower, terms, maxChars: 1200);
+                hits.Add((candidate.Document.RelativePath, score, excerpt));
+                hits = hits
+                    .OrderByDescending(h => h.Score)
+                    .ThenBy(h => h.RelativePath, StringComparer.OrdinalIgnoreCase)
+                    .Take(5)
+                    .ToList();
+            }
+
+            // The file's text/lower text go out of scope here; only the best five
+            // excerpts are retained, so memory stays bounded however large the folder.
+        }
+
+        if (hits.Count == 0)
+        {
+            return $"No resources match \"{Echo(query)}\". Available resources:\n" + CatalogList(documents);
+        }
+
+        var builder = new StringBuilder();
+        builder.AppendLine($"Reference material matching \"{Echo(query)}\" (from the Resources folder, checked first), most relevant first:");
+        foreach (var hit in hits.Take(3))
+        {
+            builder.AppendLine();
+            builder.AppendLine($"--- {hit.RelativePath} ---");
+            builder.AppendLine(hit.Excerpt);
+        }
+
+        return builder.ToString().Trim();
+    }
+
+    /// <summary>
+    /// Reads one indexed resource by relative path (or file name) in chunks, extracting only
+    /// what the requested window needs, and tells the model which offset to use next.
+    /// </summary>
+    public async Task<string> ReadAsync(string path, int offset = 0, int maxChars = MaxReadChunkChars, CancellationToken ct = default)
+    {
+        var snapshot = _snapshot;
+        var documents = snapshot.Documents;
+        var folder = snapshot.Folder;
+        var document = FindDocument(documents, path);
+        var fullPath = document is null || folder is null ? null : ResolveFullPath(folder, document);
+        if (document is null || fullPath is null)
+        {
+            return $"Resource \"{Echo(path)}\" not found. Available resources:\n" + CatalogList(documents);
+        }
+
+        var display = Echo(document.RelativePath);
+
+        offset = Math.Max(0, offset);
+        maxChars = Math.Clamp(maxChars, 1000, MaxReadChunkChars);
+
+        if (offset >= MaxStoredCharsPerFile)
+        {
+            return $"{display}: read_resource is limited to the first {MaxStoredCharsPerFile:N0} characters of a file. " +
+                   "Use search_resources to locate the relevant part instead.";
+        }
+
+        // Extract only as far as this window needs (still bounded by the per-file cap).
+        // The size arithmetic is done in long so a large offset cannot overflow.
+        var requestLimit = (long)offset + maxChars + 1;
+        var extractionLimit = (int)Math.Min(MaxStoredCharsPerFile, Math.Max(0, requestLimit));
+        var extraction = await ExtractTextAsync(fullPath, extractionLimit, ct).ConfigureAwait(false);
+        var text = extraction.Text;
+
+        // A file with no text at all needs a different answer than "you read past the end":
+        // empty, unreadable and text-less formats (e.g. a scanned PDF) all land here.
+        if (text.Length == 0)
+        {
+            return $"No extractable text in \"{display}\" (the file is empty, unreadable, or its format has no text layer).";
+        }
+
+        if (offset >= text.Length)
+        {
+            if (extraction.Truncated)
+            {
+                return $"{display}: no more text was extracted at offset {offset}; call read_resource with a smaller offset.";
+            }
+
+            return $"{display}: offset {offset} is past the end (file has {text.Length} chars); call read_resource with offset 0.";
+        }
+
+        var end = Math.Min(text.Length, offset + maxChars);
+        var slice = text[offset..end];
+
+        var builder = new StringBuilder();
+        builder.AppendLine(extraction.Truncated
+            ? $"--- {display} (chars {offset}-{end} of the first {extractionLimit:N0}+) ---"
+            : $"--- {display} (chars {offset}-{end} of ~{text.Length}) ---");
+        builder.Append(slice);
+        if (extraction.Truncated || end < text.Length)
+        {
+            builder.AppendLine();
+            // Default chunk is 8k chars, well under the 12k upstream tool-result cap; the
+            // model continues with the offset below instead of asking for the whole file.
+            builder.Append($"[More available: call read_resource with offset={end}.]");
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// A short index notice (never file contents) plus, when a filename looks relevant, the
+    /// single best matching excerpt and a compact catalog, all within <paramref name="budgetChars"/>.
+    /// Injected into the system prompt so the folder is checked first even without a tool call.
+    /// </summary>
+    public async Task<string?> BuildPromptContextAsync(string queryText, int budgetChars = MaxPromptContextChars, CancellationToken ct = default)
+    {
+        var snapshot = _snapshot;
+        var documents = snapshot.Documents;
+        if (documents.Count == 0 || string.IsNullOrWhiteSpace(queryText)) return null;
+        if (budgetChars < 400) return null;
+
+        var terms = Tokenize(queryText);
+        if (terms.Count == 0) return null;
+
+        var phrase = queryText.Trim().ToLowerInvariant();
+        var folder = snapshot.Folder;
+
+        var candidates = documents
+            .Select(d => (Document: d, PathScore: ScorePath(d.RelativePath, terms, phrase)))
+            .OrderByDescending(c => c.PathScore)
+            .ThenBy(c => c.Document.RelativePath, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var builder = new StringBuilder();
+        builder.AppendLine(
+            $"Reference material: the user's Resources folder on this PC has {documents.Count} file(s). " +
+            "The files are indexed, not loaded: check them before web/general knowledge. " +
+            "Use search_resources(\"keywords\") to find passages, then read_resource(path, offset) to read a file in chunks.");
+        var remaining = budgetChars - builder.Length;
+
+        // Content scan: only when a filename looks relevant, and only a few candidates, one
+        // file at a time. The best match's excerpt is kept; every other text is released.
+        if (folder is not null && remaining > 500 && candidates.Any(c => c.PathScore > 0))
+        {
+            (string RelativePath, int Score, string Excerpt)? best = null;
+            var filesScanned = 0;
+            long charsScanned = 0;
+
+            foreach (var candidate in candidates)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (candidate.PathScore <= 0) break;
+                if (filesScanned >= MaxPromptScanFiles) break;
+                if (charsScanned >= MaxPromptScanChars) break;
+
+                var fullPath = ResolveFullPath(folder, candidate.Document);
+                if (fullPath is null) continue;
+
+                // Count the attempt first so corrupt/missing files still consume the budget.
+                filesScanned++;
+                string text;
+                try
+                {
+                    text = (await ExtractTextAsync(fullPath, MaxStoredCharsPerFile, ct).ConfigureAwait(false)).Text;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    continue;
+                }
+
+                charsScanned += text.Length;
+                if (string.IsNullOrWhiteSpace(text)) continue;
+
+                var lower = text.ToLowerInvariant();
+                var score = ScoreText(text, lower, terms, phrase);
+                if (score <= 0 || (best is not null && score <= best.Value.Score)) continue;
+
+                var header = $"--- {candidate.Document.RelativePath} ---";
+                // Reserve the header, its two newlines and the "… " / " …" decorations.
+                var excerptBudget = Math.Min(1200, remaining - header.Length - 2 - 4);
+                var excerpt = ExcerptAround(text, lower, terms, excerptBudget);
+                if (excerpt.Length > 0) best = (candidate.Document.RelativePath, score, excerpt);
+            }
+
+            if (best is { } found)
+            {
+                builder.AppendLine();
+                builder.AppendLine($"--- {found.RelativePath} ---");
+                builder.AppendLine(found.Excerpt);
+                remaining = budgetChars - builder.Length;
+            }
+        }
+
+        // Compact catalog within the remaining budget (paths and sizes only, no contents).
+        const int catalogLimit = 40;
+        var listed = 0;
+        foreach (var document in documents)
+        {
+            if (listed >= catalogLimit) break;
+            var line = $"- {document.RelativePath} ({document.SizeBytes / 1024.0:0} KB)";
+            if (builder.Length + line.Length + 1 > budgetChars) break;
+            builder.AppendLine(line);
+            listed++;
+        }
+
+        if (listed < documents.Count)
+        {
+            var more = $"- … and {documents.Count - listed} more file(s)";
+            if (builder.Length + more.Length + 1 <= budgetChars) builder.AppendLine(more);
+        }
+
+        if (builder.Length == 0) return null;
+
+        // Final guard: never exceed the budget, and never split a surrogate pair.
+        var result = builder.ToString();
+        if (result.Length > budgetChars) result = result[..budgetChars];
+        if (result.Length > 0 && char.IsHighSurrogate(result[^1])) result = result[..^1];
+        return result.TrimEnd();
+    }
+
+    private static string CatalogList(IReadOnlyList<ResourceDocument> documents)
+    {
+        // Bounded like the prompt-context catalog: 60 lines or 4000 chars, then a trailer.
+        const int maxLines = 60;
+        const int maxChars = 4000;
+        const int trailerReserve = 60;
+
+        var builder = new StringBuilder();
+        var listed = 0;
+        foreach (var document in documents)
+        {
+            if (listed >= maxLines) break;
+            var line = $"- {document.RelativePath} ({document.SizeBytes:N0} bytes)";
+            if (builder.Length + line.Length + 1 > maxChars - trailerReserve) break;
+            builder.AppendLine(line);
+            listed++;
+        }
+
+        if (listed < documents.Count)
+        {
+            var more = $"- … and {documents.Count - listed} more file(s)";
+            if (builder.Length + more.Length + 1 <= maxChars) builder.AppendLine(more);
+        }
+
+        return builder.ToString().TrimEnd();
+    }
+
+    /// <summary>Clamps a caller-supplied query/path echoed in a header or message.</summary>
+    private static string Echo(string value)
+    {
+        if (value.Length <= MaxEchoChars) return value;
+        return value[..MaxEchoChars] + "…";
+    }
+
+    private static ResourceDocument? FindDocument(IReadOnlyList<ResourceDocument> documents, string path)
+    {
+        var normalized = path.Replace('\\', '/').Trim();
+        if (normalized.Length == 0) return null;
+        return documents.FirstOrDefault(d =>
+                   string.Equals(d.RelativePath, normalized, StringComparison.OrdinalIgnoreCase))
+               ?? documents.FirstOrDefault(d =>
+                   string.Equals(Path.GetFileName(d.RelativePath), Path.GetFileName(normalized), StringComparison.OrdinalIgnoreCase))
+               ?? documents.FirstOrDefault(d =>
+                   d.RelativePath.EndsWith(normalized, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// Combines an indexed relative path with the loaded folder and verifies (via
+    /// <see cref="Path.GetFullPath(string)"/>) that the result stays inside that folder,
+    /// so a model-supplied path can never escape the Resources directory.
+    /// </summary>
+    private static string? ResolveFullPath(string folder, ResourceDocument document)
+    {
+        try
+        {
+            var root = Path.GetFullPath(folder);
+            var full = Path.GetFullPath(Path.Combine(root, document.RelativePath));
+            var rootWithSeparator = root.EndsWith(Path.DirectorySeparatorChar)
+                ? root
+                : root + Path.DirectorySeparatorChar;
+            if (!full.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            // A junction/symlink anywhere below the root must not redirect reads outside it,
+            // so every component (directories and the file itself) is checked, not just the leaf.
+            var relative = Path.GetRelativePath(root, full);
+            var current = root;
+            foreach (var segment in relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+            {
+                if (segment.Length == 0 || segment == ".") continue;
+
+                current = Path.Combine(current, segment);
+                try
+                {
+                    if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return null;
+                }
+                catch (FileNotFoundException)
+                {
+                    break; // A missing component cannot be a reparse point; extraction reports it.
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    break;
+                }
+            }
+
+            // Keep the leaf check as well: the indexed file itself may have been swapped.
+            var info = new FileInfo(full);
+            if (info.Exists && (info.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+
+            return full;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static List<string> Tokenize(string text)
+    {
+        var terms = new List<string>();
+        foreach (Match match in Regex.Matches(text.ToLowerInvariant(), "[a-z0-9][a-z0-9\\-]{1,}"))
+        {
+            var term = match.Value.Trim('-');
+            if (term.Length < 2) continue;
+            if (StopWords.Contains(term)) continue;
+            if (!terms.Contains(term)) terms.Add(term);
+        }
+
+        // Light stemming + synonym expansion so e.g. "online" also matches the
+        // network/internet vocabulary the manuals actually use.
+        var expanded = new List<string>(terms);
+        foreach (var term in terms)
+        {
+            if (term.Length > 4 && term.EndsWith('s') && !expanded.Contains(term[..^1]))
+            {
+                expanded.Add(term[..^1]);
+            }
+
+            if (Synonyms.TryGetValue(term, out var synonyms))
+            {
+                foreach (var synonym in synonyms)
+                {
+                    if (!expanded.Contains(synonym)) expanded.Add(synonym);
+                }
+            }
+        }
+
+        return expanded;
+    }
+
+    /// <summary>Title/filename scoring: token matches dominate, then substring and phrase.</summary>
+    private static int ScorePath(string relativePath, List<string> terms, string phrase)
+    {
+        var score = 0;
+        var title = relativePath.ToLowerInvariant();
+        var titleTokens = new HashSet<string>(
+            Regex.Matches(title, "[a-z0-9]+").Select(m => m.Value));
+        foreach (var term in terms)
+        {
+            // Filename/product-name matches dominate: a question naming a product
+            // ranks that product's documents above every unrelated document.
+            if (titleTokens.Contains(term)) score += 50;
+            else if (title.Contains(term)) score += 15;
+        }
+
+        if (phrase.Length >= 4 && title.Contains(phrase)) score += 40;
+        return score;
+    }
+
+    /// <summary>Content scoring: term occurrences (capped) plus the phrase bonus.</summary>
+    private static int ScoreText(string text, string lowerText, List<string> terms, string phrase)
+    {
+        var score = 0;
+        foreach (var term in terms)
+        {
+            score += Math.Min(CountOccurrences(lowerText, term), 20);
+        }
+
+        if (phrase.Length >= 4 && lowerText.Contains(phrase)) score += 25;
+        return score;
+    }
+
+    private static int CountOccurrences(string haystack, string needle)
+    {
+        var count = 0;
+        var index = 0;
+        while (count < 20 && (index = haystack.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += Math.Max(1, needle.Length);
+        }
+
+        return count;
+    }
+
+    private static string ExcerptAround(string text, string lowerText, List<string> terms, int maxChars)
+    {
+        if (maxChars <= 0) return "";
+        if (text.Length <= maxChars) return text;
+
+        // Anchor on the occurrence whose neighbourhood contains the most distinct query
+        // terms (then the rarest term), not merely the first mention of a common term
+        // like a product name that appears on every page.
+        var bestIndex = -1;
+        var bestDensity = -1;
+        var bestRarity = int.MaxValue;
+        foreach (var term in terms)
+        {
+            var idx = lowerText.IndexOf(term, StringComparison.Ordinal);
+            if (idx < 0) continue;
+
+            var windowStart = Math.Max(0, idx - 400);
+            var windowEnd = Math.Min(lowerText.Length, idx + 800);
+            var window = lowerText.Substring(windowStart, windowEnd - windowStart);
+            var density = terms.Count(t => window.Contains(t));
+            var rarity = CountOccurrences(lowerText, term);
+            if (density > bestDensity || (density == bestDensity && rarity < bestRarity))
+            {
+                bestDensity = density;
+                bestRarity = rarity;
+                bestIndex = idx;
+            }
+        }
+
+        if (bestIndex < 0) return text[..maxChars].Trim() + " …";
+
+        var start = Math.Max(0, bestIndex - maxChars / 3);
+        if (start > 0)
+        {
+            var space = text.IndexOf(' ', start);
+            if (space > start && space < bestIndex) start = space + 1;
+        }
+
+        var length = Math.Min(maxChars, text.Length - start);
+        var excerpt = text.Substring(start, length).Trim();
+        return (start > 0 ? "… " : "") + excerpt + (start + length < text.Length ? " …" : "");
+    }
+
+    // ---------------------------------------------------------------------
+    // Text extraction: plain text, HTML, Office (zip XML), PDF (basic)
+    // ---------------------------------------------------------------------
+
+    /// <summary>Result of an extraction: the bounded text plus whether the source had more.</summary>
+    private sealed record ExtractedText(string Text, bool Truncated);
+
+    /// <summary>
+    /// Extracts a bounded amount of text from one file, on demand. Plain-text (and HTML)
+    /// files are read with a bounded stream read; PDF/Office still parse the whole file
+    /// (bounded by <see cref="MaxFileBytes"/>) but stop accumulating at
+    /// <paramref name="maxChars"/>. Control/symbol-font junk is dropped first.
+    /// </summary>
+    private static async Task<ExtractedText> ExtractTextAsync(string fullPath, int maxChars, CancellationToken ct)
+    {
+        if (maxChars <= 0) return new ExtractedText("", false);
+
+        // The file may have been replaced since indexing: never parse something huge.
+        try
+        {
+            var info = new FileInfo(fullPath);
+            if (!info.Exists || info.Length > MaxFileBytes) return new ExtractedText("", false);
+        }
+        catch
+        {
+            return new ExtractedText("", false);
+        }
+
+        var extension = Path.GetExtension(fullPath);
+
+        // Ask for one char more than the window so we can tell whether text was cut off.
+        var cap = (int)Math.Min(int.MaxValue, (long)maxChars + 1);
+
+        string raw;
+        bool sourceTruncated;
+        switch (extension.ToLowerInvariant())
+        {
+            case ".pdf":
+            {
+                var (pdfText, stoppedEarly) = await ExtractPdfAsync(fullPath, cap, ct).ConfigureAwait(false);
+                raw = pdfText;
+                sourceTruncated = stoppedEarly;
+                break;
+            }
+
+            case ".docx" or ".xlsx" or ".pptx":
+            {
+                var (officeText, stoppedEarly) = await ExtractOfficeAsync(fullPath, cap, ct).ConfigureAwait(false);
+                raw = officeText;
+                sourceTruncated = stoppedEarly;
+                break;
+            }
+
+            case ".html" or ".htm":
+            {
+                // HTML offsets must be stable: strip the whole indexed file once, then truncate.
+                var html = await ReadTextBoundedAsync(
+                    fullPath, (int)Math.Min(int.MaxValue, MaxFileBytes), ct).ConfigureAwait(false);
+                raw = StripHtml(html);
+                // The flag must describe the stripped text: markup can make the raw HTML long
+                // while the visible text still fits, which would advertise a false continuation.
+                sourceTruncated = raw.Length > maxChars;
+                break;
+            }
+
+            default:
+            {
+                if (!TextExtensions.Contains(extension)) return new ExtractedText("", false);
+
+                // The bounded read stops at cap (maxChars + 1): a full buffer means there was more.
+                raw = await ReadTextBoundedAsync(fullPath, cap, ct).ConfigureAwait(false);
+                sourceTruncated = raw.Length > maxChars;
+                break;
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        if (string.IsNullOrWhiteSpace(raw)) return new ExtractedText("", false);
+
+        // Drop control/symbol-font junk so it doesn't waste context or search hits.
+        var cleaned = new string(raw.Where(c => c is '\n' or '\t' or '\r' || !char.IsControl(c)).ToArray());
+        if (string.IsNullOrWhiteSpace(cleaned)) return new ExtractedText("", false);
+
+        // The flag is decided on the untrimmed text, so trimming or collapsing spaces can
+        // never hide a cut-off source.
+        var truncated = sourceTruncated || cleaned.Length > maxChars;
+        var result = cleaned[..Math.Min(cleaned.Length, maxChars)].Trim();
+        return new ExtractedText(result, truncated);
+    }
+
+    /// <summary>
+    /// Reads at most <paramref name="maxChars"/> characters from a text file with a bounded
+    /// buffer, so a huge file is never loaded whole just to be searched or excerpted.
+    /// </summary>
+    private static async Task<string> ReadTextBoundedAsync(string path, int maxChars, CancellationToken ct)
+    {
+        if (maxChars <= 0) return "";
+        ct.ThrowIfCancellationRequested();
+
+        await using var stream = new FileStream(
+            path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, useAsync: true);
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+
+        var buffer = new char[Math.Min(maxChars, 8192)];
+        var builder = new StringBuilder(Math.Min(maxChars, 16 * 1024));
+        while (builder.Length < maxChars)
+        {
+            var toRead = Math.Min(buffer.Length, maxChars - builder.Length);
+            var read = await reader.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            if (read == 0) break;
+            builder.Append(buffer, 0, read);
+        }
+
+        return builder.ToString();
+    }
+
+    private static string StripHtml(string html)
+    {
+        var noScripts = Regex.Replace(html, "<(script|style)\\b[^>]*>.*?</\\1\\s*>", " ", RegexOptions.Singleline | RegexOptions.IgnoreCase);
+        var noTags = Regex.Replace(noScripts, "<[^>]+>", " ");
+        return Regex.Replace(WebUtility.HtmlDecode(noTags), "\\s+", " ").Trim();
+    }
+
+    /// <summary>Streaming settings shared by the Office XML readers: no DTDs, no DOM.</summary>
+    private static XmlReaderSettings CreateOfficeXmlSettings() => new()
+    {
+        DtdProcessing = DtdProcessing.Prohibit,
+        IgnoreComments = true,
+        IgnoreWhitespace = true,
+        CloseInput = true
+    };
+
+    /// <summary>
+    /// Text from an Office file (.docx/.pptx/.xlsx), streamed part by part with
+    /// <see cref="XmlReader"/>. Nothing is buffered or parsed as a whole DOM, and the walk stops
+    /// once <paramref name="maxChars"/> is reached; the flag reports that early stop.
+    /// </summary>
+    private static async Task<(string Text, bool StoppedEarly)> ExtractOfficeAsync(
+        string path, int maxChars, CancellationToken ct)
+    {
+        // Bounded by MaxFileBytes (checked by the caller): the XML itself must never be
+        // truncated, because a cut-off document.xml/sharedStrings.xml would no longer parse.
+        var bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
+        using var archive = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
+        var builder = new StringBuilder();
+
+        if (string.Equals(Path.GetExtension(path), ".xlsx", StringComparison.OrdinalIgnoreCase))
+        {
+            // Spreadsheets: resolve shared strings first, then walk each worksheet's rows.
+            // A missing sharedStrings.xml simply leaves inline/numeric cells only.
+            var sharedStrings = ReadSharedStrings(archive, maxChars, ct);
+            var stopped = ReadWorksheets(archive, sharedStrings, builder, maxChars, ct);
+            return (builder.ToString(), stopped);
+        }
+
+        // .docx/.pptx: paragraph text from the document, slides, headers and footers.
+        foreach (var entry in archive.Entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (builder.Length > maxChars) return (builder.ToString(), true);
+
+            var name = entry.FullName.Replace('\\', '/');
+            var isContent = name.EndsWith("document.xml", StringComparison.OrdinalIgnoreCase) ||
+                            name.Contains("/slides/slide", StringComparison.OrdinalIgnoreCase) ||
+                            name.Contains("/header", StringComparison.OrdinalIgnoreCase) ||
+                            name.Contains("/footer", StringComparison.OrdinalIgnoreCase);
+            if (!isContent || !name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)) continue;
+
+            try
+            {
+                using var stream = entry.Open();
+                if (ReadParagraphText(stream, builder, maxChars, ct)) return (builder.ToString(), true);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Skip unreadable parts.
+            }
+        }
+
+        return (builder.ToString(), builder.Length > maxChars);
+    }
+
+    /// <summary>
+    /// Streams one Word/PowerPoint XML part: while a &lt;p&gt; is open its text/CDATA nodes are
+    /// appended, and each closing paragraph emits a newline — the old paragraph text without a
+    /// DOM. Returns true when the character cap was reached.
+    /// </summary>
+    private static bool ReadParagraphText(Stream stream, StringBuilder builder, int maxChars, CancellationToken ct)
+    {
+        using var reader = XmlReader.Create(stream, CreateOfficeXmlSettings());
+        var paragraphDepth = 0;
+        var nodes = 0;
+        while (reader.Read())
+        {
+            if (++nodes >= 2048)
+            {
+                nodes = 0;
+                ct.ThrowIfCancellationRequested();
+            }
+
+            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "p")
+            {
+                if (!reader.IsEmptyElement) paragraphDepth++;
+            }
+            else if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == "p")
+            {
+                if (paragraphDepth > 0) paragraphDepth--;
+                builder.Append('\n');
+            }
+            else if (paragraphDepth > 0 &&
+                     reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.SignificantWhitespace)
+            {
+                builder.Append(reader.Value);
+            }
+
+            if (builder.Length > maxChars) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Streams xl/sharedStrings.xml one &lt;si&gt; at a time, stopping once the loaded strings
+    /// pass Math.Max(maxChars * 4, 200_000) characters. The loaded prefix stays usable, so cells
+    /// beyond it fall back to their raw values instead of losing the sheet.
+    /// </summary>
+    private static List<string> ReadSharedStrings(ZipArchive archive, int maxChars, CancellationToken ct)
+    {
+        var sharedStrings = new List<string>();
+        var shared = archive.GetEntry("xl/sharedStrings.xml");
+        if (shared is null) return sharedStrings;
+
+        var budget = Math.Max((long)maxChars * 4, 200_000L);
+        long loadedChars = 0;
+
+        try
+        {
+            using var stream = shared.Open();
+            using var reader = XmlReader.Create(stream, CreateOfficeXmlSettings());
+            var value = new StringBuilder();
+            var inString = false;
+            var nodes = 0;
+
+            while (reader.Read())
+            {
+                if (++nodes >= 2048)
+                {
+                    nodes = 0;
+                    ct.ThrowIfCancellationRequested();
+                }
+
+                if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "si")
+                {
+                    if (sharedStrings.Count >= 200_000) return sharedStrings;
+                    value.Clear();
+                    inString = !reader.IsEmptyElement;
+                    if (reader.IsEmptyElement) sharedStrings.Add("");
+                }
+                else if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == "si")
+                {
+                    if (inString)
+                    {
+                        var text = value.ToString();
+                        sharedStrings.Add(text);
+                        loadedChars += text.Length;
+                        inString = false;
+                    }
+
+                    if (loadedChars > budget) break;
+                }
+                else if (inString &&
+                         reader.NodeType is XmlNodeType.Text or XmlNodeType.CDATA or XmlNodeType.SignificantWhitespace)
+                {
+                    value.Append(reader.Value);
+                    // Bound per chunk as well: one huge <si> must not blow past the budget.
+                    if (loadedChars + value.Length > budget) return sharedStrings;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Keep what was loaded: the sheets then show raw values for the rest.
+        }
+
+        return sharedStrings;
+    }
+
+    /// <summary>
+    /// Streams every worksheet's rows into <paramref name="builder"/>, one sheet at a time.
+    /// Returns true when the character cap stopped the walk.
+    /// </summary>
+    private static bool ReadWorksheets(
+        ZipArchive archive, List<string> sharedStrings, StringBuilder builder, int maxChars, CancellationToken ct)
+    {
+        foreach (var entry in archive.Entries)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (builder.Length > maxChars) return true;
+
+            var name = entry.FullName.Replace('\\', '/');
+            if (!name.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase) ||
+                !name.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)) continue;
+
+            try
+            {
+                using var stream = entry.Open();
+                if (ReadRows(stream, sharedStrings, builder, maxChars, ct)) return true;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                // Skip an unreadable sheet.
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Streams the rows of one worksheet. A cell's "r" reference (e.g. "C5") gives its 0-based
+    /// column, so sparse rows keep their tab alignment instead of shifting left; cells are
+    /// joined with '\t', rows with '\n'. Returns true when the character cap was reached.
+    /// </summary>
+    private static bool ReadRows(
+        Stream stream, List<string> sharedStrings, StringBuilder builder, int maxChars, CancellationToken ct)
+    {
+        using var reader = XmlReader.Create(stream, CreateOfficeXmlSettings());
+        var row = new List<string>();
+        var value = new StringBuilder();
+        var inline = new StringBuilder();
+        var inRow = false;
+        var inCell = false;
+        var cellType = "";
+        var cellColumn = -1;
+        var capture = '\0';
+        var nodes = 0;
+
+        void FinishCell()
+        {
+            var text = inline.Length > 0
+                ? inline.ToString()
+                : ResolveCellValue(value.ToString(), cellType, sharedStrings);
+
+            if (cellColumn >= 0)
+            {
+                while (row.Count < cellColumn) row.Add("");
+                if (row.Count == cellColumn) row.Add(text);
+                else row[cellColumn] = text;
+            }
+            else
+            {
+                row.Add(text);
+            }
+
+            inCell = false;
+            cellColumn = -1;
+            cellType = "";
+            capture = '\0';
+            value.Clear();
+            inline.Clear();
+        }
+
+        void FinishRow()
+        {
+            if (row.Count > 0)
+            {
+                builder.Append(string.Join('\t', row)).Append('\n');
+                row.Clear();
+            }
+
+            inRow = false;
+        }
+
+        while (reader.Read())
+        {
+            if (++nodes >= 2048)
+            {
+                nodes = 0;
+                ct.ThrowIfCancellationRequested();
+            }
+
+            switch (reader.NodeType)
+            {
+                case XmlNodeType.Element:
+                    switch (reader.LocalName)
+                    {
+                        case "row":
+                            row.Clear();
+                            inRow = !reader.IsEmptyElement;
+                            break;
+
+                        case "c":
+                            if (!inRow) break;
+                            inCell = true;
+                            cellType = reader.GetAttribute("t") ?? "";
+                            cellColumn = ColumnIndexFromReference(reader.GetAttribute("r"));
+                            capture = '\0';
+                            value.Clear();
+                            inline.Clear();
+                            if (reader.IsEmptyElement) FinishCell();
+                            break;
+
+                        case "v":
+                            if (inCell && !reader.IsEmptyElement) capture = 'v';
+                            break;
+
+                        case "t":
+                            if (inCell && !reader.IsEmptyElement) capture = 't';
+                            break;
+                    }
+
+                    break;
+
+                case XmlNodeType.EndElement:
+                    switch (reader.LocalName)
+                    {
+                        case "row":
+                            FinishRow();
+                            break;
+
+                        case "c":
+                            if (inCell) FinishCell();
+                            break;
+
+                        case "v":
+                        case "t":
+                            capture = '\0';
+                            break;
+                    }
+
+                    break;
+
+                case XmlNodeType.Text:
+                case XmlNodeType.CDATA:
+                case XmlNodeType.SignificantWhitespace:
+                    if (!inCell || capture == '\0') break;
+                    if (capture == 'v') value.Append(reader.Value);
+                    else inline.Append(reader.Value);
+                    break;
+            }
+
+            if (builder.Length > maxChars) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>0-based column index from a cell reference like "C5" (A=0 … Z=25, AA=26).</summary>
+    private static int ColumnIndexFromReference(string? reference)
+    {
+        if (string.IsNullOrEmpty(reference)) return -1;
+
+        var index = 0;
+        var letters = 0;
+        foreach (var c in reference)
+        {
+            if (c is >= 'A' and <= 'Z') index = index * 26 + (c - 'A' + 1);
+            else if (c is >= 'a' and <= 'z') index = index * 26 + (c - 'a' + 1);
+            else break;
+
+            if (++letters > 3) return -1; // XFD (16,384 columns) is the widest reference.
+        }
+
+        if (letters == 0) return -1;
+        index--; // A=0, AA=26
+        return index is >= 0 and < 16384 ? index : -1;
+    }
+
+    /// <summary>One spreadsheet cell: inline string, shared-string reference, or raw value.</summary>
+    private static string ResolveCellValue(string raw, string cellType, List<string> sharedStrings)
+    {
+        if (string.Equals(cellType, "s", StringComparison.OrdinalIgnoreCase) &&
+            int.TryParse(raw, System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture, out var index) &&
+            index >= 0 && index < sharedStrings.Count)
+        {
+            return sharedStrings[index];
+        }
+
+        return raw;
+    }
+
+    private static async Task<(string Text, bool StoppedEarly)> ExtractPdfAsync(
+        string path, int maxChars, CancellationToken ct)
+    {
+        var bytes = await File.ReadAllBytesAsync(path, ct).ConfigureAwait(false);
+        var latin = Encoding.Latin1.GetString(bytes);
+        var builder = new StringBuilder();
+        var inflateCap = Math.Min((long)maxChars * 2, 4_000_000L);
+        var stoppedEarly = false;
+
+        foreach (Match match in Regex.Matches(latin, "stream\\r?\\n(.*?)\\r?\\nendstream", RegexOptions.Singleline))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (builder.Length > maxChars)
+            {
+                stoppedEarly = true;
+                break;
+            }
+
+            var streamText = match.Groups[1].Value;
+            string? content = null;
+
+            if (streamText.Contains("BT") && (streamText.Contains("Tj") || streamText.Contains("TJ")))
+            {
+                content = streamText; // uncompressed content stream
+            }
+            else
+            {
+                var raw = Encoding.Latin1.GetBytes(streamText);
+                foreach (var inflate in new Func<Stream, Stream>[]
+                         {
+                             s => new ZLibStream(s, CompressionMode.Decompress),
+                             s => new DeflateStream(s, CompressionMode.Decompress)
+                         })
+                {
+                    try
+                    {
+                        using var inflated = new MemoryStream();
+                        var hitCap = false;
+                        using (var decompressor = inflate(new MemoryStream(raw)))
+                        {
+                            // Decompression bombs are capped: read in 64KB chunks and stop hard.
+                            var buffer = new byte[64 * 1024];
+                            long written = 0;
+                            while (written < inflateCap)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                var want = (int)Math.Min(buffer.Length, inflateCap - written);
+                                var read = await decompressor.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
+                                if (read == 0) break;
+                                inflated.Write(buffer, 0, read);
+                                written += read;
+                            }
+
+                            // Filling the cap only means "maybe clipped": probe one extra byte so a
+                            // stream that ended exactly at the cap is not reported as truncated.
+                            hitCap = written >= inflateCap;
+                            if (hitCap)
+                            {
+                                var probe = new byte[1];
+                                hitCap = (await decompressor.ReadAsync(probe, ct).ConfigureAwait(false)) > 0;
+                            }
+                        }
+
+                        var decoded = Encoding.Latin1.GetString(inflated.ToArray());
+                        if (decoded.Contains("Tj") || decoded.Contains("TJ"))
+                        {
+                            content = decoded;
+                            // The clipped stream could hold more text, so report the cut-off.
+                            if (hitCap) stoppedEarly = true;
+                            break;
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // Try the next decompressor / skip this stream.
+                    }
+                }
+            }
+
+            if (content is not null)
+            {
+                try
+                {
+                    var remaining = maxChars - builder.Length;
+                    if (remaining <= 0)
+                    {
+                        stoppedEarly = true;
+                        break;
+                    }
+
+                    var extracted = ExtractPdfText(content);
+                    if (extracted.Length > remaining)
+                    {
+                        extracted = extracted[..remaining];
+                        stoppedEarly = true;
+                    }
+
+                    builder.Append(extracted);
+                }
+                catch
+                {
+                    // One bad stream must not lose the whole file.
+                }
+
+                builder.Append('\n');
+                if (builder.Length > maxChars)
+                {
+                    stoppedEarly = true;
+                    break;
+                }
+            }
+        }
+
+        // Raw builder plus the flag: ExtractTextAsync does the trimming, so a trim can never
+        // hide that more text existed.
+        return (Regex.Replace(builder.ToString(), "[ \\t]+", " "), stoppedEarly);
+    }
+
+    /// <summary>
+    /// Best-effort text from a PDF content stream, via a linear token parser
+    /// (literal/hex strings, TJ arrays with kerning word-gaps, Tj/TJ/'/" operators).
+    /// A single regex over whole streams backtracks catastrophically on real manuals.
+    /// </summary>
+    private static string ExtractPdfText(string content)
+    {
+        var builder = new StringBuilder();
+        var operands = new List<object>();
+        var i = 0;
+
+        void EmitLastString()
+        {
+            switch (operands.LastOrDefault())
+            {
+                case string text:
+                    builder.Append(text);
+                    break;
+                case List<object> fragments:
+                    EmitFragments(fragments);
+                    break;
+            }
+        }
+
+        void EmitFragments(List<object> fragments)
+        {
+            foreach (var fragment in fragments)
+            {
+                if (fragment is string text)
+                {
+                    builder.Append(text);
+                }
+                else if (fragment is double adjustment && adjustment < -150 &&
+                         builder.Length > 0 && builder[^1] != ' ')
+                {
+                    builder.Append(' ');
+                }
+            }
+        }
+
+        string ScanLiteral()
+        {
+            var start = i;
+            var depth = 0;
+            while (i < content.Length)
+            {
+                var c = content[i];
+                if (c == '\\')
+                {
+                    i += 2;
+                    continue;
+                }
+
+                if (c == '(') depth++;
+                else if (c == ')' && --depth == 0)
+                {
+                    i++;
+                    break;
+                }
+
+                i++;
+            }
+
+            return DecodePdfLiteral(content[start..Math.Min(i, content.Length)]);
+        }
+
+        string ReadWord()
+        {
+            var start = i;
+            while (i < content.Length &&
+                   !char.IsWhiteSpace(content[i]) &&
+                   "()<>[]{}/%".IndexOf(content[i]) < 0)
+            {
+                i++;
+            }
+
+            return content[start..i];
+        }
+
+        void SkipSpacesAndComments()
+        {
+            while (i < content.Length)
+            {
+                if (char.IsWhiteSpace(content[i]))
+                {
+                    i++;
+                }
+                else if (content[i] == '%')
+                {
+                    while (i < content.Length && content[i] != '\n') i++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+        }
+
+        while (i < content.Length && builder.Length < 400_000)
+        {
+            SkipSpacesAndComments();
+            if (i >= content.Length) break;
+
+            var c = content[i];
+            switch (c)
+            {
+                case '(':
+                    operands.Add(ScanLiteral());
+                    break;
+
+                case '<':
+                    if (i + 1 < content.Length && content[i + 1] == '<')
+                    {
+                        i += 2;
+                        operands.Clear();
+                    }
+                    else
+                    {
+                        var end = content.IndexOf('>', i);
+                        if (end < 0) { i = content.Length; break; }
+                        operands.Add(DecodePdfHex(content[i..(end + 1)]));
+                        i = end + 1;
+                    }
+
+                    break;
+
+                case '>':
+                    i += i + 1 < content.Length && content[i + 1] == '>' ? 2 : 1;
+                    operands.Clear();
+                    break;
+
+                case '[':
+                {
+                    i++;
+                    var fragments = new List<object>();
+                    while (i < content.Length)
+                    {
+                        SkipSpacesAndComments();
+                        if (i >= content.Length) break;
+                        var inner = content[i];
+                        if (inner == ']') { i++; break; }
+                        if (inner == '(') { fragments.Add(ScanLiteral()); continue; }
+                        if (inner == '[') { i++; continue; }
+                        if (inner == '<' && i + 1 < content.Length && content[i + 1] != '<')
+                        {
+                            var end = content.IndexOf('>', i);
+                            if (end < 0) { i = content.Length; break; }
+                            fragments.Add(DecodePdfHex(content[i..(end + 1)]));
+                            i = end + 1;
+                            continue;
+                        }
+
+                        var word = ReadWord();
+                        if (word.Length == 0) { i++; continue; }
+                        if (double.TryParse(word, System.Globalization.NumberStyles.Float,
+                                System.Globalization.CultureInfo.InvariantCulture, out var number))
+                        {
+                            fragments.Add(number);
+                        }
+                    }
+
+                    operands.Add(fragments);
+                    break;
+                }
+
+                case '/':
+                    i++;
+                    ReadWord();
+                    break;
+
+                default:
+                {
+                    var word = ReadWord();
+                    if (word.Length == 0) { i++; break; }
+
+                    if (double.TryParse(word, System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out var number))
+                    {
+                        operands.Add(number);
+                        break;
+                    }
+
+                    switch (word)
+                    {
+                        case "Tj":
+                            EmitLastString();
+                            break;
+                        case "TJ":
+                            if (operands.LastOrDefault() is List<object> fragments) EmitFragments(fragments);
+                            break;
+                        case "'":
+                        case "\"":
+                            builder.Append('\n');
+                            EmitLastString();
+                            break;
+                        case "Td":
+                        case "TD":
+                        case "T*":
+                            builder.Append('\n');
+                            break;
+                    }
+
+                    operands.Clear();
+                    break;
+                }
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    private static string DecodePdfLiteral(string token)
+    {
+        if (token.Length < 2) return "";
+        var inner = token[1..^1];
+        var builder = new StringBuilder();
+        for (var i = 0; i < inner.Length; i++)
+        {
+            var c = inner[i];
+            if (c == '\\' && i + 1 < inner.Length)
+            {
+                var next = inner[++i];
+                switch (next)
+                {
+                    case 'n': builder.Append('\n'); break;
+                    case 'r': builder.Append('\r'); break;
+                    case 't': builder.Append('\t'); break;
+                    case 'b': builder.Append('\b'); break;
+                    case 'f': builder.Append('\f'); break;
+                    case '(':
+                    case ')':
+                    case '\\': builder.Append(next); break;
+                    default:
+                        if (next is >= '0' and <= '7')
+                        {
+                            var octal = new StringBuilder().Append(next);
+                            while (octal.Length < 3 && i + 1 < inner.Length && inner[i + 1] is >= '0' and <= '7')
+                            {
+                                octal.Append(inner[++i]);
+                            }
+
+                            builder.Append((char)Convert.ToInt32(octal.ToString(), 8));
+                        }
+                        else
+                        {
+                            builder.Append(next);
+                        }
+
+                        break;
+                }
+            }
+            else
+            {
+                builder.Append(c);
+            }
+        }
+
+        return builder.ToString();
+    }
+
+    private static string DecodePdfHex(string token)
+    {
+        var hex = Regex.Replace(token.Trim('<', '>'), "\\s+", "");
+        if (hex.Length % 2 == 1) hex += "0";
+        var bytes = new byte[hex.Length / 2];
+        for (var i = 0; i < bytes.Length; i++)
+        {
+            bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+        }
+
+        return Encoding.Latin1.GetString(bytes);
+    }
+}

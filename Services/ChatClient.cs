@@ -1,0 +1,2752 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Collections;
+using System.Net.Http;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using LocalAiServer.Models;
+
+namespace LocalAiServer.Services;
+
+/// <summary>A tool call emitted by the model (OpenAI function-calling shape).</summary>
+public sealed record ToolCall(string Id, string Name, string Arguments);
+
+/// <summary>
+/// Outcome of one tool call: the text fed back to the model, plus optionally an
+/// image (a screenshot) shown to it as a user-style image message, the shape
+/// chat attachments already use, since tool-role image parts are ignored by
+/// some local servers. Plain string results convert implicitly.
+/// </summary>
+public sealed record ToolResult(
+    string Text, string? ImageDataUri = null,
+    bool? ScreenChanged = null, bool? Navigated = null, string? PageTitle = null,
+    bool? Settled = null)
+{
+    public static implicit operator ToolResult(string text) => new(text);
+}
+
+/// <summary>
+/// Talks to an OpenAI-compatible /v1/chat/completions endpoint (the local engine on
+/// 127.0.0.1, or a remote cloud provider, see <see cref="ChatTargetResolver"/>) and streams tokens.
+/// </summary>
+public sealed class ChatClient : IDisposable
+{
+    // Dependent tool rounds per reply (open -> wait -> act -> verify chains) before
+    // a final tool-less round forces the answer. Agent tasks plan + verify, so they
+    // legitimately need more rounds than a single lookup; the no-progress task
+    // limit (and the duplicate-call guard) still bound runaway loops.
+    private const int MaxToolRounds = 30;
+
+    // Cap on one tool result fed back into the conversation, so a huge listing/file/web
+    // page cannot blow up the prompt (and the engine's memory) in a single round. When a
+    // round has several calls the cap is split between them, so one round can never inject
+    // more than this much tool text at once.
+    private const int MaxToolResultChars = 12_000;
+    private const int MinToolResultChars = 2_000;
+
+    // Conservative characters-per-token ratio for prompt-size estimates. Code, JSON and
+    // PowerShell output tokenize denser than prose, so underestimating would risk a 400.
+    internal const double CharsPerToken = 3.5;
+
+    // What one attached image (a base64 data URI) costs an engine's vision encoder. Matches
+    // the media_tokens the local server reports (image_tokens=880); its base64 length is
+    // never charged as text.
+    internal const int ImageTokenCost = 880;
+
+    // Headroom kept free below the context window when sizing max_tokens, and the smallest
+    // output cap worth sending.
+    private const int ContextSafetyMargin = 512;
+    private const int MinOutputTokens = 256;
+
+    // Aim to leave at least this much room for the answer before sending a round. A
+    // cap in the low hundreds of tokens makes the engine cut the turn off mid-sentence
+    // before the model can issue its next tool call; when a long task leaves less room
+    // than this, older tool output is compacted further (see StreamRoundsAsync).
+    private const int PreferredOutputTokens = 2_048;
+
+    // How many times one reply may be continued after the engine stopped a turn before
+    // the model finished its sentence or delivered its tool call.
+    private const int MaxCutoffContinuations = 3;
+
+    // How many CONSECUTIVE text-only nudges a reply may get while its plan still has
+    // actionable steps (see StreamRoundsAsync). The count resets whenever a round
+    // actually calls a tool, so a model that stops to narrate several times over a
+    // long task cannot exhaust the whole reply's budget in its first stops.
+    private const int MaxPlanNudges = 3;
+
+    // Fraction of the context a request's prompt may use before old tool output is
+    // compacted. Keeps roughly a third of the window available for the answer.
+    private const double CompactionThreshold = 0.65;
+
+    // Newest tool results always stay verbatim so the model can keep working from them.
+    private const int KeepRecentToolResults = 6;
+
+    // How much of a compacted tool result is kept (usually a path, URL or command summary).
+    private const int CompactedToolResultChars = 300;
+
+    // Fraction of the context the chat history may occupy before older turns are dropped.
+    internal const double HistoryBudgetFraction = 0.4;
+
+    /// <summary>
+    /// PC tools LAN browser chat may use in read-only mode: file/system reads and
+    /// screen reads only. Write/edit/delete/download/open/run/wait/click/type/key and
+    /// window/volume changes are deliberately absent, and
+    /// <see cref="ChatController.ExecuteBrowserReadToolAsync"/> refuses them again at
+    /// execution time (defense in depth, not just hiding the definitions).
+    /// </summary>
+    public static readonly IReadOnlySet<string> BrowserReadToolNames = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "system_info", "list_directory", "find_files", "read_text_file", "list_bookmarks",
+        "display_info", "list_windows", "get_volume", "screenshot"
+    };
+
+    private readonly HttpClient _http;
+
+    private static readonly object[] PcToolDefinitions =
+    [
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "system_info",
+                description = "Get detailed specifications of the user's PC: operating system, CPU, RAM (total, free and modules), GPU(s) including NVIDIA VRAM, motherboard, BIOS, disks and drive free space, and uptime. Use this whenever the user asks about this computer's hardware or specifications.",
+                parameters = new { type = "object", properties = new { } }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "list_directory",
+                description = "List the files and folders in a directory on the user's PC.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { path = new { type = "string", description = "Folder path (default: the user profile folder)" } }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "find_files",
+                description = "Search a folder tree on the user's PC for files whose names match a pattern such as '*.pdf' or '*report*'.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        folder = new { type = "string", description = "Folder to search in" },
+                        pattern = new { type = "string", description = "File name pattern, e.g. *.pdf or *report*" }
+                    },
+                    required = new[] { "folder", "pattern" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "read_text_file",
+                description = "Read the text content of a text file on the user's PC (notes, code, logs, config).",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { path = new { type = "string", description = "Full path of the text file" } },
+                    required = new[] { "path" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "list_bookmarks",
+                description = "List the user's bookmarks (folder / title / URL) from Firefox, Chrome, Edge, Brave or Vivaldi bookmark backups, optionally filtered by a search term. READ-ONLY and the reliable way to handle 'from my bookmarks' requests: use the returned URLs with open_url in the task tab. Do NOT open the browser's bookmarks sidebar/toolbar or click bookmarks in the browser chrome (that changes the user's layout and causes tab churn).",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        query = new { type = "string", description = "Optional case-insensitive text matched against bookmark title, URL or folder (e.g. 'konosuba')" },
+                        limit = new { type = "number", description = "Maximum results (default 100, max 300)" }
+                    }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "write_text_file",
+                description = "Create a new text file or completely overwrite an existing one with the given content. The user is asked to confirm before anything is written.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        path = new { type = "string", description = "Full path of the file to create or overwrite" },
+                        content = new { type = "string", description = "The full text content to write" }
+                    },
+                    required = new[] { "path", "content" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "edit_text_file",
+                description = "Replace an exact snippet of text in an existing file. old_text must occur exactly once in the file. The user is asked to confirm before editing.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        path = new { type = "string", description = "Full path of the file to edit" },
+                        old_text = new { type = "string", description = "The exact text to find and replace" },
+                        new_text = new { type = "string", description = "The text to replace it with" }
+                    },
+                    required = new[] { "path", "old_text", "new_text" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "delete_file",
+                description = "Permanently delete a file from the user's PC. The user is asked to confirm before anything is deleted.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { path = new { type = "string", description = "Full path of the file to delete" } },
+                    required = new[] { "path" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "download_file",
+                description = "Download a file from a URL to a destination path on the user's PC. If url is omitted, generates a random 1 MiB test file at the destination instead. The user is asked to confirm before downloading.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        url = new { type = "string", description = "The URL to download (omit to generate a 1 MiB test file)" },
+                        destination = new { type = "string", description = "Full path where the file should be saved" }
+                    },
+                    required = new[] { "destination" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "open_application",
+                description = "Open an application on the user's PC by name (e.g. 'firefox', 'notepad') or full path, optionally with arguments such as a URL for a browser. The user is asked to confirm before launching.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        name = new { type = "string", description = "Application name or full path to the executable" },
+                        arguments = new { type = "string", description = "Optional command-line arguments" }
+                    },
+                    required = new[] { "name" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "open_url",
+                description = "Open or navigate to a URL in a browser. Each browser task gets its OWN tab: the first call without new_window launches the URL, which a running browser opens as a NEW TAB (it starts a new window only when the browser is not running), and later calls in the same task navigate that SAME task tab in place, so retries do not pile up tabs. It NEVER navigates or reuses a tab the user already had open. The result includes a screenshot of the loaded page; it waits for the page to settle, checks the window title, and (when readable) the browser address bar, and warns when the page did not match the requested URL or did not load - when it warns, do not treat that site as open. To browse the browser's own UI (bookmarks, history, a new-tab search), first create the task tab with open_url or key_press 'ctrl+t', then work only in that tab. Set new_window=true only when the task truly needs a separate browser window (e.g. a video on its own screen), and browser to 'chrome', 'edge' or 'firefox' to pick a specific browser. The user is asked to confirm before opening.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        url = new { type = "string", description = "The URL to open" },
+                        new_window = new { type = "boolean", description = "True to open in a new browser window" },
+                        browser = new { type = "string", description = "Which browser: 'default' (default), 'chrome', 'edge' or 'firefox'" }
+                    },
+                    required = new[] { "url" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "run_command",
+                description = "Run a PowerShell command on the user's PC and return its output (exit code, stdout, stderr; 120 second timeout). Use for tasks no other tool covers. The user is asked to confirm the exact command before it runs.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { command = new { type = "string", description = "The PowerShell command to run" } },
+                    required = new[] { "command" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "wait",
+                description = "Wait for an app, browser page or command to finish loading, up to the given seconds. It polls the screen every quarter second and returns EARLY as soon as the screen stops changing, and the result includes a screenshot of the settled screen, so ask for the full allowance you might need instead of guessing short (but ask short, 1-2s, when the screen will keep moving, e.g. playing video, since that never settles early). Capped at 60 seconds per call (and to the remaining agent inactivity budget); call again if a longer wait is needed. Usually no separate screenshot call is needed after wait.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        seconds = new { type = "number", description = "Maximum seconds to wait (0-60); returns early once the screen settles" },
+                        monitor = new { type = "string", description = "Which physical monitor to watch/screenshot: 'primary', '1', '2', … or 'virtual' for all monitors (default: the monitor of your last screenshot, else primary)" }
+                    },
+                    required = new[] { "seconds" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "screenshot",
+                description = "Take a screenshot and look at it (the image is returned to you to see). Call this before clicking anything and after actions that change the screen, to verify the result. Coordinates for click_at/scroll_at are normalized 0-1000 across the returned image. Use monitor to target one physical display ('primary', '1', '2', … for the 2nd monitor, etc., see display_info for the layout) or region 'virtual' for all monitors at once. The default is the PRIMARY monitor only: if the app/window you need is not visible there, it is most likely on another monitor (or behind this app), NOT failed to open - check list_windows (each window is labelled with its monitor) and display_info, activate the window, and screenshot its monitor. To read a small control (a dropdown label, a bookmark name), pass crop_x/crop_y/crop_width/crop_height (normalized 0-1000 over the chosen monitor) to get a zoomed view of just that rectangle - clicks aimed from a zoomed image map inside the crop (pass the same crop_* values, or omit them to reuse the zoom).",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        region = new { type = "string", description = "Legacy screen choice: 'primary' (default) or 'virtual' (all monitors). Ignored when monitor is given." },
+                        monitor = new { type = "string", description = "Which physical monitor: 'primary', '1', '2', … (1 = first/primary monitor). Takes precedence over region." },
+                        crop_x = new { type = "number", description = "Optional zoom crop: left edge, normalized 0-1000 over the chosen monitor (omit all crop_* for a full-monitor screenshot)" },
+                        crop_y = new { type = "number", description = "Optional zoom crop: top edge, normalized 0-1000 over the chosen monitor" },
+                        crop_width = new { type = "number", description = "Optional zoom crop: width in normalized units (default: to the monitor's right edge)" },
+                        crop_height = new { type = "number", description = "Optional zoom crop: height in normalized units (default: to the monitor's bottom edge)" }
+                    }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "click_at",
+                description = "Click the mouse at normalized coordinates (0-1000 across the width/height of the last screenshot; 0,0 is top-left). The result includes a screenshot taken after the click's effect settles (with a note whether the screen changed and whether the window title changed, i.e. a navigation), so you can verify it from the result instead of a separate wait/screenshot round. The result also begins with the task's page history (the pages/cards already opened, with repeats) so a retry picks a different card instead of cycling back to one already tried. A click that would land on the browser's own chrome (tab strip, bookmarks toolbar or address bar) is refused - aim at page content; if the coordinates came from an earlier zoomed crop, that zoom is no longer active, so pass the same crop_* values again or take a fresh screenshot. Region must match the screenshot you are aiming from ('primary', '1', '2', 'virtual'); omit region to reuse your last screenshot's region - never aim a click from a monitor-2/virtual screenshot while leaving region at primary. If you are aiming from a zoomed (cropped) screenshot, pass the same crop_* values, or omit them to aim inside that zoom. The first action of a task asks the user to confirm (with the target position shown); after approval, actions in the same task run without asking again. Always take a screenshot first and click only what you can see in it; never click blind at guessed coordinates.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        x = new { type = "number", description = "Horizontal position, 0-1000 across the screenshot width" },
+                        y = new { type = "number", description = "Vertical position, 0-1000 across the screenshot height" },
+                        button = new { type = "string", description = "Mouse button: 'left' (default), 'right' or 'middle'" },
+                        double_click = new { type = "boolean", description = "True for a double-click" },
+                        region = new { type = "string", description = "Screen region the coordinates refer to: 'primary' (default) or 'virtual' (all monitors), must match the screenshot you are aiming from" },
+                        crop_x = new { type = "number", description = "Optional zoom crop left edge (0-1000 over the monitor) when aiming from a cropped screenshot; omit to reuse the last zoom" },
+                        crop_y = new { type = "number", description = "Optional zoom crop top edge (0-1000 over the monitor)" },
+                        crop_width = new { type = "number", description = "Optional zoom crop width in normalized units" },
+                        crop_height = new { type = "number", description = "Optional zoom crop height in normalized units" }
+                    },
+                    required = new[] { "x", "y" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "type_text",
+                description = "Type text at the current cursor position (the focused field or app). The user confirms the exact text first. Take a screenshot first to confirm the right field is focused. Use submit=true when filling a search box: the text is typed and Enter is pressed in the same round, and the result then reports whether the page navigated/settled, so the submit is verified from that result instead of a separate key_press 'enter'. The app checks what actually has focus: a full http(s):// URL into a page/site search box is refused (it can never work - use open_url), and a plain query into the browser address bar is refused (that runs a web search, not the site's search). Before Enter is pressed the focused field is read back: if it shows truncated text (e.g. 'uba' instead of 'Konosuba'), Enter is skipped and the result says so - select all and retype once, then submit. Shortcut notation such as 'ctrl+a', 'ctrl+l' or 'alt+tab' is sent as a key press instead of being typed (use key_press for deliberate shortcuts). The result includes a screenshot of the last-seen monitor after typing, so you can verify the text landed in the right field. To navigate a browser to a URL, use open_url rather than typing into the address bar.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        text = new { type = "string", description = "Text to type" },
+                        submit = new { type = "boolean", description = "True to press Enter right after typing, to submit a search box / address bar in the same round" },
+                        region = new { type = "string", description = "Monitor to screenshot after typing: 'primary', '1', '2', … (default: your last screenshot's monitor)" }
+                    },
+                    required = new[] { "text" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "key_press",
+                description = "Press a key or combination such as 'enter', 'escape', 'tab', 'space', 'ctrl+l', 'alt+Tab' or 'F5'. The user confirms first. 'ctrl+l' focuses the browser address bar - the screen may barely change, so type the query/URL next and press Enter once (or just use open_url for a URL). In a browser, 'ctrl+t' creates the task's dedicated tab when you only need the browser's own UI (bookmarks, history), and 'ctrl+w' closes the task's tab when it is no longer needed - never use either in a tab the user already had open. For 'enter', 'F5', 'ctrl+r', 'alt+left', 'alt+right', 'ctrl+l', 'ctrl+t', 'ctrl+w', 'ctrl+shift+t' and 'ctrl+tab' the result includes a settled screenshot (with a note if the window title changed, i.e. a navigation), so a submit, reload or tab switch can be verified from the result.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        keys = new { type = "string", description = "Key name or +-combination, e.g. ctrl+l" },
+                        region = new { type = "string", description = "Monitor to screenshot after enter/F5/ctrl+r: 'primary', '1', '2', … (default: your last screenshot's monitor)" }
+                    },
+                    required = new[] { "keys" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "scroll_at",
+                description = "Scroll the mouse wheel at normalized coordinates (0-1000 across the last screenshot). delta_y positive scrolls the page down, negative up; magnitude is wheel clicks (typically 3-10). Region must match the screenshot you are aiming from; omit it to reuse your last screenshot's region. If you are aiming from a zoomed (cropped) screenshot, pass the same crop_* values, or omit them to aim inside that zoom. The result includes a screenshot after the scroll settles. The user confirms first.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        x = new { type = "number", description = "Horizontal position, 0-1000 across the screenshot width" },
+                        y = new { type = "number", description = "Vertical position, 0-1000 across the screenshot height" },
+                        delta_y = new { type = "number", description = "Wheel clicks: positive = scroll down, negative = scroll up" },
+                        region = new { type = "string", description = "Screen region the coordinates refer to: 'primary' (default) or 'virtual' (all monitors)" },
+                        crop_x = new { type = "number", description = "Optional zoom crop left edge (0-1000 over the monitor) when aiming from a cropped screenshot; omit to reuse the last zoom" },
+                        crop_y = new { type = "number", description = "Optional zoom crop top edge (0-1000 over the monitor)" },
+                        crop_width = new { type = "number", description = "Optional zoom crop width in normalized units" },
+                        crop_height = new { type = "number", description = "Optional zoom crop height in normalized units" }
+                    },
+                    required = new[] { "x", "y", "delta_y" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "set_plan",
+                description = "Record the step-by-step plan for a multi-step task (shown to the user above your reply as an activity checklist). Call this BEFORE the first action of any task with 2+ steps, then execute one step at a time and report each with update_plan. Calling it asks nothing and needs no confirmation.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        goal = new { type = "string", description = "One-line summary of the overall goal" },
+                        steps = new { type = "array", items = new { type = "string" }, description = "Ordered step descriptions, e.g. [\"Open YouTube\", \"Open a playlist\", \"Fullscreen\", \"Set volume to 2%\"]" }
+                    },
+                    required = new[] { "steps" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "update_plan",
+                description = "Report progress on one plan step set with set_plan: status 'done', 'failed', 'blocked' or 'in_progress', with an optional short note. Call after each step (especially after verifying with a screenshot) and always mark the final step.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        step = new { type = "number", description = "1-based step number from set_plan" },
+                        status = new { type = "string", description = "'in_progress', 'done', 'failed' or 'blocked'" },
+                        note = new { type = "string", description = "Optional short result note" }
+                    },
+                    required = new[] { "step", "status" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "display_info",
+                description = "Describe the PC's displays (every monitor: number, primary flag, resolution, position, working area), the default audio output and its current volume/mute, and the default browser. Use before moving windows/fullscreening anything on a multi-monitor setup, or before setting volume.",
+                parameters = new { type = "object", properties = new { } }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "list_windows",
+                description = "List the visible top-level windows on this PC (title, app/pid, position/size, state, which is active, and which monitor). Minimized windows are listed with the monitor they will restore on. Identify windows by title (the numbering can change as windows open/close). Use it before activate_window/move_window/set_window_state, or to check what is already open.",
+                parameters = new { type = "object", properties = new { } }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "activate_window",
+                description = "Bring a window to the front and give it keyboard focus; a minimized window is restored first (and the result says which monitor it is on). Identify it by the title text list_windows showed (or its 1-based number). For a browser window, activating is safe: a minimized browser gets a dedicated NEW TAB for this task automatically (so the page the user already had open is never used), and a visible browser's existing tab is reported as protected - create the task tab with open_url or key_press 'ctrl+t' before clicking or typing there. The user confirms first.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { window = new { type = "string", description = "Window title (or list number) to activate" } },
+                    required = new[] { "window" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "move_window",
+                description = "Move a window onto a specific monitor ('primary', '1', '2', …), sized to fit that monitor's working area. Identify the window by title (or list number). The user confirms first.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        window = new { type = "string", description = "Window title (or list number) to move" },
+                        monitor = new { type = "string", description = "Target monitor: 'primary', '1', '2', …" }
+                    },
+                    required = new[] { "window", "monitor" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "set_window_state",
+                description = "Maximize, restore, minimize or fullscreen a WINDOW or APP (fullscreen = borderless covering its whole monitor, still showing the browser chrome-free page; call again with 'restore' to undo). This is the browser/app window, NOT the video player: for a playing video use video_fullscreen instead. The user confirms first.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        window = new { type = "string", description = "Window title (or list number)" },
+                        state = new { type = "string", description = "'maximize', 'restore', 'minimize' or 'fullscreen'" }
+                    },
+                    required = new[] { "window", "state" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "video_fullscreen",
+                description = "Fullscreen the VIDEO ITSELF (the web player's own fullscreen mode), which is what users mean by 'fullscreen' for a video - not the browser window. Activates the named window playing the video, sends the standard player fullscreen key ('f', used by YouTube and most web players) and returns a screenshot so you can verify the video fills the screen. Use this ONLY when the user explicitly asked for fullscreen in this request - never as an unrequested finishing step after starting playback. Use this instead of set_window_state('fullscreen') for anything that is playing. The user confirms first.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        window = new { type = "string", description = "Window title (or list number) of the window playing the video (use list_windows to get it)" },
+                        region = new { type = "string", description = "Monitor to screenshot after the toggle: 'primary', '1', '2', … (default: your last screenshot's monitor)" }
+                    },
+                    required = new[] { "window" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "get_volume",
+                description = "Get the default audio output's current master volume (0-100 percent) and mute state.",
+                parameters = new { type = "object", properties = new { } }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "set_volume",
+                description = "Set the default audio output's master volume to an exact percent (0-100; e.g. 2 for a quiet 2%). Use ONLY when the user explicitly asked to change the volume in this request - never change volume as an unrequested finishing step. The user confirms first.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { percent = new { type = "number", description = "Volume percent, 0-100" } },
+                    required = new[] { "percent" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "set_mute",
+                description = "Mute or unmute the default audio output. Use ONLY when the user explicitly asked to mute/unmute in this request. The user confirms first.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { muted = new { type = "boolean", description = "True to mute, false to unmute" } },
+                    required = new[] { "muted" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "media_control",
+                description = "Send a media transport key to the focused media app: 'play_pause', 'next', 'previous' or 'stop'. Use after opening media to start/confirm playback. The user confirms first.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { action = new { type = "string", description = "'play_pause', 'next', 'previous' or 'stop'" } },
+                    required = new[] { "action" }
+                }
+            }
+        }
+    ];
+
+    // Read-only subset of the PC tools offered to browser chat (see BrowserReadToolNames).
+    private static readonly object[] BrowserReadToolDefinitions =
+        SelectTools(PcToolDefinitions, BrowserReadToolNames);
+
+    private static object[] SelectTools(object[] source, IReadOnlySet<string> names) =>
+        source.Where(tool => ToolNameOf(tool) is { } name && names.Contains(name)).ToArray();
+
+    private static string? ToolNameOf(object tool)
+    {
+        var function = tool.GetType().GetProperty("function")?.GetValue(tool);
+        return function?.GetType().GetProperty("name")?.GetValue(function) as string;
+    }
+
+    private static readonly object[] WebToolDefinitions =
+    [
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "web_search",
+                description = "Search the web for current information. Use this whenever the question needs up-to-date facts, news, prices, releases, or anything that may have changed since your training data.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { query = new { type = "string", description = "Search query" } },
+                    required = new[] { "query" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "web_fetch",
+                description = "Fetch and read the text content of a web page URL (typically one returned by web_search).",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { url = new { type = "string", description = "The URL to fetch" } },
+                    required = new[] { "url" }
+                }
+            }
+        }
+    ];
+
+    private static readonly object[] ResourceToolDefinitions =
+    [
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "search_resources",
+                description = "Search the reference material in the user's Resources folder (manuals and documents). The folder is indexed, not preloaded, and searched on demand. ALWAYS use this first for questions about topics the material may cover (e.g. a named product, device or manual) before web search or general knowledge, so answers come from the user's own documents.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { query = new { type = "string", description = "Search terms, e.g. the product/model name plus what you need to know" } },
+                    required = new[] { "query" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "read_resource",
+                description = "Read one reference file from the Resources folder on demand, in chunks (by the path search_resources returned). Files are not preloaded, so read only what you need; the result says which offset to use next to continue.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        path = new { type = "string", description = "Resource path exactly as listed by search_resources" },
+                        offset = new { type = "integer", description = "Character offset to continue from (the value the previous result said to use next). Omit or 0 to start at the beginning." }
+                    },
+                    required = new[] { "path" }
+                }
+            }
+        }
+    ];
+
+    private readonly ResourceStore _resources;
+
+    public ChatClient(ResourceStore? resources = null)
+    {
+        _resources = resources ?? new ResourceStore();
+
+        var handler = new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            ConnectTimeout = TimeSpan.FromSeconds(10)
+        };
+
+        _http = new HttpClient(handler)
+        {
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+    }
+
+    /// <summary>
+    /// Streaming chat with tool calling: when the model asks for a tool, <paramref name="executeTool"/>
+    /// runs it and the result is fed back for the next round. Text is yielded live as it arrives.
+    /// PC tools are offered when <paramref name="includePcTools"/> is true (desktop chat
+    /// passes true for both local and remote models); web tools only when
+    /// <paramref name="includeWebTools"/> is true.
+    /// </summary>
+    public async IAsyncEnumerable<string> StreamWithToolsAsync(
+        ChatTarget target,
+        IReadOnlyList<ChatTurn> turns,
+        AppSettings settings,
+        Func<ToolCall, CancellationToken, Task<ToolResult>> executeTool,
+        bool includeWebTools,
+        [EnumeratorCancellation] CancellationToken cancellationToken,
+        string? resourceContext = null,
+        AgentDeadlineTracker? agentDeadline = null,
+        bool includePcTools = true,
+        string? environmentContext = null,
+        int? contextTokens = null,
+        Func<bool>? planIncomplete = null)
+    {
+        // No reference material loaded -> offer no resource tools/instructions at all,
+        // so chat behaves exactly like a generic assistant (general + web knowledge).
+        var hasResources = _resources.Documents.Count > 0;
+        var messages = includePcTools
+            ? BuildMessages(turns, settings, toolHint: true, resourceContext: resourceContext, hasResources: hasResources, environmentContext: environmentContext)
+            : BuildMessages(turns, settings, toolHint: false,
+                additionalHint: (includeWebTools
+                    ? "You have web search available through the web_search and web_fetch tools. "
+                    : "Web search is unavailable (Online mode is off). ") +
+                    (hasResources
+                        ? "Always check the Resources reference material first with search_resources (and read_resource for the full file) before web search or general knowledge. "
+                        : "") +
+                    "You cannot access the user's files, screen or commands in this chat (PC tools are disabled here).",
+                resourceContext: resourceContext, hasResources: hasResources);
+
+        object[] tools;
+        if (includePcTools)
+        {
+            tools = includeWebTools
+                ? (hasResources
+                    ? PcToolDefinitions.Concat(ResourceToolDefinitions).Concat(WebToolDefinitions).ToArray()
+                    : PcToolDefinitions.Concat(WebToolDefinitions).ToArray())
+                : (hasResources
+                    ? PcToolDefinitions.Concat(ResourceToolDefinitions).ToArray()
+                    : PcToolDefinitions);
+        }
+        else
+        {
+            tools = includeWebTools
+                ? (hasResources
+                    ? ResourceToolDefinitions.Concat(WebToolDefinitions).ToArray()
+                    : WebToolDefinitions)
+                : (hasResources ? ResourceToolDefinitions : []);
+        }
+
+        // Fallback prompt used only when the full one cannot fit the model's window.
+        List<object> BuildCompactMessages() => BuildMessages(
+            turns, settings, toolHint: false,
+            additionalHint: "You have tools available and must call them to act. Check the Resources reference material with search_resources and read_resource before web search or general knowledge. Only claim an action succeeded when a tool result confirms it.",
+            resourceContext: resourceContext,
+            hasResources: hasResources,
+            environmentContext: null);
+
+        await foreach (var chunk in StreamRoundsAsync(
+                           target,
+                           messages,
+                           settings,
+                           _ => tools.Length > 0 ? tools : null,
+                           executeTool,
+                           cancellationToken,
+                           agentDeadline,
+                           ResolveContextTokens(settings, contextTokens),
+                           planIncomplete,
+                           BuildCompactMessages))
+        {
+            yield return chunk;
+        }
+    }
+
+    /// <summary>
+    /// Browser-chat streaming: like <see cref="StreamWithToolsAsync"/>, but read-only. The model
+    /// is offered the web tools (Online mode only) and Resources tools, plus - only when
+    /// <see cref="AppSettings.AllowBrowserPcRead"/> is on - the read-only PC tools
+    /// (<see cref="BrowserReadToolNames"/>: file/system reads and screenshots) executed through
+    /// <paramref name="readOnlyToolExecutor"/>. Write/edit/delete/download/open/run/click tools
+    /// are never offered and are refused by the executor, so a LAN device cannot make the model
+    /// change this PC.
+    /// </summary>
+    public async IAsyncEnumerable<string> StreamBrowserChatAsync(
+        ChatTarget target,
+        IReadOnlyList<ChatTurn> turns,
+        AppSettings settings,
+        Action<string>? log,
+        [EnumeratorCancellation] CancellationToken cancellationToken,
+        string? resourceContext = null,
+        Func<ToolCall, CancellationToken, Task<ToolResult>>? readOnlyToolExecutor = null,
+        int? contextTokens = null)
+    {
+        var hasResources = _resources.Documents.Count > 0;
+        var resourcesHint = hasResources
+            ? "Always check the Resources reference material first with search_resources before web search or general knowledge. " +
+              "The Resources tools only read the preloaded reference folder. "
+            : "No reference material is currently loaded; use web search (when available) and general knowledge. ";
+        var pcHint = settings.AllowBrowserPcRead
+            ? "You can READ this PC through read-only tools (system_info, list_directory/find_files/read_text_file, list_bookmarks, display_info, list_windows, get_volume, screenshot): take a screenshot to look at the screen before answering questions about what is on it. " +
+              "You cannot write, edit, delete, download, open, run commands or click/type/key-press anything from this chat; if asked to change something, say plainly that browser chat is read-only and the user should use desktop chat. "
+            : "You cannot access or see this PC's files, screen or system info from this chat (browser PC reads are off in Settings). ";
+        var hint = (settings.OnlineMode
+            ? "You have web search available through the web_search and web_fetch tools. " +
+              "Use web_search whenever the question needs current or uncertain facts, then web_fetch a result URL if needed. "
+            : "Web search is unavailable in this chat (Online mode is off); answer from your own knowledge and say so if asked for current facts. ") +
+              resourcesHint + pcHint;
+        var messages = BuildMessages(turns, settings, toolHint: false, additionalHint: hint, resourceContext: resourceContext);
+
+        var browserTools = new List<object>();
+        if (settings.AllowBrowserPcRead) browserTools.AddRange(BrowserReadToolDefinitions);
+        if (hasResources) browserTools.AddRange(ResourceToolDefinitions);
+        if (settings.OnlineMode) browserTools.AddRange(WebToolDefinitions);
+
+        // Fallback prompt used only when the full one cannot fit the model's window.
+        List<object> BuildCompactMessages() => BuildMessages(
+            turns, settings, toolHint: false,
+            additionalHint: "You have web and Resources tools only; browser chat is read-only and cannot access this PC's files, screen or commands. Check the Resources reference material first with search_resources before web search or general knowledge.",
+            resourceContext: resourceContext,
+            hasResources: hasResources);
+
+        await foreach (var chunk in StreamRoundsAsync(
+                           target,
+                           messages,
+                           settings,
+                           _ => browserTools.Count > 0 ? browserTools.ToArray() : null,
+                           async (call, token) =>
+                           {
+                               try
+                               {
+                                   // Read-only PC tools run through the desktop executor
+                                   // (which re-checks the allow-list and the setting).
+                                   if (BrowserReadToolNames.Contains(call.Name))
+                                   {
+                                       if (readOnlyToolExecutor is null)
+                                       {
+                                           return $"Error: tool \"{call.Name}\" is not wired up for browser chat.";
+                                       }
+                                       return await readOnlyToolExecutor(call, token);
+                                   }
+
+                                   switch (call.Name)
+                                   {
+                                       case "web_search":
+                                       {
+                                           if (!settings.OnlineMode) return "Error: Online mode is off; web tools are unavailable.";
+                                           var query = GetStringArg(call.Arguments, "query");
+                                           log?.Invoke($"[app] web_search (browser): \"{query}\"");
+                                           return await WebTools.SearchAsync(query, token);
+                                       }
+                                       case "web_fetch":
+                                       {
+                                           if (!settings.OnlineMode) return "Error: Online mode is off; web tools are unavailable.";
+                                           var url = GetStringArg(call.Arguments, "url");
+                                           log?.Invoke($"[app] web_fetch (browser): {url}");
+                                           return await WebTools.FetchAsync(url, token);
+                                        }
+                                        case "search_resources":
+                                        {
+                                            var resourceQuery = GetStringArg(call.Arguments, "query");
+                                            log?.Invoke($"[app] search_resources (browser): \"{resourceQuery}\"");
+                                            return await _resources.SearchAsync(resourceQuery, token);
+                                        }
+                                        case "read_resource":
+                                        {
+                                            var resourcePath = GetStringArg(call.Arguments, "path");
+                                            var offset = (int)Math.Max(0, GetNumberArg(call.Arguments, "offset", 0));
+                                            log?.Invoke($"[app] read_resource (browser): {resourcePath}");
+                                            return await _resources.ReadAsync(resourcePath, offset, ct: token);
+                                        }
+                                        default:
+                                            return $"Error: tool \"{call.Name}\" is not available in browser chat. Browser chat is read-only and cannot write, edit, delete, download, open, run or click anything.";
+                                    }
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                    throw;
+                                }
+                                catch (Exception ex)
+                                {
+                                    log?.Invoke($"[app] {call.Name} (browser) failed: {ex.Message}");
+                                    return $"Error: {call.Name} failed: {ex.Message}";
+                                }
+                            },
+                            cancellationToken,
+                            contextTokens: ResolveContextTokens(settings, contextTokens),
+                            compactMessagesFactory: BuildCompactMessages))
+        {
+            yield return chunk;
+        }
+    }
+
+    /// <summary>
+    /// Shared request/tool loop: streams one reply, feeds any tool calls back, and repeats
+    /// (up to <see cref="MaxToolRounds"/> rounds for browser chat, or a higher per-reply
+    /// hard cap for an agent task, whose operative bound is its inactivity deadline).
+    /// <paramref name="toolsForRound"/> returns the tool definitions to offer for that
+    /// round, or null for none.
+    /// </summary>
+    private async IAsyncEnumerable<string> StreamRoundsAsync(
+        ChatTarget target,
+        List<object> messages,
+        AppSettings settings,
+        Func<int, object[]?> toolsForRound,
+        Func<ToolCall, CancellationToken, Task<ToolResult>> executeTool,
+        [EnumeratorCancellation] CancellationToken cancellationToken,
+        AgentDeadlineTracker? agentDeadline = null,
+        int contextTokens = 0,
+        Func<bool>? planIncomplete = null,
+        Func<List<object>>? compactMessagesFactory = null)
+    {
+        // Only the latest screenshot stays in the conversation: each new one
+        // replaces the previous image message instead of accumulating them.
+        object? lastScreenshotMessage = null;
+
+        // Status-tab metrics for this reply (recorded in the finally below).
+        var metricsStopwatch = System.Diagnostics.Stopwatch.StartNew();
+        long replyChars = 0;
+        long promptChars = 0;
+        try { promptChars = EstimateChars(messages); } catch { /* estimate only */ }
+        AppStatusService.RecordChatStarted(target.DisplayLabel, promptChars);
+        long? lastPromptTokens = null;
+        long? lastCompletionTokens = null;
+        var recordError = false;
+        var toolsFallbackUsed = false;
+        var callCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        // Prompt budget for this reply. The engine rejects (never truncates) a request
+        // whose prompt + max_tokens exceed its context, so every round caps max_tokens
+        // to the room left and long tasks compact older tool output instead of dying.
+        // Not every engine reports token usage: the conservative estimate is calibrated
+        // against prompt_tokens when it is present, and against the engine's own
+        // overflow message when a request is rejected.
+        contextTokens = Math.Max(512, contextTokens);
+        var softLimit = (long)(contextTokens * CompactionThreshold);
+        var exchanges = new List<ToolExchange>();
+        var tokenScale = 1.0;
+        var lastRawEstimate = 0L;
+        var overflowRetries = 0;
+        // The compact (fixed prompt + tool list dropped) fallback may be used once per reply,
+        // so an adopted server with a small window still answers instead of returning a 400.
+        var compactPromptUsed = false;
+        int? forcedMaxTokens = null;
+        var cutoffContinuations = 0;
+        var planNudges = 0;
+
+        // tool_choice downgrades in this reply: a forced tool call ("required") rejected
+        // by the provider is retried once with "auto" before falling back tool-less.
+        var toolChoiceFallbacks = 0;
+        // A provider that rejects even the plain tool_choice field ("auto") is retried once
+        // per reply with the tools but WITHOUT that field, instead of dropping tools.
+        var omitToolChoice = false;
+        var toolChoiceOmitted = 0;
+        // Set when a plan nudge arms the next round to force a tool call.
+        var forceToolNextRound = false;
+
+        // True once a tool round has streamed text: the next round's text starts on a
+        // fresh paragraph (see the streaming loop below) so live updates stay readable.
+        var hasStreamedRoundText = false;
+
+        // click_at positions tried in this reply, for the near-duplicate guard (the exact
+        // duplicate guard below only catches identical arguments). Cleared on a fresh
+        // screenshot / plan change so deliberate re-observation re-arms legitimate clicks.
+        var clickAttempts = new List<(string Region, double X, double Y)>();
+
+        // Blind-hop guard: the site the last open_url went to, and whether the last
+        // action there was confirmed by its result. While an action is unverified,
+        // opening a DIFFERENT site is refused (a real log showed the model hopping to
+        // the next candidate site after a search whose submit never registered, then
+        // reporting the next site's page as the answer).
+        string? lastOpenHost = null;
+        var lastActionUnverified = false;
+
+        // Post-action verification state for navigation: whether the unverified
+        // action could have navigated (open_url / click / Enter / submit), and how
+        // many navigation attempts in a row have gone unverified. Bounded retries
+        // stop the model from re-submitting a search or re-opening pages forever.
+        var lastActionWasNavigation = false;
+        var consecutiveUnverifiedNavigation = 0;
+
+        long RawEstimate(object[]? toolDefinitions) =>
+            EstimatePromptTokens(messages) +
+            (toolDefinitions is { Length: > 0 } ? EstimatePromptTokens(toolDefinitions) : 0);
+
+        long EstimateWithScale(object[]? toolDefinitions) =>
+            (long)Math.Ceiling(RawEstimate(toolDefinitions) * tokenScale);
+
+        // Shrink old tool output until the request is back under the soft limit. Only
+        // tool results are touched; the system prompt, the user's request, the plan and
+        // the latest screenshot always stay.
+        void CompactToBudget(object[]? toolDefinitions)
+        {
+            if (exchanges.Count == 0) return;
+            var estimate = EstimateWithScale(toolDefinitions);
+            while (estimate > softLimit && TryCompactOneStep(messages, exchanges))
+            {
+                estimate = EstimateWithScale(toolDefinitions);
+            }
+        }
+
+        // Agent-task no-progress limit (desktop tool replies only; no tracker = no
+        // limit). The tracker's token cancels generation and token-aware tool waits
+        // at the deadline; the explicit PastDeadline checks also cover time spent in
+        // confirmation dialogs, which are not token-aware. Completing a plan step
+        // (set_plan / a status-changing update_plan) or a successful action tool
+        // reports progress and resets the countdown (see IsProgressCall below), so
+        // the limit bounds time *without* progress, not a task's total runtime: a
+        // step the user already approved still runs to completion, then the loop
+        // stops instead of starting another round if nothing has advanced since.
+        using var fallbackCts = agentDeadline is null
+            ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
+            : null;
+        var token = agentDeadline?.Token ?? fallbackCts!.Token;
+        var timedOut = false;
+
+        bool PastDeadline() => agentDeadline is { HasLimit: true } && agentDeadline.IsPastDeadline;
+
+        // Last status reported per plan step in this reply, so only a real status
+        // change (not a same-status repeat) counts as progress for the deadline.
+        var planStatuses = new Dictionary<int, string>();
+
+        try
+        {
+        // Hard bound on tool rounds for this reply. Browser chat keeps the 30-round
+        // ceiling; an agent task's operative bound is its inactivity deadline (the timer
+        // keeps running through every round below), so it may use more rounds while it
+        // keeps making progress - a stop at the ceiling used to end a live task just as
+        // its 60s countdown still had time left.
+        var hardRoundCap = agentDeadline is not null ? 120 : MaxToolRounds;
+
+        for (var round = 0; round <= hardRoundCap; round++)
+        {
+            // Stop must not build another request (a nudge or a continuation would start a
+            // new payload after the user already cancelled).
+            if (round > 0 && cancellationToken.IsCancellationRequested) break;
+
+            if (round > 0 && PastDeadline() && !cancellationToken.IsCancellationRequested)
+            {
+                timedOut = true;
+                break;
+            }
+
+            // A plan nudge forces the next round to issue a tool call instead of letting
+            // the model stop with text again (see the nudge below).
+            var forceToolThisRound = forceToolNextRound;
+            forceToolNextRound = false;
+
+            var tools = !toolsFallbackUsed && round < hardRoundCap ? toolsForRound(round) : null;
+
+            // Fit the request before sending it: compact when a long task has grown past
+            // the soft limit, then cap max_tokens to whatever room is left. Also keep
+            // shrinking old tool output when the room left is too small for a useful
+            // answer, so the engine cannot cut the turn off mid-sentence.
+            CompactToBudget(tools);
+            while (contextTokens - EstimateWithScale(tools) - ContextSafetyMargin < PreferredOutputTokens &&
+                   TryCompactOneStep(messages, exchanges))
+            {
+            }
+
+            // Up-front fit check: a fixed prompt (agent hint, tool schemas, resource
+            // context) that alone fills the window can never fit, so switch to the
+            // compact prompt instead of sending a request the engine will reject.
+            if (!compactPromptUsed && compactMessagesFactory is not null &&
+                RawEstimate(tools) > Math.Max(1024, contextTokens - ContextSafetyMargin))
+            {
+                messages = compactMessagesFactory();
+                compactPromptUsed = true;
+                lastScreenshotMessage = null;
+                CompactToBudget(tools);
+            }
+
+            lastRawEstimate = RawEstimate(tools);
+            var maxTokens = ComputeMaxTokens(EstimateWithScale(tools), contextTokens, settings.MaxTokens, forcedMaxTokens);
+            var payload = BuildPayload(messages, settings, target, tools, maxTokens,
+                forceToolThisRound ? "required" : "auto", includeToolChoice: !omitToolChoice);
+            var collector = new ToolCallCollector();
+            var roundText = new StringBuilder();
+
+            // Manual enumeration so a deadline cancellation mid-generation can be
+            // told apart from the user pressing Stop (yield return cannot sit in a
+            // try-catch, hence the flag set around MoveNextAsync only).
+            var enumerator = StreamCore(target, payload, collector, token).GetAsyncEnumerator(token);
+            InvalidOperationException? toolError = null;
+            InvalidOperationException? overflowError = null;
+            var toolChoiceError = false;
+            var omitToolChoiceError = false;
+            var yieldedThisRound = false;
+            try
+            {
+                while (true)
+                {
+                    bool moved;
+                    try
+                    {
+                        moved = await enumerator.MoveNextAsync();
+                    }
+                    catch (OperationCanceledException) when (PastDeadline() && !cancellationToken.IsCancellationRequested)
+                    {
+                        timedOut = true;
+                        break;
+                    }
+                    catch (InvalidOperationException ex) when (forceToolThisRound && tools is { Length: > 0 } && !yieldedThisRound &&
+                                                               toolChoiceFallbacks < 1 && IsToolUnsupportedError(ex.Message) &&
+                                                               ex.Message.Contains("tool_choice", StringComparison.OrdinalIgnoreCase) &&
+                                                               !IsContextOverflowError(ex.Message))
+                    {
+                        // The provider rejects a forced tool_choice ("required"). Nothing was
+                        // streamed this round yet, so retry the SAME round with the default
+                        // "auto" instead of dropping tools for the whole reply: the model can
+                        // still call one (it was just nudged to), and a provider that merely
+                        // refuses the forced mode must not lose function calling.
+                        toolChoiceError = true;
+                        break;
+                    }
+                    catch (InvalidOperationException ex) when (tools is { Length: > 0 } && !yieldedThisRound && !toolsFallbackUsed &&
+                                                               !IsContextOverflowError(ex.Message) && IsToolUnsupportedError(ex.Message) &&
+                                                               ex.Message.Contains("tool_choice", StringComparison.OrdinalIgnoreCase) &&
+                                                               toolChoiceOmitted < 1)
+                    {
+                        // The provider rejects even sending the tool_choice field (plain
+                        // "auto"). Nothing was streamed this round yet, so retry the SAME
+                        // round once with the tools but without that field, instead of
+                        // latching the tool-less fallback for the whole reply.
+                        omitToolChoiceError = true;
+                        break;
+                    }
+                    catch (InvalidOperationException ex) when (tools is { Length: > 0 } && !yieldedThisRound && !toolsFallbackUsed && IsToolUnsupportedError(ex.Message) && !IsContextOverflowError(ex.Message))
+                    {
+                        // Some providers/models reject function calling outright. Nothing
+                        // was streamed this round yet, so retry the same round tool-less
+                        // instead of failing the whole reply.
+                        toolError = ex;
+                        break;
+                    }
+                    catch (InvalidOperationException ex) when (IsContextOverflowError(ex.Message) && !yieldedThisRound && overflowRetries < 4)
+                    {
+                        // The engine refuses a request that cannot fit. Nothing was
+                        // streamed this round yet, so learn the real sizes from its
+                        // message, compact, and retry the same round with a smaller cap.
+                        overflowError = ex;
+                        break;
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        recordError = true;
+                        throw;
+                    }
+
+                    if (!moved) break;
+
+                    // Start each tool round's narration on a new paragraph, so the live
+                    // updates do not run together into one unreadable block.
+                    if (!yieldedThisRound && hasStreamedRoundText)
+                    {
+                        replyChars += 2;
+                        roundText.Append("\n\n");
+                        yield return "\n\n";
+                    }
+
+                    if (collector.PromptTokens is not null) lastPromptTokens = collector.PromptTokens;
+                    if (collector.CompletionTokens is not null) lastCompletionTokens = collector.CompletionTokens;
+                    replyChars += enumerator.Current.Length;
+                    roundText.Append(enumerator.Current);
+                    yieldedThisRound = true;
+                    yield return enumerator.Current;
+                    if (PastDeadline() && !cancellationToken.IsCancellationRequested)
+                    {
+                        timedOut = true;
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                await enumerator.DisposeAsync();
+            }
+
+            if (toolChoiceError)
+            {
+                toolChoiceFallbacks++;
+                round--; // retry this round with the default tool_choice ("auto")
+                forceToolNextRound = false;
+                continue;
+            }
+
+            if (omitToolChoiceError)
+            {
+                // One retry per reply: the provider refused the tool_choice field itself,
+                // so keep the tools but stop sending it.
+                toolChoiceOmitted++;
+                omitToolChoice = true;
+                round--; // retry this round with the tools but no tool_choice field
+                forceToolNextRound = false;
+                continue;
+            }
+
+            if (toolError is not null)
+            {
+                toolsFallbackUsed = true;
+                round--; // retry this round without tools
+                continue;
+            }
+
+            if (overflowError is not null)
+            {
+                overflowRetries++;
+
+                // Calibrate the estimate against the true prompt size the engine reported,
+                // and shrink the context if the engine advertises a smaller window.
+                if (ParseContextOverflowPromptTokens(overflowError.Message) is { } actualPrompt &&
+                    lastRawEstimate > 0)
+                {
+                    tokenScale = Math.Clamp((double)actualPrompt / lastRawEstimate, 0.25, 4.0);
+                }
+
+                forcedMaxTokens = ParseContextOverflowAllowedTokens(overflowError.Message);
+                if (ParseContextOverflowContextTokens(overflowError.Message) is { } reportedContext &&
+                    reportedContext >= 512)
+                {
+                    contextTokens = Math.Min(contextTokens, reportedContext);
+                    softLimit = (long)(contextTokens * CompactionThreshold);
+                }
+
+                // Escalate before retrying with a smaller cap: the fixed prompt and the
+                // tool list are what overflow a small window, and shrinking old tool
+                // output alone can never make room for them.
+                if (!compactPromptUsed && compactMessagesFactory is not null)
+                {
+                    messages = compactMessagesFactory();
+                    compactPromptUsed = true;
+                    lastScreenshotMessage = null;
+                }
+                else if (!toolsFallbackUsed && tools is { Length: > 0 })
+                {
+                    // Last resort: the tool schemas alone can exceed a small window; answer tool-less.
+                    toolsFallbackUsed = true;
+                }
+
+                CompactToBudget(tools);
+                // Keep a nudged round forced across the retry: only the output cap changed.
+                forceToolNextRound = forceToolThisRound;
+                round--; // retry this round with the smaller output cap
+                continue;
+            }
+
+            if (collector.PromptTokens is not null)
+            {
+                lastPromptTokens = collector.PromptTokens;
+
+                // Keep the local estimate honest for the rest of this reply.
+                if (collector.PromptTokens is > 0 && lastRawEstimate > 500)
+                {
+                    tokenScale = Math.Clamp((double)collector.PromptTokens.Value / lastRawEstimate, 0.25, 4.0);
+                }
+            }
+
+            if (collector.CompletionTokens is not null) lastCompletionTokens = collector.CompletionTokens;
+
+            // A successful round means the request fit; stop forcing the old cap.
+            forcedMaxTokens = null;
+
+            if (timedOut) break;
+
+            var calls = tools is { Length: > 0 } ? collector.Build() : new List<ToolCall>();
+
+            // Any round that actually calls a tool breaks the streak of text-only stops,
+            // so the nudge budget is per CONSECUTIVE stop, not per reply: an early stop
+            // later in a long task must not have spent the budget it needs.
+            if (calls.Count > 0) planNudges = 0;
+
+            // The engine can stop a turn before the model finished its sentence or
+            // delivered its tool call (finish_reason "length" when the output cap ran
+            // out, or a tool-call turn with no usable call). Ending the reply there
+            // silently looks like the task simply failed, so keep the partial text and
+            // ask it to continue, a bounded number of times per reply.
+            if (calls.Count == 0 && round < hardRoundCap &&
+                cutoffContinuations < MaxCutoffContinuations && IsCutoffTurn(collector))
+            {
+                cutoffContinuations++;
+                if (roundText.Length > 0)
+                {
+                    messages.Add(new { role = "assistant", content = roundText.ToString() });
+                }
+
+                messages.Add(new
+                {
+                    role = "user",
+                    content = collector.FinishReason == "length"
+                        ? "[app] That reply was cut off by the output limit before it finished. Continue exactly where you stopped: keep it brief, and issue the tool call you were about to make."
+                        : "[app] Your tool call did not arrive (empty or malformed). Repeat it as a proper tool call with short arguments."
+                });
+                continue;
+            }
+
+            // A text-only round while the plan still has actionable steps usually means
+            // the model narrated its next action instead of issuing it (both failed
+            // bookmark tasks in the logs ended exactly this way). Nudge it to continue
+            // with a TOOL CALL - forcing the next round to call one - or to mark the step
+            // failed/blocked and ask, a bounded number of CONSECUTIVE times instead of
+            // silently ending the task and burning the whole reply's nudge budget.
+            if (calls.Count == 0)
+            {
+                if (round < hardRoundCap && !toolsFallbackUsed && tools is { Length: > 0 } &&
+                    planNudges < MaxPlanNudges && planIncomplete?.Invoke() == true)
+                {
+                    planNudges++;
+                    // Force the tool call, unless this provider already rejected a forced
+                    // tool_choice this reply: then the nudge alone must do (a second forced
+                    // request would fall through to the tool-less path and lose tools). The
+                    // same applies once the field itself is omitted (nothing to force with).
+                    forceToolNextRound = toolChoiceFallbacks == 0 && !omitToolChoice;
+                    if (roundText.Length > 0)
+                    {
+                        messages.Add(new { role = "assistant", content = roundText.ToString() });
+                    }
+                    messages.Add(new
+                    {
+                        role = "user",
+                        content = "[app] You stopped without a tool call, but the plan still has actionable steps. " +
+                                  "Call a tool NOW (or mark every remaining step failed/blocked with update_plan and ask the user). Do not narrate."
+                    });
+                    continue;
+                }
+                yield break;
+            }
+
+            if (yieldedThisRound) hasStreamedRoundText = true;
+
+            var assistantMessage = new
+            {
+                role = "assistant",
+                content = "",
+                tool_calls = calls.Select(c => new
+                {
+                    id = c.Id,
+                    type = "function",
+                    function = new { name = c.Name, arguments = c.Arguments }
+                }).ToList()
+            };
+            messages.Add(assistantMessage);
+
+            // Tracked so a later round can shorten or drop old tool output when the
+            // task outgrows the context (see TryCompactOneStep).
+            var exchange = new ToolExchange
+            {
+                AssistantMessage = assistantMessage,
+                IsPlanRound = calls.Any(c => IsPlanTool(c.Name))
+            };
+            exchanges.Add(exchange);
+
+            void AddToolReply(ToolCall call, string text, bool isPlan)
+            {
+                var toolMessage = new { role = "tool", tool_call_id = call.Id, content = text };
+                messages.Add(toolMessage);
+                exchange.Replies.Add(new ToolReply
+                {
+                    Message = toolMessage,
+                    CallId = call.Id,
+                    Text = text,
+                    IsPlan = isPlan
+                });
+            }
+
+            var roundImages = new List<string>();
+            var resultTextCap = Math.Max(MinToolResultChars, MaxToolResultChars / Math.Max(1, calls.Count));
+            foreach (var call in calls)
+            {
+                if (PastDeadline() && !cancellationToken.IsCancellationRequested)
+                {
+                    timedOut = true;
+                    break;
+                }
+
+                // Loop guard: the same tool with identical arguments 3+ times in one
+                // reply means the model is stuck, feed back a "change approach"
+                // error instead of executing it again.
+                var signature = call.Name + "\n" + (call.Arguments ?? "").Trim();
+                var signatureCount = callCounts.TryGetValue(signature, out var seen) ? seen + 1 : 1;
+                callCounts[signature] = signatureCount;
+                // Read-only observation tools are exempt: screenshot/display/list/get calls
+                // legitimately repeat with identical arguments after every action step.
+                if (signatureCount > 2 && !IsDuplicateGuardExempt(call.Name))
+                {
+                    var blocked = new ToolResult(
+                        $"Error: duplicate identical tool call \"{call.Name}\" with the same arguments was already tried {signatureCount - 1} times in this reply. " +
+                        "Stop repeating it: change approach (take a fresh screenshot / re-read the result), or explain to the user what is blocking you.");
+                    AddToolReply(call, blocked.Text, isPlan: false);
+                    continue;
+                }
+
+                // Blind-hop guard: opening a different site while the last action on the
+                // previous site was never verified (no navigation, no settled screen change)
+                // hides the failure - the model reports the new site's page as the answer.
+                // Blocked here, before execution, so it also cannot reset the deadline
+                // (the call still counts in callCounts above, so it cannot be retried forever).
+                if (call.Name == "open_url" && lastActionUnverified && lastOpenHost is not null)
+                {
+                    var requestedHost = NormalizeUrlHost(GetStringArg(call.Arguments ?? "", "url"));
+                    if (requestedHost.Length > 0 && !SameSite(requestedHost, lastOpenHost))
+                    {
+                        AddToolReply(call,
+                            $"Error: not opening {requestedHost} yet. The previous action on {lastOpenHost} was not verified " +
+                            "(the result said the screen did not change, the page was still loading, or the address bar did not match). " +
+                            "First verify it: take a screenshot or wait for the settled page, then either mark the step failed with " +
+                            "update_plan or continue on that site. Blindly hopping to another site hides the failure.",
+                            isPlan: false);
+                        continue;
+                    }
+                }
+
+                // Verification guard 1: a step cannot be marked done while the previous
+                // navigation action is still unverified (its result said the page did not
+                // change or was still loading). Marking it done there reports success the
+                // tool never showed. failed/blocked/in_progress stay allowed.
+                if (call.Name == "update_plan" && lastActionUnverified && lastActionWasNavigation)
+                {
+                    var requestedStatus = GetStringArg(call.Arguments ?? "", "status").Trim().ToLowerInvariant();
+                    if (requestedStatus is "done" or "complete" or "completed")
+                    {
+                        var stepNumber = Math.Round(GetNumberArg(call.Arguments ?? "", "step", -1));
+                        var stepLabel = stepNumber < 1 ? "this step" : $"step {stepNumber:0}";
+                        AddToolReply(call,
+                            $"Error: {stepLabel} cannot be marked done yet. The previous navigation action was not verified " +
+                            "(the search/page did not visibly change, or the page was still loading). Take a screenshot or wait for " +
+                            "the settled page and read the result, or mark the step failed/blocked with update_plan. " +
+                            "Do not move on while the page is unverified.",
+                            isPlan: false);
+                        continue;
+                    }
+                }
+
+                // Verification guard 2: bounded retries. Two navigation attempts in a row
+                // whose results showed no verified navigation mean the model is retrying
+                // blindly (re-submitting a search, re-opening a page). Refuse further
+                // navigation until it observes the screen again or asks the user.
+                if (MayNavigate(call) && lastActionUnverified && consecutiveUnverifiedNavigation >= 2)
+                {
+                    AddToolReply(call,
+                        $"Error: {consecutiveUnverifiedNavigation} consecutive navigation attempts were not verified. " +
+                        "Stop retrying: take a fresh screenshot or wait for the page to settle, try a different approach, or ask the user. " +
+                        "(Mark the step failed or blocked if the site cannot be reached.)",
+                        isPlan: false);
+                    continue;
+                }
+
+                // Near-duplicate click guard: clicking (nearly) the same spot again and
+                // again - the failures in the logs clicked a few pixels apart while the
+                // page was still loading - slips past the identical-arguments guard above.
+                // The 2nd such click runs with a warning appended; the 3rd is blocked until
+                // the model re-observes (a screenshot / plan change clears the attempts).
+                string? nearClickHint = null;
+                if (call.Name == "click_at" && TryGetClickPoint(call, out var clickRegion, out var clickX, out var clickY))
+                {
+                    var priorNear = clickAttempts.Count(a =>
+                        (a.Region.Length == 0 || clickRegion.Length == 0 ||
+                         string.Equals(a.Region, clickRegion, StringComparison.OrdinalIgnoreCase)) &&
+                        Math.Abs(a.X - clickX) <= 10 && Math.Abs(a.Y - clickY) <= 10);
+                    clickAttempts.Add((clickRegion, clickX, clickY));
+                    if (priorNear >= 2)
+                    {
+                        var blockedNear = new ToolResult(
+                            $"Error: near-duplicate click_at at (nearly) the same position ({clickX:0},{clickY:0}) was already tried {priorNear} times in this reply. " +
+                            "Stop repeating it: take a fresh screenshot (zoom in with crop_* if the target is small), re-plan, or explain to the user what is blocking you.");
+                        AddToolReply(call, blockedNear.Text, isPlan: false);
+                        continue;
+                    }
+                    if (priorNear == 1)
+                    {
+                        nearClickHint = "\nNote: this is the 2nd click_at at (nearly) the same position in this reply. " +
+                                        "If the attached screenshot shows the screen did not change, do not repeat it - re-screenshot (zoom if needed) and re-plan, or ask the user.";
+                    }
+                }
+
+                ToolResult result;
+                var toolSucceeded = true;
+                try
+                {
+                    result = await executeTool(call, token);
+                }
+                catch (OperationCanceledException) when (PastDeadline() && !cancellationToken.IsCancellationRequested)
+                {
+                    timedOut = true;
+                    break;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    toolSucceeded = false;
+                    result = "Tool execution failed: " + ex.Message;
+                }
+
+                // Progress for the no-progress deadline: a plan step advancing
+                // (set_plan / status-changing update_plan) or a successful
+                // action/wait tool resets the countdown shown in chat.
+                if (toolSucceeded && IsProgressCall(call, result, planStatuses))
+                {
+                    agentDeadline?.ReportProgress();
+                }
+
+                if (toolSucceeded && nearClickHint is not null && !IsErrorText(result.Text))
+                {
+                    result = result with { Text = result.Text + nearClickHint };
+                }
+
+                // Track verification state for the blind-hop guard: only a navigation or a
+                // settled screen change counts as a verified action; observations, waits,
+                // launches and plan/recovery calls clear the flag (they establish where
+                // things stand). Errored/denied calls never move the guard - their result
+                // says nothing about the page.
+                if (toolSucceeded && !IsErrorText(result.Text))
+                {
+                    switch (call.Name)
+                    {
+                        case "screenshot" or "list_windows" or "activate_window" or "display_info" or
+                             "get_volume" or "wait" or "set_plan" or "update_plan":
+                            lastActionUnverified = false;
+                            lastActionWasNavigation = false;
+                            consecutiveUnverifiedNavigation = 0;
+                            break;
+                        case "open_application" or "run_command":
+                            // A new app/command changes what is on screen (and may change
+                            // which window is the browser), so the previous site's hop
+                            // guard no longer applies to it.
+                            lastOpenHost = null;
+                            lastActionUnverified = false;
+                            lastActionWasNavigation = false;
+                            consecutiveUnverifiedNavigation = 0;
+                            break;
+                        case "open_url":
+                        {
+                            var openedHost = NormalizeUrlHost(GetStringArg(call.Arguments ?? "", "url"));
+                            if (openedHost.Length > 0)
+                            {
+                                // Whether the retry counter was already advanced below (so it
+                                // is not counted twice by the shared navigation tracking).
+                                var navigationRetryCounted = false;
+                                if (result.ScreenChanged.HasValue || result.Navigated.HasValue)
+                                {
+                                    // The open produced evidence (settle poll / address bar):
+                                    // this is now the site the guard watches, and its verdict
+                                    // decides whether a hop to another site is allowed.
+                                    lastOpenHost = openedHost;
+                                    lastActionUnverified = !(result.Navigated == true ||
+                                                             (result.ScreenChanged == true && result.Settled == true));
+                                }
+                                else
+                                {
+                                    // No evidence at all ("no new window appeared"): the open
+                                    // cannot be confirmed, so it always counts as an unverified
+                                    // navigation (also the very first one). When a site was
+                                    // already being watched, adopt the requested host so the
+                                    // blind-hop guard cites the site that actually failed;
+                                    // with nothing watched, lastOpenHost stays null so the
+                                    // first hop to another site is still allowed.
+                                    if (lastOpenHost is not null)
+                                    {
+                                        lastOpenHost = openedHost;
+                                    }
+                                    lastActionUnverified = true;
+                                    lastActionWasNavigation = true;
+                                    consecutiveUnverifiedNavigation++;
+                                    navigationRetryCounted = true;
+                                }
+
+                                // Track navigation retries for the bounded-retry guard.
+                                if (!navigationRetryCounted)
+                                {
+                                    lastActionWasNavigation = NavigationCapableResult(call, result);
+                                    if (lastActionUnverified)
+                                    {
+                                        if (lastActionWasNavigation) consecutiveUnverifiedNavigation++;
+                                    }
+                                    else
+                                    {
+                                        consecutiveUnverifiedNavigation = 0;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        case "click_at" or "type_text" or "key_press" or "scroll_at" or
+                             "video_fullscreen":
+                            if (IsAddressBarFocusCall(call))
+                            {
+                                // Ctrl+L only focuses the browser address bar: it does not
+                                // verify the previous action (no screen change is expected)
+                                // and does not invalidate it, and the site the guard watches
+                                // stays the same - the follow-up open_url must not be blocked.
+                                break;
+                            }
+                            lastActionUnverified = !(result.Navigated == true ||
+                                                     (result.ScreenChanged == true && result.Settled == true));
+                            lastActionWasNavigation = NavigationCapableResult(call, result);
+                            if (result.Navigated == true)
+                            {
+                                // The page navigated: the watched site is no longer the
+                                // current one, so a later open_url to the new site must not
+                                // be blocked under the old host's name.
+                                lastOpenHost = null;
+                            }
+                            if (lastActionUnverified)
+                            {
+                                if (lastActionWasNavigation) consecutiveUnverifiedNavigation++;
+                            }
+                            else
+                            {
+                                consecutiveUnverifiedNavigation = 0;
+                            }
+                            break;
+                    }
+                }
+
+                var resultText = result.Text.Length > resultTextCap
+                    ? result.Text[..resultTextCap] + "\n…[tool result truncated to fit the context]"
+                    : result.Text;
+                AddToolReply(call, resultText, IsPlanTool(call.Name));
+                if (!string.IsNullOrEmpty(result.ImageDataUri))
+                {
+                    roundImages.Add(result.ImageDataUri!);
+                }
+
+                // A fresh observation or a plan change re-arms the near-duplicate click
+                // guard: positions that were blocked before a re-screenshot may be the
+                // legitimate target now.
+                if (call.Name is "screenshot" or "set_plan" or "update_plan")
+                {
+                    clickAttempts.Clear();
+                }
+            }
+
+            if (roundImages.Count > 0)
+            {
+                if (lastScreenshotMessage is not null)
+                {
+                    RemoveByReference(messages, lastScreenshotMessage);
+                }
+
+                var parts = new List<object>
+                {
+                    new { type = "text", text = "Screenshot(s) returned by the screenshot tool call(s) this round, the current screen state:" }
+                };
+                foreach (var image in roundImages)
+                {
+                    parts.Add(new
+                    {
+                        type = "image_url",
+                        image_url = new { url = image }
+                    });
+                }
+
+                lastScreenshotMessage = new { role = "user", content = parts };
+                messages.Add(lastScreenshotMessage);
+            }
+
+            if (timedOut) break;
+        }
+
+        if (timedOut)
+        {
+            yield return $"\n[app] Agent task timed out ({agentDeadline?.LimitSeconds ?? 0}s without progress), stopped so it cannot loop forever. Completing a plan step or finishing an action resets the timer; raise it in Settings (Agent inactivity timeout), or set 0 for no limit.\n";
+        }
+
+        if (toolsFallbackUsed)
+        {
+            yield return "\n[app] Note: this model/provider rejected tool calling, so this reply was generated without tools.\n";
+        }
+        }
+        finally
+        {
+            metricsStopwatch.Stop();
+            AppStatusService.RecordChatCompleted(
+                metricsStopwatch.ElapsedMilliseconds, replyChars,
+                lastPromptTokens, lastCompletionTokens, recordError);
+        }
+    }
+
+    /// <summary>
+    /// Whether a completed tool call counts as progress for the agent no-progress
+    /// deadline (<see cref="AgentDeadlineTracker.ReportProgress"/>): advancing the
+    /// plan (<c>set_plan</c>, or <c>update_plan</c> with a status different from
+    /// the last one reported for that step — done/failed/blocked/in_progress) and
+    /// successful action/wait tools. Error and user-declined results never count,
+    /// and neither do read-only observation tools (screenshot/list/read/search/get):
+    /// they verify a step but do not advance the task, and letting them reset the
+    /// timer would disable the loop protection they are exempt from elsewhere.
+    /// Action tools must also show real evidence in their settle result
+    /// (<see cref="ToolResult.ScreenChanged"/> or <see cref="ToolResult.Navigated"/>):
+    /// an action whose result says the screen did not change advances nothing, so it
+    /// must not reset the countdown either (a log showed a stale "changed=false"
+    /// action resetting the timer forever). Tools that verify by read-back or an
+    /// explicit output (file/run/open_application/volume/media/window placement)
+    /// still count as progress, and so does <c>wait</c>: it is a bounded,
+    /// model-requested pause (60s cap, budget clamp, duplicate guard) that a loading
+    /// page legitimately needs, and its screenshot may be the step's verification.
+    /// </summary>
+    private static bool IsProgressCall(ToolCall call, ToolResult result, Dictionary<int, string> planStatuses)
+    {
+        if (string.IsNullOrWhiteSpace(result.Text) || IsErrorText(result.Text))
+        {
+            return false;
+        }
+
+        switch (call.Name)
+        {
+            case "set_plan":
+                planStatuses.Clear();
+                return true;
+            case "update_plan":
+            {
+                var step = GetNumberArg(call.Arguments, "step", double.NaN);
+                var status = GetStringArg(call.Arguments, "status").Trim().ToLowerInvariant();
+                if (status == "in progress") status = "in_progress";
+                if (!double.IsFinite(step) ||
+                    status is not ("in_progress" or "done" or "failed" or "blocked"))
+                {
+                    return false;
+                }
+
+                var stepNumber = (int)Math.Round(step);
+                if (planStatuses.TryGetValue(stepNumber, out var previous) && previous == status)
+                {
+                    return false;
+                }
+
+                planStatuses[stepNumber] = status;
+                return true;
+            }
+            case "write_text_file" or "edit_text_file" or "delete_file" or "download_file" or
+                 "open_application" or "run_command" or
+                 "activate_window" or "move_window" or "set_window_state" or
+                 "set_volume" or "set_mute" or "media_control":
+                return true;
+            case "wait":
+                // A bounded, model-requested wait is progress: its 60s cap, the remaining
+                // inactivity-budget clamp and the duplicate-call guard already bound it, and
+                // the screenshot it returns may be the verification the step needed.
+                return true;
+            case "open_url" or "click_at" or "type_text" or "key_press" or "scroll_at" or "video_fullscreen":
+                // Require evidence from the settle result: a navigation (title change)
+                // or a visible screen change. "changed=false" actions are unverified.
+                return result.ScreenChanged == true || result.Navigated == true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>Normalized click position + region key (empty region = omitted, matches any) for the near-duplicate guard.</summary>
+    private static bool TryGetClickPoint(ToolCall call, out string regionKey, out double x, out double y)
+    {
+        regionKey = "";
+        x = double.NaN;
+        y = double.NaN;
+        if (call.Name != "click_at") return false;
+        x = GetNumberArg(call.Arguments, "x", double.NaN);
+        y = GetNumberArg(call.Arguments, "y", double.NaN);
+        if (!double.IsFinite(x) || !double.IsFinite(y)) return false;
+        var region = GetStringArg(call.Arguments, "region");
+        var monitor = GetStringArg(call.Arguments, "monitor");
+        regionKey = (monitor.Length > 0 ? monitor : region).Trim().ToLowerInvariant();
+        return true;
+    }
+
+    /// <summary>
+    /// Whether a key argument is a navigation/submit key: Enter, Return, F5, Ctrl+R,
+    /// Alt+Left (back) or Alt+Right (forward). Ctrl+L/T/W are not navigation here.
+    /// </summary>
+    private static bool IsNavigationKeyArg(string? keys)
+    {
+        var normalized = (keys ?? "").Trim()
+            .Replace(" ", "", StringComparison.Ordinal)
+            .ToLowerInvariant()
+            .Replace("control", "ctrl", StringComparison.Ordinal);
+        return normalized is "enter" or "return" or "f5" or "ctrl+r" or
+            "alt+left" or "alt+right";
+    }
+
+    /// <summary>
+    /// Whether a call could navigate (and so needs post-action verification): open_url,
+    /// a click, a navigation key press, or type_text with submit=true.
+    /// </summary>
+    private static bool MayNavigate(ToolCall call) => call.Name switch
+    {
+        "open_url" => true,
+        "click_at" => true,
+        "key_press" => IsNavigationKeyArg(GetStringArg(call.Arguments ?? "", "keys")),
+        "type_text" => GetBoolArg(call.Arguments ?? "", "submit"),
+        _ => false
+    };
+
+    /// <summary>
+    /// Whether an executed call actually could have navigated, judged by its result:
+    /// open_url always, click_at only when the result reported navigation, a navigation
+    /// key press, and type_text with submit=true.
+    /// </summary>
+    private static bool NavigationCapableResult(ToolCall call, ToolResult result) => call.Name switch
+    {
+        "open_url" => true,
+        "click_at" => result.Navigated == true,
+        "key_press" => IsNavigationKeyArg(GetStringArg(call.Arguments ?? "", "keys")),
+        "type_text" => GetBoolArg(call.Arguments ?? "", "submit"),
+        _ => false
+    };
+
+    /// <summary>
+    /// Whether a tool result text reports a failure. Several real failures start with
+    /// "Error " without a colon ("Error starting ...", "Error activating window: ..."),
+    /// so the check must only look at the "Error" prefix.
+    /// </summary>
+    private static bool IsErrorText(string? text) =>
+        !string.IsNullOrEmpty(text) && text.StartsWith("Error", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Whether a call only focuses the browser address bar (Ctrl+L, via key_press or as
+    /// shortcut notation in type_text). That key press neither navigates nor visibly
+    /// changes the page, so it must not mark the previous action unverified.
+    /// </summary>
+    private static bool IsAddressBarFocusCall(ToolCall call)
+    {
+        var arg = call.Name switch
+        {
+            "key_press" => GetStringArg(call.Arguments ?? "", "keys"),
+            "type_text" => GetStringArg(call.Arguments ?? "", "text"),
+            _ => ""
+        };
+        var normalized = arg.Trim()
+            .Replace(" ", "", StringComparison.Ordinal)
+            .ToLowerInvariant()
+            .Replace("control", "ctrl", StringComparison.Ordinal);
+        return normalized == "ctrl+l";
+    }
+
+    /// <summary>
+    /// Host of a URL argument for the blind-hop guard: lowercase, without a leading
+    /// "www."/"m."/"ww2."/"mobile.". Empty when the argument is not an absolute URL (then
+    /// the hop is not blocked - the guard only compares real hosts).
+    /// </summary>
+    private static string NormalizeUrlHost(string? url)
+    {
+        var value = (url ?? "").Trim();
+        if (value.Length == 0) return "";
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host)) return "";
+        return NormalizeHost(uri.Host);
+    }
+
+    /// <summary>
+    /// Lowercase host with any leading mobile/web prefix ("www.", "m.", "ww2.",
+    /// "mobile.") stripped in a loop, so variants like "www.m.example.com" and
+    /// "m.example.com" compare equal.
+    /// </summary>
+    private static string NormalizeHost(string? host)
+    {
+        var value = (host ?? "").Trim().ToLowerInvariant();
+        string[] prefixes = { "www.", "m.", "ww2.", "mobile." };
+        var stripped = true;
+        while (stripped)
+        {
+            stripped = false;
+            foreach (var prefix in prefixes)
+            {
+                if (value.Length > prefix.Length &&
+                    value.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    value = value[prefix.Length..];
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        return value;
+    }
+
+    // Multi-part public suffixes: the registrable domain is the last three labels
+    // there, not the last two (example.co.uk, not co.uk).
+    private static readonly HashSet<string> MultiPartPublicSuffixes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "co.uk", "com.au", "co.jp", "co.nz", "com.br", "co.in", "com.mx", "com.tr",
+        "co.za", "com.sg", "com.hk", "com.tw", "co.kr", "ne.jp", "or.jp",
+        "org.uk", "ac.uk", "gov.uk", "net.au", "org.au", "edu.au", "gov.au",
+        "com.cn", "co.il", "com.ar", "com.co", "com.pe", "com.ve",
+        "github.io", "pages.dev", "vercel.app", "netlify.app", "herokuapp.com",
+        "blogspot.com", "azurewebsites.net"
+    };
+
+    /// <summary>
+    /// Whether two normalized hosts are the same site for the blind-hop guard: equal, one
+    /// a subdomain of the other (a site's video./music./search. hosts are still that site),
+    /// or sibling subdomains of the same registrable domain (music.youtube.com and
+    /// video.youtube.com).
+    /// </summary>
+    private static bool SameSite(string a, string b)
+    {
+        if (a.Length == 0 || b.Length == 0) return false;
+        if (string.Equals(a, b, StringComparison.OrdinalIgnoreCase)) return true;
+        if (a.EndsWith("." + b, StringComparison.OrdinalIgnoreCase) ||
+            b.EndsWith("." + a, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        return string.Equals(RegistrableDomain(a), RegistrableDomain(b), StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Second-level labels that combine with a 2-letter country-code TLD into a multi-part
+    // suffix (a.com.my and b.com.my are different sites, like a.co.uk and b.co.uk).
+    private static readonly HashSet<string> GenericSecondLevelLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "com", "co", "net", "org", "gov", "edu", "ac", "ne", "or", "go"
+    };
+
+    /// <summary>The registrable domain of a normalized host: the last two labels, or the last three for a known multi-part public suffix.</summary>
+    private static string RegistrableDomain(string host)
+    {
+        var labels = host.Split('.');
+        if (labels.Length <= 2) return host;
+        var suffixLength =
+            MultiPartPublicSuffixes.Contains(labels[^2] + "." + labels[^1]) ||
+            (IsCountryCodeLabel(labels[^1]) && GenericSecondLevelLabels.Contains(labels[^2]))
+                ? 3
+                : 2;
+        return string.Join(".", labels[^suffixLength..]);
+    }
+
+    /// <summary>True for a 2-letter alphabetic label, the shape of a country-code TLD (com/net/org are 3+).</summary>
+    private static bool IsCountryCodeLabel(string label) =>
+        label.Length == 2 && label.All(char.IsLetter);
+
+    private static bool IsDuplicateGuardExempt(string? toolName) => toolName switch
+    {
+        "screenshot" or "display_info" or "list_windows" or "get_volume" or
+        "system_info" or "list_directory" or "find_files" or "read_text_file" or
+        "search_resources" or "read_resource" => true,
+        _ => false
+    };
+
+    private static bool IsToolUnsupportedError(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        var m = message;
+        return m.Contains("tool", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("function_call", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("function calling", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("functions.", StringComparison.OrdinalIgnoreCase) && m.Contains("not support", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("unsupported", StringComparison.OrdinalIgnoreCase) && (m.Contains("tool", StringComparison.OrdinalIgnoreCase) || m.Contains("function", StringComparison.OrdinalIgnoreCase)) ||
+               m.Contains("tool_choice", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("tool_use", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ---------------------------------------------------------------------
+    // Prompt budgeting / context compaction
+    // ---------------------------------------------------------------------
+
+    private static readonly Regex PromptTokensRegex = new(
+        @"prompt\s*\(?\s*(\d+)\s*tokens?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex AllowedMaxTokensRegex = new(
+        @"at most\s+(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ContextTokensRegex = new(
+        @"exceeds the context\s*\(?\s*(\d+)\)?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Context the engine will actually honor for this request: the value the caller
+    /// computed (Ollama's adopted server keeps its own 4096 default, Remote mode uses the
+    /// configured profile), or the configured size.
+    /// </summary>
+    internal static int ResolveContextTokens(AppSettings settings, int? contextTokens)
+    {
+        if (contextTokens is > 0) return contextTokens.Value;
+        return settings.IsRemoteMode
+            ? settings.ContextSize
+            : settings.EngineKindValue == EngineKind.Ollama
+                ? Math.Min(settings.ContextSize, 4096)
+                : settings.ContextSize;
+    }
+
+    /// <summary>Rough token cost of one chat turn's text plus its images.</summary>
+    internal static int EstimateTurnTokens(int textChars, int imageCount) =>
+        (int)Math.Ceiling(textChars / CharsPerToken) + imageCount * ImageTokenCost;
+
+    /// <summary>
+    /// Token cost of a request fragment (messages, tool definitions): text is charged at
+    /// the conservative chars-per-token ratio and an attached image at the fixed vision
+    /// cost, never at its base64 length.
+    /// </summary>
+    internal static long EstimatePromptTokens(object? node)
+    {
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        return EstimatePromptTokens(node, seen);
+    }
+
+    private static long EstimatePromptTokens(object? node, HashSet<object> seen)
+    {
+        switch (node)
+        {
+            case null: return 0;
+            case string text:
+                return text.StartsWith("data:image/", StringComparison.Ordinal)
+                    ? ImageTokenCost
+                    : (long)Math.Ceiling(text.Length / CharsPerToken);
+            case IDictionary dictionary:
+                if (!seen.Add(dictionary)) return 0;
+                long dictTotal = 0;
+                foreach (DictionaryEntry entry in dictionary)
+                {
+                    dictTotal += EstimatePromptTokens(entry.Key, seen) + EstimatePromptTokens(entry.Value, seen);
+                }
+                return dictTotal;
+            case IEnumerable items:
+                if (!seen.Add(items)) return 0;
+                long total = 0;
+                foreach (var item in items) total += EstimatePromptTokens(item, seen);
+                return total;
+            case ValueType: return 0;
+            default:
+                if (!seen.Add(node)) return 0;
+                long objectTotal = 0;
+                foreach (var property in node.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (property.GetIndexParameters().Length > 0) continue;
+                    objectTotal += EstimatePromptTokens(property.GetValue(node), seen);
+                }
+                return objectTotal;
+        }
+    }
+
+    /// <summary>
+    /// Largest output cap that still fits. The user's Max tokens is an upper bound
+    /// (a non-positive value means "use all the room left"), minus the estimated prompt
+    /// and a safety margin. Never below <see cref="MinOutputTokens"/>.
+    /// </summary>
+    internal static int ComputeMaxTokens(
+        long estimatedPromptTokens,
+        int contextTokens,
+        int configuredMaxTokens,
+        int? forcedMaxTokens = null)
+    {
+        var room = contextTokens - estimatedPromptTokens - ContextSafetyMargin;
+        var ceiling = configuredMaxTokens > 0 ? configuredMaxTokens : contextTokens;
+        var value = Math.Min((long)ceiling, Math.Max(MinOutputTokens, room));
+        if (forcedMaxTokens is > 0) value = Math.Min(value, forcedMaxTokens.Value);
+        return (int)Math.Max(MinOutputTokens, Math.Min(value, int.MaxValue));
+    }
+
+    /// <summary>True when an engine error says the request does not fit its context window.</summary>
+    internal static bool IsContextOverflowError(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        var m = message;
+        if (m.Contains("exceed", StringComparison.OrdinalIgnoreCase) &&
+            m.Contains("context", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (m.Contains("context window", StringComparison.OrdinalIgnoreCase) &&
+            m.Contains("max_tokens", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Ollama: "The prompt is longer than the context length (4096 tokens)".
+        if (m.Contains("longer than the context", StringComparison.OrdinalIgnoreCase)) return true;
+
+        if (m.Contains("context length", StringComparison.OrdinalIgnoreCase) &&
+            (m.Contains("token", StringComparison.OrdinalIgnoreCase) ||
+             m.Contains("prompt", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return m.Contains("input length", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("too many tokens", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("reduce the length", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("maximum context", StringComparison.OrdinalIgnoreCase) ||
+               m.Contains("context size", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static long? ParseContextOverflowPromptTokens(string message)
+    {
+        var match = PromptTokensRegex.Match(message);
+        return match.Success &&
+               long.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
+            ? value
+            : null;
+    }
+
+    private static int? ParseContextOverflowAllowedTokens(string message)
+    {
+        var match = AllowedMaxTokensRegex.Match(message);
+        return match.Success &&
+               int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
+            ? value
+            : null;
+    }
+
+    private static int? ParseContextOverflowContextTokens(string message)
+    {
+        var match = ContextTokensRegex.Match(message);
+        return match.Success &&
+               int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
+            ? value
+            : null;
+    }
+
+    private static bool IsPlanTool(string? toolName) => toolName is "set_plan" or "update_plan";
+
+    /// <summary>
+    /// Whether a turn ended in a way that means the model was stopped before it finished
+    /// (output cap reached, or a tool-call turn that produced no usable call) rather than
+    /// deliberately ending the reply with an answer.
+    /// </summary>
+    private static bool IsCutoffTurn(ToolCallCollector collector) =>
+        collector.FinishReason is "length" or "max_tokens" or "tool_calls" or "function_call";
+
+    private static string Truncate(string text, int maxChars) =>
+        text.Length <= maxChars ? text : text[..maxChars] + "…";
+
+    private static int IndexOfReference(List<object> items, object target)
+    {
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (ReferenceEquals(items[i], target)) return i;
+        }
+
+        return -1;
+    }
+
+    private static void RemoveByReference(List<object> items, object target)
+    {
+        var index = IndexOfReference(items, target);
+        if (index >= 0) items.RemoveAt(index);
+    }
+
+    /// <summary>
+    /// Shrinks the conversation by one step to make room. First shortens the oldest
+    /// tool-result body (keeping plan calls and the newest results verbatim), then drops
+    /// the oldest whole tool round. Returns false when nothing is left to shrink. Only
+    /// tool output is ever touched: the system prompt, the user's request, the plan and
+    /// the latest screenshot always stay.
+    /// </summary>
+    private static bool TryCompactOneStep(List<object> messages, List<ToolExchange> exchanges)
+    {
+        var replies = exchanges
+            .SelectMany(exchange => exchange.Replies)
+            .Where(reply => !reply.IsPlan)
+            .ToList();
+        var keepRecent = Math.Min(KeepRecentToolResults, replies.Count);
+
+        for (var i = 0; i < replies.Count - keepRecent; i++)
+        {
+            var reply = replies[i];
+            if (reply.IsCompacted) continue;
+
+            var index = IndexOfReference(messages, reply.Message);
+            if (index < 0) continue;
+
+            var shortened = Truncate(reply.Text, CompactedToolResultChars) +
+                            "\n…[earlier tool result compacted to save context]";
+            reply.Message = new { role = "tool", tool_call_id = reply.CallId, content = shortened };
+            reply.IsCompacted = true;
+            messages[index] = reply.Message;
+            return true;
+        }
+
+        // Still too big after shortening every body: drop the oldest complete tool round
+        // (assistant tool_calls + its replies, removed together to keep the format valid).
+        // The two newest rounds always stay, so the model keeps its immediate context.
+        if (exchanges.Count <= 2) return false;
+
+        for (var i = 0; i < exchanges.Count; i++)
+        {
+            var exchange = exchanges[i];
+            if (exchange.IsPlanRound) continue;
+
+            RemoveByReference(messages, exchange.AssistantMessage);
+            foreach (var reply in exchange.Replies) RemoveByReference(messages, reply.Message);
+            exchanges.RemoveAt(i);
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>One tool round (assistant tool_calls + its tool replies), kept so it can be compacted.</summary>
+    private sealed class ToolExchange
+    {
+        public required object AssistantMessage { get; init; }
+
+        public required bool IsPlanRound { get; init; }
+
+        public List<ToolReply> Replies { get; } = new();
+    }
+
+    /// <summary>One tool result inside a <see cref="ToolExchange"/>.</summary>
+    private sealed class ToolReply
+    {
+        public required string CallId { get; init; }
+
+        public required string Text { get; init; }
+
+        public required bool IsPlan { get; init; }
+
+        public required object Message { get; set; }
+
+        public bool IsCompacted { get; set; }
+    }
+
+    private static List<object> BuildMessages(
+        IReadOnlyList<ChatTurn> turns,
+        AppSettings settings,
+        bool toolHint = false,
+        string? additionalHint = null,
+        string? resourceContext = null,
+        bool hasResources = true,
+        string? environmentContext = null)
+    {
+        var messages = new List<object>();
+
+        var systemPrompt = settings.SystemPrompt;
+        if (toolHint)
+        {
+            var hint = (settings.OnlineMode
+                       ? "You have tools available for reading/writing files on this PC, running PowerShell commands, opening apps/URLs, web search and page fetching. "
+                       : "You have tools available for reading/writing files on this PC, running PowerShell commands, opening apps/URLs. Web search is unavailable (Online mode is off). ") +
+                       "When the user asks you to create, edit, delete, download, open or run anything, you MUST call the appropriate tool and only report success after its result confirms the action. " +
+                       "Never claim an action was performed without a tool result. " +
+                       "The first write/edit/delete/download/open/run/click/type operation of a reply asks the user to confirm; if they approve, the rest of that reply's operations run without asking again until the reply finishes or the agent inactivity timeout stops it (the limit in Settings is time without completing a plan step or a successful action; each such progress resets the countdown shown in chat), only start a task you intend to let run to completion, and treat the user's Stop button as the abort. If declined, explain what you wanted to do. " +
+                        (settings.BypassToolConfirmations
+                            ? "IMPORTANT: the user has turned OFF tool confirmations in Settings, so action tools run immediately without asking - do not ask for permission in your text, just proceed (carefully). "
+                            : "") +
+                        "For multi-step tasks, work like an agent: (1) restate the goal and call set_plan with the ordered steps BEFORE the first action, (2) execute ONE step at a time, calling update_plan(step, 'in_progress') then 'done'/'failed'/'blocked' as you verify it, (3) verify each step's effect (screenshot, re-list, get_volume) before moving on, and (4) only claim success after verification. If a step is blocked (login wall, CAPTCHA, ambiguous choice such as several playlists) stop and ask the user with a short question instead of guessing. " +
+                        "Prefer the dedicated tools over raw clicking when they fit: display_info/list_windows for placement, move_window/set_window_state for monitor and app/browser-window placement, video_fullscreen for fullscreening a playing video (the player's own fullscreen - set_window_state('fullscreen') only makes the browser window borderless and leaves the video as it is), set_volume/media_control for audio, open_url for navigating the running browser (it returns a screenshot of the loaded page) or opening a fresh window, open_application for apps. " +
+                       "For multi-step tasks, chain tool calls step by step (open an app/URL - open_application/open_url locate and activate the new window and return a screenshot of its monitor when one appears; otherwise use list_windows - which labels each window's monitor - and activate_window it, since it may open on another monitor - then wait for it to load with the wait tool on that monitor - it polls the screen, returns early once settled and includes a screenshot, so give it the full allowance it might need and check from its result) and report progress between steps. ONLY make changes the user explicitly asked for: never add fullscreen, volume/mute, window resize/move/minimize, theme, sidebar/bookmarks-toolbar or other layout changes as an unrequested finishing step. If a change would help but was not requested, ask first. " +
+                       "Prefer a direct link over clicking when a page provides one that starts the action (for example a YouTube watch URL inside a playlist, watch?v=<video>&list=<playlist>&index=1, which starts playlist playback); say plainly when a manual click is still needed. " +
+                        "For requests like 'play one of my playlists', drive the browser that is already signed in to YouTube: FIRST call display_info and list_windows to find the browser window and which monitor it is on (list_windows labels each window's monitor), activate_window it (a minimized browser gets a dedicated task tab automatically; if the result says the existing tab is protected, create the task tab with open_url or key_press 'ctrl+t' before clicking), then screenshot THAT monitor (screenshot defaults to primary, so a primary screenshot showing other apps does NOT mean YouTube opened behind them or failed - look on the browser's monitor); check the state (Library/Playlists), open a playlist, start playback, and verify from a screenshot that the video is actually playing. Do NOT call video_fullscreen, set_volume, set_mute, move_window or set_window_state unless the user explicitly asked for that in THIS request - \"play my playlist\" means just start playback; an unrequested fullscreen or volume change is a failed task. If (and only if) the user asked for fullscreen, call video_fullscreen (pass the browser window's title from list_windows - the player's own fullscreen, NOT set_window_state, which only makes the browser borderless) and verify from a screenshot that the VIDEO itself fills the monitor; if the user asked for a volume, use set_volume. If the user is not signed in or no playlist exists, say so and ask. YouTube keeps a playing video in a small 'miniplayer' docked in a corner when you navigate away from its watch page: that is not fullscreen, so open that video's watch page again (open_url with the watch URL, or click the miniplayer's title) and fullscreen the video from there; a popped-out 'Picture-in-Picture' browser window is the same thing - return to the watch page instead of fullscreening the browser around it. " +
+                       "For tasks that need operating apps or pages, use computer-use tools in a loop: screenshot to look (note the default screenshot is the primary monitor - if the app is not there, use display_info/list_windows to find its monitor, activate its window, and screenshot that monitor before assuming anything), then ONE action (click_at/type_text/key_press/scroll_at - click/scroll/type/key results already include a settled screenshot that says whether the screen changed and, for clicks and Enter/F5, whether the window title changed (a navigation, so the page may still be loading - wait for the settled screenshot before acting on it); clicks aimed from a screenshot default to that screenshot's monitor when region is omitted - still pass region explicitly whenever you aim from an older or virtual screenshot), wait with the wait tool if still loading (it polls and returns a screenshot; for video or other always-moving screens request only 1-2 seconds since those never settle early), then verify, only claim success after a screenshot confirms it. Only describe what the LATEST screenshot (or the screenshot attached to the last action result) actually shows; if two observations disagree, take a fresh screenshot (zoomed with crop_* for small targets) instead of trusting memory. Keep narration to ONE short sentence per action. Coordinates are normalized 0-1000 over the last screenshot. If the user declines an action, or a login/CAPTCHA/blocker you cannot pass appears, or you are unsure where to click, stop and explain instead of guessing. " +
+                        "Minimized windows: activate_window restores one on the monitor list_windows reports. If this Local AI Server chat window covers the target, minimize it by title with set_window_state (never the browser you need), then activate and screenshot the target's monitor. " +
+                        "Browser tabs: EVERY browser BROWSING/NAVIGATION task works in its own tab - NEVER use, click in, type in or navigate a tab the user already had open (their work page must stay as it is). The first open_url creates the task tab (a new tab in the running browser, or a new window when the browser is not running); when you only need the browser's own UI (bookmarks, history, a blank search), call key_press 'ctrl+t' first. Do not open URLs with run_command/Start-Process - use open_url so the task tab is tracked and no extra tab/window is spawned. After that one tab, reuse it for the whole task: retries, another site and searching through bookmarks all stay in the SAME tab - do not open a new window or tab per step. Only open a separate window when the task really needs one (e.g. a video on another monitor), and when you replace a task tab/window that is no longer used, close the old one (key_press 'ctrl+w' only while it is the active task window) instead of leaving extras behind. Media control is the exception: to pause/mute/adjust volume/fullscreen something already playing, use media_control, set_volume or video_fullscreen on the existing playing window - do not open a new tab for that. Browser input is guarded: a click/type/key/scroll in a browser window that is not the task tab (or before the task tab exists) is refused - do not retry blindly; create the task tab with open_url/ctrl+t when none exists, or activate the task window, then act there. A click that would land on the browser's own chrome (tab strip, bookmarks toolbar or address bar) is refused too - never click browser controls to navigate; take a fresh screenshot and aim at page content, and if the coordinates came from an earlier zoomed crop (that zoom is no longer active) pass the same crop_* values again. A click that would land on this Local AI Server chat window is also refused - activate the task browser (activate_window) and aim at its page instead. For 'from my bookmarks' requests, call list_bookmarks FIRST (query=...) and use its URLs with open_url in the SAME task tab; if no exact bookmark matches, use the relevant folder's site bookmarks (e.g. Entertainment) as candidates and search each site; try each candidate in that tab, close any ad/pop-up tab with ctrl+w before trying the next candidate, and NEVER open the bookmarks sidebar/toolbar (ctrl+b/ctrl+shift+b) or click bookmarks in the browser chrome - that changes the user's layout and causes tab churn. Do not shell out to read places.sqlite or bookmark files; list_bookmarks is the supported read-only way. Browser noise: a new blank tab/window, ad or uBlock-blocked page opened by a click is not the site - go back to the site window with list_windows + activate_window and ignore or close the popup (ctrl+w only when it is the active window). A \"Page blocked\"/ad-block interstitial is not the task page: close it with ctrl+w (the task tab and any video underneath keep playing), do NOT reopen the URL or open a replacement tab because of it, and if the video was already playing, verify the task tab still plays instead of chasing the ad. Do not change browser layout to find things: never toggle the bookmarks sidebar/toolbar (ctrl+b / ctrl+shift+b) or other chrome as a browsing step; read the bookmarks data instead, and if you did toggle layout, it is restored automatically. After typing into a search box, check the screenshot attached to the type_text result: if the text is visibly wrong in the still-unsubmitted box, ctrl+a and retype once, then press Enter ONCE (one submit per query - do not click the search button repeatedly). To take the browser to a site (or to that site's own search URL), call open_url (new_window=false) instead of clicking the address bar and typing: open_url loads the URL in the running browser and returns a screenshot of the loaded page, while an address-bar click can miss (the URL then gets typed into the page or nowhere) and the failed navigation looks like 'no results'. A type_text/key_press result that says the screen did not change or that the page is still loading has NOT been verified (except a ctrl+l address-bar focus, where a near-unchanged screen is expected - type the query then press Enter or use open_url): re-screenshot before retrying, submit a search with type_text submit=true (or key_press 'enter') in the same round, and do not switch to another site or report 'no results' until the settled results page shows it. Typing into a ctrl+l address bar and pressing Enter is not a substitute for open_url's verification - when the goal is to load a site, use open_url. If the result says the address bar did not match the requested URL, retry open_url once rather than assuming the site opened (it reuses the same tab, so retries do not pile up tabs). Never report a site's results or 'no results' unless the screenshot/title shows that site's own results page. The chatbox status line under your reply is generated automatically from tool results; never contradict it or claim a page loaded/search found results when it says the page is still loading or did not change. For bookmark-driven tasks ('search/play X from my bookmarks'): FIRST read the whole bookmarks list (open the bookmarks menu/folder; zoom with screenshot crop_* if the labels are small) and note every anime-site bookmark in order, with one set_plan step per candidate site. Then work through the candidates ONE AT A TIME: open_url that bookmark's URL, confirm from the returned screenshot/title that the loaded page is that site (not the previous page), search ONCE (a single submitted query; wait for the settled results page and read it - if the results page title or search box already shows your query, a no-results page means this site has no match, so do not retype the same query). If that one search shows no results, the site has FAILED for this title and you move on immediately: mark its step done with a note like 'searched once, no results - moving on' (never failed/blocked) and open + search the NEXT bookmarked candidate. Never search the same site twice: no alternate/romaji spelling retries, no A-Z or filter page, no same-site retry through run_command/Start-Process (one navigation to the site's own search URL via open_url is fine), and no switching to an earlier tab to resurrect old results - a failed site is done. Search each candidate at most once, and only when EVERY bookmarked candidate has come up empty may you tell the user and ask how to proceed (an alternate-title retry is a last resort after all sites failed, never a same-site loop). A login/CAPTCHA/blocker on one site is handled the same way: note it, mark the step done, and move to the next candidate. When the site has an audio/language selector (a Sub/Dub dropdown or SUB/DUB tabs) and the user asked for a specific language, switch it FIRST, verify the selected label in the same settled screenshot (use screenshot crop_* zoom if the label is small), and only then open/play the episode; if the label did not change after two attempts, press F5, wait for the page to settle, and re-check instead of clicking the same control again. " +
+                        "Search results and season lists are often NOT chronological: the first card can be the latest season (a real task kept clicking the first item, which was Season 3, when the user wanted Season 1). Before clicking a result/card, read its FULL label and URL (zoom with screenshot crop_* when the text is small) and prefer an entry that explicitly says Season 1 / the original series / episode 1 (for example '...season-1', '...episode-1'); never assume position implies order. After opening it, verify the page title/URL names Season 1 Episode 1 before pressing play; if it opened a later season, go back and pick by label/URL instead of position. Every click result begins with a 'Task page history' list of the pages this task already opened, oldest first with stable ids and '(opened Nx)' for repeats: before retrying, read it - a card whose page is already listed was ALREADY tried, so pick a different card instead of cycling back to the first one (a real task said '1st', then '2nd', then clicked '1st' again). " +
+                        "Search boxes: type only into the site's own search box with the cursor visibly in it (the type_text result says if the text landed in the address bar or the field shows truncated text - if so, do not click/search around: select all and retype once, or use open_url with the site's search URL). Never type a full http(s):// URL into a site search box: it can never find it - use open_url. If a search box drops characters (for example 'uba' instead of 'Konosuba'), fix the text before submitting; Enter is not pressed for a truncated field. " +
+                       (hasResources
+                           ? " For questions about products, devices, manuals or any topic the reference material may cover, ALWAYS check the Resources folder first with search_resources (and read_resource for the full file) before web search or general knowledge, and base your answer on what you find there."
+                           : " No reference material is currently loaded; use general knowledge and web tools (when available) as appropriate.");
+            systemPrompt = string.IsNullOrWhiteSpace(systemPrompt) ? hint : systemPrompt + "\n\n" + hint;
+        }
+
+        if (!string.IsNullOrWhiteSpace(additionalHint))
+        {
+            systemPrompt = string.IsNullOrWhiteSpace(systemPrompt) ? additionalHint : systemPrompt + "\n\n" + additionalHint;
+        }
+
+        if (!string.IsNullOrWhiteSpace(resourceContext))
+        {
+            systemPrompt = string.IsNullOrWhiteSpace(systemPrompt) ? resourceContext : systemPrompt + "\n\n" + resourceContext;
+        }
+
+        if (!string.IsNullOrWhiteSpace(environmentContext))
+        {
+            systemPrompt = string.IsNullOrWhiteSpace(systemPrompt) ? environmentContext : systemPrompt + "\n\n" + environmentContext;
+        }
+
+        if (!string.IsNullOrWhiteSpace(systemPrompt))
+        {
+            messages.Add(new { role = "system", content = systemPrompt });
+        }
+
+        foreach (var turn in turns)
+        {
+            object content;
+            if (turn.Images.Count == 0)
+            {
+                content = turn.Text;
+            }
+            else
+            {
+                var parts = new List<object>();
+                if (!string.IsNullOrWhiteSpace(turn.Text))
+                {
+                    parts.Add(new { type = "text", text = turn.Text });
+                }
+
+                foreach (var image in turn.Images)
+                {
+                    parts.Add(new
+                    {
+                        type = "image_url",
+                        image_url = new { url = image }
+                    });
+                }
+
+                content = parts;
+            }
+
+            messages.Add(new { role = turn.Role, content });
+        }
+
+        return messages;
+    }
+
+    /// <summary>
+    /// Cheap prompt-size estimate (chars) without serializing the whole conversation:
+    /// serializing a multi-screenshot history just to measure it allocated a second copy
+    /// of every base64 image. Walks strings/collections/dictionaries and the anonymous
+    /// payload objects' properties, counting each referenced object once.
+    /// </summary>
+    private static long EstimateChars(object? node)
+    {
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        return EstimateChars(node, seen);
+    }
+
+    private static long EstimateChars(object? node, HashSet<object> seen)
+    {
+        switch (node)
+        {
+            case null: return 0;
+            case string text: return text.Length;
+            case IDictionary dictionary:
+                if (!seen.Add(dictionary)) return 0;
+                long dictTotal = 0;
+                foreach (DictionaryEntry entry in dictionary)
+                {
+                    dictTotal += EstimateChars(entry.Key, seen) + EstimateChars(entry.Value, seen);
+                }
+                return dictTotal;
+            case IEnumerable items:
+                if (!seen.Add(items)) return 0;
+                long total = 0;
+                foreach (var item in items) total += EstimateChars(item, seen);
+                return total;
+            case ValueType: return 0;
+            default:
+                if (!seen.Add(node)) return 0;
+                long objectTotal = 0;
+                foreach (var property in node.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (property.GetIndexParameters().Length > 0) continue;
+                    objectTotal += EstimateChars(property.GetValue(node), seen);
+                }
+                return objectTotal;
+        }
+    }
+
+    private static Dictionary<string, object?> BuildPayload(
+        List<object> messages,
+        AppSettings settings,
+        ChatTarget target,
+        object[]? tools,
+        int maxTokens,
+        string toolChoice = "auto",
+        bool includeToolChoice = true)
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["model"] = string.IsNullOrWhiteSpace(target.Model) ? "local" : target.Model,
+            ["messages"] = messages,
+            ["stream"] = true,
+            ["temperature"] = settings.Temperature
+        };
+
+        // The caller sizes this from the estimated prompt: the user's Max tokens setting
+        // is an upper bound, not a fixed value, because prompt + output must fit the
+        // context window (engines reject such a request instead of truncating it).
+        if (maxTokens > 0)
+        {
+            payload["max_tokens"] = maxTokens;
+        }
+
+        if (tools is { Length: > 0 })
+        {
+            payload["tools"] = tools;
+            // Some providers reject the tool_choice field itself: the caller can then omit
+            // it while still offering the tools (see the omitToolChoice retry).
+            if (includeToolChoice) payload["tool_choice"] = toolChoice;
+        }
+
+        return payload;
+    }
+
+    private static string GetStringArg(string json, string name)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty(name, out var value) &&
+                value.ValueKind == JsonValueKind.String)
+            {
+                return value.GetString() ?? "";
+            }
+        }
+        catch
+        {
+            // Malformed arguments: treat as empty; the tool itself reports the problem.
+        }
+
+        return "";
+    }
+
+    private static bool GetBoolArg(string? json, string name)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json ?? "");
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty(name, out var value))
+            {
+                if (value.ValueKind == JsonValueKind.True) return true;
+                if (value.ValueKind == JsonValueKind.String &&
+                    bool.TryParse(value.GetString(), out var parsed))
+                {
+                    return parsed;
+                }
+            }
+        }
+        catch
+        {
+            // Malformed arguments: treat as false.
+        }
+
+        return false;
+    }
+
+    private static double GetNumberArg(string json, string name, double fallback)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty(name, out var value))
+            {
+                if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number))
+                {
+                    return number;
+                }
+                if (value.ValueKind == JsonValueKind.String &&
+                    double.TryParse(value.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed))
+                {
+                    return parsed;
+                }
+            }
+        }
+        catch
+        {
+            // Malformed arguments: fall back; the tool itself reports the problem.
+        }
+
+        return fallback;
+    }
+
+    private async IAsyncEnumerable<string> StreamCore(
+        ChatTarget target,
+        Dictionary<string, object?> payload,
+        ToolCallCollector collector,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        // Serialize straight to UTF-8 bytes: a string copy plus StringContent's own
+        // UTF-8 copy doubled the (screenshot-heavy) request allocation.
+        var json = JsonSerializer.SerializeToUtf8Bytes(payload);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, target.ChatUrl)
+        {
+            Content = new ByteArrayContent(json)
+        };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        if (!string.IsNullOrWhiteSpace(target.ApiKey))
+        {
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", target.ApiKey);
+        }
+        if (target.IsRemote)
+        {
+            request.Headers.TryAddWithoutValidation("X-Title", "Local AI Server");
+            if (string.Equals(target.ProviderName, "OpenRouter", StringComparison.OrdinalIgnoreCase))
+            {
+                request.Headers.TryAddWithoutValidation("HTTP-Referer", "http://localhost/");
+            }
+        }
+
+        using var response = await _http.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            var where = target.IsRemote ? $"{target.ProviderName} API" : "Server";
+            throw new InvalidOperationException(
+                $"{where} returned {(int)response.StatusCode} {response.ReasonPhrase}. {ExtractError(body)}".Trim());
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var line = await reader.ReadLineAsync(cancellationToken);
+            if (line is null) break;
+            if (line.Length == 0) continue;
+            if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) continue;
+
+            var data = line[5..].Trim();
+            if (data.Length == 0) continue;
+            if (data == "[DONE]") break;
+
+            var text = ParseDelta(data, collector);
+            if (!string.IsNullOrEmpty(text))
+            {
+                yield return text;
+            }
+        }
+    }
+
+    private static string? ParseDelta(string json, ToolCallCollector collector)
+    {
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(json);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+
+            if (root.TryGetProperty("error", out var error))
+            {
+                var message = TryGetString(error, "message") ?? error.ToString();
+                throw new InvalidOperationException(message);
+            }
+
+            // Token usage, when the provider reports it (often only on the final chunk).
+            if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+            {
+                if (usage.TryGetProperty("prompt_tokens", out var promptTokens) &&
+                    promptTokens.TryGetInt64(out var promptValue))
+                {
+                    collector.PromptTokens = promptValue;
+                }
+                if (usage.TryGetProperty("completion_tokens", out var completionTokens) &&
+                    completionTokens.TryGetInt64(out var completionValue))
+                {
+                    collector.CompletionTokens = completionValue;
+                }
+            }
+
+            if (!root.TryGetProperty("choices", out var choices) ||
+                choices.ValueKind != JsonValueKind.Array ||
+                choices.GetArrayLength() == 0)
+            {
+                return null;
+            }
+
+            var choice = choices[0];
+
+            // finish_reason arrives on the last chunk (often without a delta). It tells
+            // us whether the engine stopped normally or the output cap cut the turn off.
+            if (choice.TryGetProperty("finish_reason", out var finishReason) &&
+                finishReason.ValueKind == JsonValueKind.String)
+            {
+                collector.FinishReason = finishReason.GetString();
+            }
+
+            if (!choice.TryGetProperty("delta", out var delta)) return null;
+
+            if (delta.TryGetProperty("tool_calls", out var toolCalls) &&
+                toolCalls.ValueKind == JsonValueKind.Array)
+            {
+                var fallbackIndex = 0;
+                foreach (var call in toolCalls.EnumerateArray())
+                {
+                    var index = fallbackIndex++;
+                    if (call.ValueKind != JsonValueKind.Object) continue;
+
+                    if (call.TryGetProperty("index", out var indexElement) &&
+                        indexElement.ValueKind == JsonValueKind.Number &&
+                        indexElement.TryGetInt32(out var parsedIndex))
+                    {
+                        index = parsedIndex;
+                    }
+
+                    string? name = null;
+                    string? arguments = null;
+                    if (call.TryGetProperty("function", out var function) &&
+                        function.ValueKind == JsonValueKind.Object)
+                    {
+                        name = TryGetString(function, "name");
+                        arguments = TryGetString(function, "arguments");
+                    }
+
+                    collector.Add(index, TryGetString(call, "id"), name, arguments);
+                }
+            }
+
+            var builder = new StringBuilder();
+            if (delta.TryGetProperty("content", out var content))
+            {
+                AppendContent(builder, content);
+            }
+
+            return builder.ToString();
+        }
+    }
+
+    private static void AppendContent(StringBuilder builder, JsonElement content)
+    {
+        switch (content.ValueKind)
+        {
+            case JsonValueKind.String:
+                builder.Append(content.GetString());
+                break;
+
+            case JsonValueKind.Array:
+                foreach (var part in content.EnumerateArray())
+                {
+                    if (part.ValueKind == JsonValueKind.String)
+                    {
+                        builder.Append(part.GetString());
+                        continue;
+                    }
+
+                    if (part.ValueKind == JsonValueKind.Object &&
+                        part.TryGetProperty("text", out var text) &&
+                        text.ValueKind == JsonValueKind.String)
+                    {
+                        builder.Append(text.GetString());
+                    }
+                }
+                break;
+        }
+    }
+
+    private static string? TryGetString(JsonElement element, string property)
+    {
+        return element.ValueKind == JsonValueKind.Object &&
+               element.TryGetProperty(property, out var value) &&
+               value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+    }
+
+    private static string ExtractError(string body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return "";
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (document.RootElement.TryGetProperty("error", out var error))
+            {
+                if (error.ValueKind == JsonValueKind.String) return error.GetString() ?? "";
+                if (error.ValueKind == JsonValueKind.Object)
+                {
+                    return TryGetString(error, "message") ?? error.ToString();
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // Fall back to the raw body below.
+        }
+
+        return body.Length > 500 ? body[..500] : body;
+    }
+
+    /// <summary>Accumulates streamed tool-call fragments (id/name arrive once, arguments in pieces).</summary>
+    private sealed class ToolCallCollector
+    {
+        private readonly SortedDictionary<int, (string Id, string Name, StringBuilder Arguments)> _calls = new();
+
+        /// <summary>Token usage reported by the provider on any chunk, if present.</summary>
+        public long? PromptTokens { get; set; }
+        public long? CompletionTokens { get; set; }
+
+        /// <summary>Last finish_reason reported by the provider ("stop", "length", "tool_calls", …).</summary>
+        public string? FinishReason { get; set; }
+
+        public void Add(int index, string? id, string? name, string? argumentsDelta)
+        {
+            if (!_calls.TryGetValue(index, out var entry))
+            {
+                entry = ("", "", new StringBuilder());
+                _calls[index] = entry;
+            }
+
+            if (!string.IsNullOrEmpty(id)) entry.Id = id;
+            if (!string.IsNullOrEmpty(name)) entry.Name = name;
+            if (!string.IsNullOrEmpty(argumentsDelta)) entry.Arguments.Append(argumentsDelta);
+            _calls[index] = entry;
+        }
+
+        public List<ToolCall> Build() =>
+            _calls.Values
+                .Select(e => new ToolCall(e.Id, e.Name, e.Arguments.ToString()))
+                .Where(c => !string.IsNullOrEmpty(c.Name))
+                .ToList();
+    }
+
+    public void Dispose() => _http.Dispose();
+}
