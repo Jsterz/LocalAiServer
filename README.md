@@ -237,7 +237,8 @@ button.
 | Setting | Default / notes |
 |---|---|
 | AI source | Local engine (default) or Remote API |
-| Models folder | `AiModels` next to the exe (see [Settings file & folders](#settings-file--folders)) |
+| AI engine (Local mode) | **Auto** button picks the best-fitting model for this PC and sets max context / max tokens to the recommended values for its RAM and VRAM |
+| Models folder | `AiModels` next to the exe |
 | Port | Automatic, read-only: `8080` Basalt/llama.cpp, `11434` Ollama, or the adopted server's actual port; shows “(remote)” in Remote mode |
 | Max context | 32768 — label shows a PC-based recommendation and warns in red above it |
 | Max tokens | 16384 — an upper bound only; each request uses what fits after its prompt. `-1` = as much as fits |
@@ -261,25 +262,6 @@ button.
 - **About** (☰ menu, below Status) — version, developer (Jonathan Wong),
   a one-line description, and step-by-step install instructions for each
   engine and its prerequisites.
-
-## Settings file & folders
-
-Settings live in `LocalAiServer.json` next to the running exe
-(`bin\Debug\net10.0-windows` for Debug, `bin\Release` for the published file).
-
-- **Portable between PCs** — on startup, saved paths that don't exist on this
-  machine (models/Resources folders, engine exes, last model) are reset and
-  re-detected, the engine choice falls back to whatever is installed, and an
-  Ollama model tag is kept. Moving exe + settings needs no manual cleanup.
-- **Default folders are not created for you** — create `AiModels` with the
-  model picker's **Open folder** button (or Settings → Models folder), and
-  create `Resources` yourself (or via the folder picker's New Folder button)
-  and point Settings → Resources folder at it. Defaults are stored relative
-  (`"AiModels"`, `"Resources"`); only a custom folder elsewhere is stored as a
-  full path.
-- **Troubleshooting** — a failed startup writes details to `startup-error.log`
-  next to the exe and exits; launching while already running shows an
-  “already running” message and exits the second launch.
 
 ## Notes
 

@@ -43,17 +43,13 @@
     <PackageReference Include="System.Speech" Version="10.0.0" />
   </ItemGroup>
 
-  <!-- Runs the single-file publish after a successful Release build, then starts the new exe. -->
+  <!-- Runs the single-file publish after a successful Release build. The published exe is NOT started automatically. -->
   <Target Name="PublishSingleExeAfterBuild"
           AfterTargets="Build"
           Condition="'$(Configuration)' == 'Release' and '$(DesignTimeBuild)' != 'true' and '$(PublishOnBuildRunning)' != 'true'">
     <MSBuild Projects="$(MSBuildProjectFullPath)"
              Targets="Publish"
              Properties="Configuration=$(Configuration);NoBuild=true;PublishOnBuildRunning=true" />
-
-    <!-- Short delay lets a pending "dotnet publish" finish writing before the exe is started. -->
-    <Exec Command="cmd /c start &quot;&quot; /min powershell -NoProfile -WindowStyle Hidden -Command &quot;Start-Sleep -Milliseconds 1500; Start-Process -FilePath '$(PublishDir)LocalAiServer.exe'&quot;"
-          ContinueOnError="true" />
   </Target>
 
   <!--

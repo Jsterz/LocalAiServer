@@ -1060,6 +1060,168 @@ public partial class MainWindow : Window
         _ = RefreshModelsAsync();
     }
 
+    /// <summary>
+    /// Auto (next to the AI engine picker, Local source only): selects the best model
+    /// for this PC and applies the recommended max context / max tokens for its RAM/VRAM
+    /// (the same values shown in the recommendation labels). Locked while the server
+    /// runs, like the other launch-time settings. The outcome is shown under the picker
+    /// and written to the server log.
+    /// </summary>
+    private async void AutoEngine_Click(object sender, RoutedEventArgs e)
+    {
+        var settings = _settingsService.Settings;
+        if (settings.IsRemoteMode) return;
+        if (_server.State is ServerState.Running or ServerState.Starting) return;
+
+        AutoEngineBtn.IsEnabled = false;
+        AutoEngineStatusText.Text = "Checking this PC and its models…";
+        AutoEngineStatusText.Visibility = Visibility.Visible;
+
+        try
+        {
+            if (_cachedSpecs is null && !_pcSpecsLoaded)
+                await LoadPcSpecsAsync();
+            var waitedMs = 0;
+            while (_cachedSpecs is null && _pcSpecsLoading && waitedMs < 10000)
+            {
+                await Task.Delay(100);
+                waitedMs += 100;
+            }
+
+            if (ModelCombo.Items.Count == 0)
+                await RefreshModelsAsync();
+
+            var specs = _cachedSpecs ?? new List<(string Label, string Value)>();
+            var (ramGb, vramGb, _) = ParsePcMemoryGb(specs);
+            var (context, tokens, basis) = RecommendContextTokens(specs);
+
+            settings.ContextSize = context;
+            settings.MaxTokens = tokens;
+            _settingsService.Save();
+
+            _loadingSettings = true;
+            try
+            {
+                ContextBox.Text = context.ToString(CultureInfo.InvariantCulture);
+                MaxTokensBox.Text = tokens.ToString(CultureInfo.InvariantCulture);
+            }
+            finally
+            {
+                _loadingSettings = false;
+            }
+            UpdateRecommendationLabels();
+
+            var items = (ModelCombo.ItemsSource as IEnumerable<ModelItem>)?.ToList() ?? new List<ModelItem>();
+            string message;
+            if (items.Count == 0)
+            {
+                message = $"Auto: no models found in the models folder — context {context:N0} / max tokens {tokens:N0} set for {basis}.";
+            }
+            else
+            {
+                var chosen = PickBestModel(items, ramGb, vramGb, out var fitsComfortably);
+                settings.LastModelPath = chosen.Path;
+                _settingsService.Save();
+                // Fires SelectionChanged, which persists the model and refreshes the UI.
+                // The server is stopped here (Auto is locked while it runs), so nothing reloads.
+                ModelCombo.SelectedItem = chosen;
+
+                var chosenName = File.Exists(chosen.Path) ? Path.GetFileName(chosen.Path) : chosen.Path;
+                var sizeGb = ModelSizeGb(chosen);
+                var sizeText = sizeGb > 0 ? $" ({sizeGb:0.0} GB)" : "";
+                if (fitsComfortably)
+                {
+                    message = $"Auto: {chosenName}{sizeText} — context {context:N0}, max tokens {tokens:N0} ({basis}).";
+                }
+                else if (ramGb <= 0 && vramGb <= 0)
+                {
+                    message = $"Auto: PC specs unavailable, using conservative values — smallest model {chosenName}{sizeText}, context {context:N0}, max tokens {tokens:N0}.";
+                }
+                else
+                {
+                    message = $"Auto: no model fits comfortably for {basis}; smallest chosen: {chosenName}{sizeText} — context {context:N0}, max tokens {tokens:N0}.";
+                }
+            }
+
+            AutoEngineStatusText.Text = message;
+            AppendLog("[app] " + message);
+        }
+        catch (Exception ex)
+        {
+            AutoEngineStatusText.Text = "Auto failed: " + ex.Message;
+            AppendLog("[app] Auto failed: " + ex.Message);
+        }
+        finally
+        {
+            UpdateEngineSettingsLock();
+        }
+    }
+
+    /// <summary>
+    /// Best model for this PC: the largest whose size fits the usable-memory budget
+    /// (VRAM + half the system RAM — the same effective-memory figure the context
+    /// tiers use — keeping 15% headroom for the KV cache and runtime overhead). If
+    /// none fit, the smallest model with a known size (the best chance of running);
+    /// with no usable sizes at all, the first model.
+    /// </summary>
+    private static ModelItem PickBestModel(List<ModelItem> items, double ramGb, double vramGb, out bool fitsComfortably)
+    {
+        var budgetGb = (vramGb + ramGb * 0.5) * 0.85;
+        var scored = items.Select(item => (Item: item, SizeGb: ModelSizeGb(item))).ToList();
+
+        var fitting = scored
+            .Where(s => s.SizeGb > 0 && s.SizeGb <= budgetGb)
+            .OrderByDescending(s => s.SizeGb)
+            .FirstOrDefault();
+        if (fitting.Item is not null)
+        {
+            fitsComfortably = true;
+            return fitting.Item;
+        }
+
+        fitsComfortably = false;
+        var smallest = scored
+            .Where(s => s.SizeGb > 0)
+            .OrderBy(s => s.SizeGb)
+            .FirstOrDefault();
+        return smallest.Item ?? scored[0].Item;
+    }
+
+    /// <summary>Model file size in GiB: from disk for local files, otherwise parsed from the picker display (Ollama shows e.g. "llama3.1 (4.7 GB)"). 0 when unknown.</summary>
+    private static double ModelSizeGb(ModelItem item)
+    {
+        try
+        {
+            if (File.Exists(item.Path))
+                return new FileInfo(item.Path).Length / (1024d * 1024 * 1024);
+        }
+        catch
+        {
+            // Fall through to parsing the display text.
+        }
+
+        return TryParseSizeGb(item.Display, out var gb) ? gb : 0;
+    }
+
+    private static bool TryParseSizeGb(string? text, out double gb)
+    {
+        gb = 0;
+        var match = Regex.Match(text ?? "", @"([\d]+(?:[.,][\d]+)?)\s*(TB|GB|MB)\b", RegexOptions.IgnoreCase);
+        if (!match.Success) return false;
+        var raw = match.Groups[1].Value;
+        if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) &&
+            !double.TryParse(raw.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+        {
+            return false;
+        }
+
+        var unit = match.Groups[2].Value;
+        gb = unit.Equals("TB", StringComparison.OrdinalIgnoreCase) ? value * 1024
+            : unit.Equals("MB", StringComparison.OrdinalIgnoreCase) ? value / 1024
+            : value;
+        return gb > 0;
+    }
+
     private void OpenModelsFolder_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -1334,6 +1496,25 @@ public partial class MainWindow : Window
     private static (int Context, int Tokens, string Basis) RecommendContextTokens(
         List<(string Label, string Value)> specs)
     {
+        var (ramGb, vramGb, hasGpu) = ParsePcMemoryGb(specs);
+
+        var effectiveGb = vramGb + ramGb * 0.5;
+        var (context, tokens) = effectiveGb >= 24 ? (32768, 16384)
+            : effectiveGb >= 12 ? (16384, 8192)
+            : effectiveGb >= 6 ? (8192, 4096)
+            : (4096, 2048);
+
+        var basis = ramGb > 0 ? $"{ramGb:0.#} GB RAM" : "RAM unknown";
+        basis += vramGb > 0
+            ? $", {vramGb:0.#} GB VRAM"
+            : hasGpu ? ", integrated GPU (shared RAM)" : ", no GPU detected";
+        return (context, tokens, basis);
+    }
+
+    /// <summary>System RAM and discrete-GPU VRAM (GiB) parsed from the cached PC specs; 0 when unknown.</summary>
+    private static (double RamGb, double VramGb, bool HasGpu) ParsePcMemoryGb(
+        List<(string Label, string Value)> specs)
+    {
         double ramGb = 0;
         double vramGb = 0;
         var hasGpu = false;
@@ -1355,17 +1536,7 @@ public partial class MainWindow : Window
             }
         }
 
-        var effectiveGb = vramGb + ramGb * 0.5;
-        var (context, tokens) = effectiveGb >= 24 ? (32768, 16384)
-            : effectiveGb >= 12 ? (16384, 8192)
-            : effectiveGb >= 6 ? (8192, 4096)
-            : (4096, 2048);
-
-        var basis = ramGb > 0 ? $"{ramGb:0.#} GB RAM" : "RAM unknown";
-        basis += vramGb > 0
-            ? $", {vramGb:0.#} GB VRAM"
-            : hasGpu ? ", integrated GPU (shared RAM)" : ", no GPU detected";
-        return (context, tokens, basis);
+        return (ramGb, vramGb, hasGpu);
     }
 
     private static bool TryParseGb(string text, bool requireVramLabel, out double gb)
@@ -1729,6 +1900,10 @@ public partial class MainWindow : Window
         var localVisibility = remote ? Visibility.Collapsed : Visibility.Visible;
         EngineLabel.Visibility = localVisibility;
         EngineCombo.Visibility = localVisibility;
+        EngineGrid.Visibility = localVisibility;
+        AutoEngineStatusText.Visibility = remote || string.IsNullOrWhiteSpace(AutoEngineStatusText.Text)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
         ModelsFolderLabel.Visibility = localVisibility;
         ModelsFolderGrid.Visibility = localVisibility;
         ModelSectionPanel.Visibility = localVisibility;
@@ -1773,6 +1948,12 @@ public partial class MainWindow : Window
 
         EngineCombo.ToolTip = locked ? "Stop the server to change the AI engine." : null;
         ContextBox.ToolTip = locked ? "Max context is set when the server starts: stop the server to change it." : null;
+
+        const string autoToolTip = "Pick the best model for this PC and set max context / max tokens to the recommended values for its RAM and VRAM.";
+        AutoEngineBtn.IsEnabled = !remote && !locked;
+        AutoEngineBtn.ToolTip = locked
+            ? "Stop the server to use Auto: it changes max context, which applies when the server starts."
+            : autoToolTip;
     }
 
     private void PopulateRemoteModelCombo(List<string>? models, string? selectedModel)

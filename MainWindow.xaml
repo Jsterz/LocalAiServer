@@ -484,8 +484,27 @@
                                            Margin="0,6,0,0" />
 
                                 <TextBlock x:Name="EngineLabel" Text="AI engine" Style="{StaticResource FieldLabel}" />
-                                <ComboBox x:Name="EngineCombo"
-                                          SelectionChanged="EngineCombo_SelectionChanged" />
+                                <Grid x:Name="EngineGrid">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox x:Name="EngineCombo"
+                                              SelectionChanged="EngineCombo_SelectionChanged" />
+                                    <Button x:Name="AutoEngineBtn" MinWidth="76"
+                                            Grid.Column="1"
+                                            Content="Auto"
+                                            Style="{StaticResource BaseButton}"
+                                            Margin="8,0,0,0"
+                                            Click="AutoEngine_Click"
+                                            ToolTip="Pick the best model for this PC and set max context / max tokens to the recommended values for its RAM and VRAM." />
+                                </Grid>
+                                <TextBlock x:Name="AutoEngineStatusText"
+                                           FontSize="11"
+                                           TextWrapping="Wrap"
+                                           Foreground="{StaticResource MutedBrush}"
+                                           Margin="2,5,0,0"
+                                           Visibility="Collapsed" />
 
                                 <TextBlock x:Name="ModelsFolderLabel" Text="Models folder" Style="{StaticResource FieldLabel}" />
                                 <Grid x:Name="ModelsFolderGrid">
