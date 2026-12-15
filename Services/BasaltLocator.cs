@@ -50,16 +50,30 @@ public static class BasaltLocator
         }
 
         AddRoot(modelsFolder);
-        if (!string.IsNullOrWhiteSpace(modelsFolder))
+        try
         {
-            AddRoot(Path.GetDirectoryName(modelsFolder));
+            if (!string.IsNullOrWhiteSpace(modelsFolder))
+            {
+                AddRoot(Path.GetDirectoryName(modelsFolder));
+            }
+        }
+        catch
+        {
+            // Ignore malformed model folder paths.
         }
 
-        if (!string.IsNullOrWhiteSpace(lastModelPath))
+        try
         {
-            var lastModelDir = Path.GetDirectoryName(lastModelPath);
-            AddRoot(lastModelDir);
-            AddRoot(Path.GetDirectoryName(lastModelDir));
+            if (!string.IsNullOrWhiteSpace(lastModelPath))
+            {
+                var lastModelDir = Path.GetDirectoryName(lastModelPath);
+                AddRoot(lastModelDir);
+                AddRoot(Path.GetDirectoryName(lastModelDir));
+            }
+        }
+        catch
+        {
+            // Ignore malformed last-model paths.
         }
 
         AddRoot(@"C:\Basalt");
@@ -70,19 +84,19 @@ public static class BasaltLocator
 
         foreach (var root in roots)
         {
-            var direct = new[]
-            {
-                Path.Combine(root, ExeName),
-                Path.Combine(root, "bin", ExeName)
-            };
-
-            foreach (var candidate in direct)
-            {
-                if (File.Exists(candidate)) return candidate;
-            }
-
             try
             {
+                var direct = new[]
+                {
+                    Path.Combine(root, ExeName),
+                    Path.Combine(root, "bin", ExeName)
+                };
+
+                foreach (var candidate in direct)
+                {
+                    if (File.Exists(candidate)) return candidate;
+                }
+
                 foreach (var dir in Directory.EnumerateDirectories(root, "basalt*").OrderByDescending(d => d))
                 {
                     var nested = Path.Combine(dir, "bin", ExeName);
@@ -94,7 +108,7 @@ public static class BasaltLocator
             }
             catch
             {
-                // Ignore access errors.
+                // Ignore malformed roots and access errors; keep checking the rest.
             }
         }
 

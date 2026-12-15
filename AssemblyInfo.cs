@@ -1,4 +1,8 @@
+using System.Runtime.CompilerServices;
 using System.Windows;
+
+// Lets the LocalAiServer.Tests project exercise internal helpers directly.
+[assembly: InternalsVisibleTo("LocalAiServer.Tests")]
 
 [assembly: ThemeInfo (
     ResourceDictionaryLocation.None,            //where theme specific resource dictionaries are located

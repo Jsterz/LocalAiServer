@@ -40,6 +40,27 @@ public sealed class SettingsService
     }
 
     /// <summary>
+    /// Resolves a persisted folder value for startup: empty values and malformed
+    /// hand-edited values (null characters, overlong paths, unsupported syntax)
+    /// fall back to the named runtime default instead of preventing startup.
+    /// </summary>
+    internal static string ResolveFolderForLoad(string? path, string defaultFolderName)
+    {
+        var defaultPath = ResolveRuntimePath(defaultFolderName);
+        if (string.IsNullOrWhiteSpace(path)) return defaultPath;
+
+        try
+        {
+            var resolved = ResolveRuntimePath(path);
+            return resolved.Length == 0 ? defaultPath : resolved;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return defaultPath;
+        }
+    }
+
+    /// <summary>
     /// Form stored in the settings JSON: paths under the runtime directory are
     /// stored relative ("AiModels", "Resources", …) so the settings file stays
     /// portable when the app folder moves; custom paths elsewhere stay absolute.
@@ -108,14 +129,14 @@ public sealed class SettingsService
         // works with real paths; Save() writes the relative form back. An absolute
         // path under the app folder migrates to the relative form on this load.
         var modelsStored = settings.ModelsFolder.Trim();
-        settings.ModelsFolder = ResolveRuntimePath(settings.ModelsFolder);
+        settings.ModelsFolder = ResolveFolderForLoad(settings.ModelsFolder, DefaultModelsFolderName);
         if (!string.Equals(ToStoredPath(settings.ModelsFolder), modelsStored, StringComparison.OrdinalIgnoreCase))
         {
             changed = true;
         }
 
         var resourcesStored = settings.ResourcesFolder.Trim();
-        settings.ResourcesFolder = ResolveRuntimePath(settings.ResourcesFolder);
+        settings.ResourcesFolder = ResolveFolderForLoad(settings.ResourcesFolder, DefaultResourcesFolderName);
         if (!string.Equals(ToStoredPath(settings.ResourcesFolder), resourcesStored, StringComparison.OrdinalIgnoreCase))
         {
             changed = true;
@@ -313,36 +334,7 @@ public sealed class SettingsService
             changed = true;
         }
 
-        if (settings.ContextSize < 512) settings.ContextSize = 32768;
-        if (settings.Temperature is < 0 or > 2) settings.Temperature = 0.7;
-        if (settings.MaxTokens == 0 || settings.MaxTokens < -1) settings.MaxTokens = 16384;
-        if (settings.BasaltResidentBudgetGb < 0)
-        {
-            settings.BasaltResidentBudgetGb = 0;
-            changed = true;
-        }
-        else if (settings.BasaltResidentBudgetGb > 32)
-        {
-            settings.BasaltResidentBudgetGb = 32;
-            changed = true;
-        }
-        if (settings.AgentTaskTimeLimitSeconds < 0)
-        {
-            settings.AgentTaskTimeLimitSeconds = 0;
-            changed = true;
-        }
-        else if (settings.AgentTaskTimeLimitSeconds is > 0 and < 5)
-        {
-            settings.AgentTaskTimeLimitSeconds = 5;
-            changed = true;
-        }
-        else if (settings.AgentTaskTimeLimitSeconds == 300)
-        {
-            // Previous default (0.1.x) -> new default 60s; a deliberately set 300 is
-            // indistinguishable and migrates too (re-set it in Settings if wanted).
-            settings.AgentTaskTimeLimitSeconds = 60;
-            changed = true;
-        }
+        changed |= NormalizeNumericSettings(settings);
 
         // The default runtime folders (AiModels, Resources) are deliberately NOT
         // created on startup: a missing folder just shows as an empty picker
@@ -385,6 +377,64 @@ public sealed class SettingsService
             Settings.ModelsFolder = modelsFolder;
             Settings.ResourcesFolder = resourcesFolder;
         }
+    }
+
+    /// <summary>
+    /// Clamps/fixes out-of-range numeric settings in place and returns true iff
+    /// any value changed, so load-time corrections are persisted by Save().
+    /// </summary>
+    internal static bool NormalizeNumericSettings(AppSettings settings)
+    {
+        var changed = false;
+
+        if (settings.ContextSize < 512)
+        {
+            settings.ContextSize = 32768;
+            changed = true;
+        }
+
+        if (!double.IsFinite(settings.Temperature) || settings.Temperature is < 0 or > 2)
+        {
+            settings.Temperature = 0.7;
+            changed = true;
+        }
+
+        if (settings.MaxTokens == 0 || settings.MaxTokens < -1)
+        {
+            settings.MaxTokens = 16384;
+            changed = true;
+        }
+
+        if (!double.IsFinite(settings.BasaltResidentBudgetGb) || settings.BasaltResidentBudgetGb < 0)
+        {
+            settings.BasaltResidentBudgetGb = 0;
+            changed = true;
+        }
+        else if (settings.BasaltResidentBudgetGb > 32)
+        {
+            settings.BasaltResidentBudgetGb = 32;
+            changed = true;
+        }
+
+        if (settings.AgentTaskTimeLimitSeconds < 0)
+        {
+            settings.AgentTaskTimeLimitSeconds = 0;
+            changed = true;
+        }
+        else if (settings.AgentTaskTimeLimitSeconds is > 0 and < 5)
+        {
+            settings.AgentTaskTimeLimitSeconds = 5;
+            changed = true;
+        }
+        else if (settings.AgentTaskTimeLimitSeconds == 300)
+        {
+            // Previous default (0.1.x) -> new default 60s; a deliberately set 300 is
+            // indistinguishable and migrates too (re-set it in Settings if wanted).
+            settings.AgentTaskTimeLimitSeconds = 60;
+            changed = true;
+        }
+
+        return changed;
     }
 
     private static bool HasTopLevelBasaltModel(string? folder)

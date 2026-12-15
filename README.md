@@ -279,3 +279,12 @@ button.
   name; an admin prompt appears) and turns tool-action confirmations back on.
 - **Ports are automatic** and chat runs on its own port (default `8081`), so
   network chat never collides with the engine API.
+- **`dotnet clean` is safe for your data** — Clean (and therefore Rebuild)
+  deletes build output only: the exe and intermediate build files go, while
+  the settings file (`LocalAiServer.json` plus its `.tmp`/`.bak` save
+  siblings), the `AiModels` and `Resources` folders with their contents, and
+  the logs (`LocalAiServer.log`, `startup-error.log`) are preserved in every
+  configuration, wherever they sit under `bin` — next to the published
+  Release exe, in the Debug exe folder, or in the intermediate `_build`
+  output. Empty folders may be removed, but `bin\Debug` / `bin\Release`
+  themselves are never deleted.

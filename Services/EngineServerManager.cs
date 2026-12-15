@@ -41,12 +41,31 @@ public sealed class EngineServerManager : IDisposable
     private Process? _process;
     private Process? _setupProcess;
     private volatile bool _stopRequested;
+    // Bumped only via Interlocked.Increment and read only via Volatile.Read
+    // (or inside the Interlocked call itself): a non-atomic ++ could be lost
+    // to a concurrent bump, letting two launches capture one generation so
+    // one launch's cleanup could close the other's kill-on-close job.
     private int _startGeneration;
     private CancellationTokenSource? _monitorCts;
     private bool _disposed;
     private bool _adoptedServer;
     private IntPtr _jobHandle = IntPtr.Zero;
+    // Generation of the launch that owns _jobHandle (0 = no job assigned).
+    private int _jobHandleGeneration;
     private string _displayName = "Server";
+
+    /// <summary>
+    /// Serializes every ownership change of the tracked process and the
+    /// kill-on-close job handle: StartAsync's install (fresh launch or adopted
+    /// Ollama), Stop/Dispose's process capture-and-clear, AssignToJob's
+    /// generation-qualified job rotation, CloseJobHandleForLaunch's take, and
+    /// the readiness monitor's timeout failure/kill plus its final cleanup.
+    /// Every section is short and fully synchronous — none ever awaits — so a
+    /// stale callback can never dispose a newer launch's process or close its
+    /// job handle, two cleanups can never double-close a handle being rotated,
+    /// and two launches can never race through the same swap.
+    /// </summary>
+    private readonly object _launchHandoffLock = new();
 
     public ServerState State { get; private set; } = ServerState.Stopped;
 
@@ -60,7 +79,15 @@ public sealed class EngineServerManager : IDisposable
     /// <summary>Model load progress (0-100) while Starting, when the engine reports it.</summary>
     public int? LoadPercent { get; private set; }
 
-    public bool IsRunning => _process is { HasExited: false };
+    /// <summary>False (never throwing) when no process is tracked or it was disposed concurrently.</summary>
+    public bool IsRunning
+    {
+        get
+        {
+            try { return _process is { HasExited: false }; }
+            catch { return false; }
+        }
+    }
 
     /// <summary>PID of the launched engine process, or null when none is running (incl. adopted Ollama).</summary>
     public int? ProcessId
@@ -83,7 +110,10 @@ public sealed class EngineServerManager : IDisposable
         if (State == ServerState.Running) throw new InvalidOperationException("The AI server is already running.");
         if (State == ServerState.Starting) return;
 
-        var generation = ++_startGeneration;
+        // Atomic: two concurrent StartAsync calls must never capture the
+        // same generation — a lost bump would let one launch's generation-
+        // qualified cleanup close the other's kill-on-close job.
+        var generation = Interlocked.Increment(ref _startGeneration);
         SetState(ServerState.Starting);
         _stopRequested = false;
         LastError = null;
@@ -125,15 +155,25 @@ public sealed class EngineServerManager : IDisposable
                 adoptedPort = await ProbeOllamaPortWithRetryAsync(EngineCatalog.DefaultOllamaPort, retryWhenUnreachable: ollamaExe is not null);
             }
 
-            if (generation != _startGeneration || _stopRequested) return;
+            if (generation != Volatile.Read(ref _startGeneration) || _stopRequested) return;
 
             if (adoptedPort is not null)
             {
                 _adoptedServer = true;
                 ResolvedExePath = ollamaExe;
 
-                _process?.Dispose();
-                _process = null;
+                // The ownership change joins the same serialized handoff as a
+                // fresh launch's install: two racing StartAsync calls can no
+                // longer interleave their tracked-process swaps (one disposing
+                // a process another launch just installed or adopted). Fully
+                // synchronous — nothing awaits while the lock is held; state
+                // and log changes stay outside it.
+                lock (_launchHandoffLock)
+                {
+                    _process?.Dispose();
+                    _process = null;
+                }
+
                 Port = adoptedPort.Value;
                 LastError = null;
                 LoadPercent = null;
@@ -211,10 +251,19 @@ public sealed class EngineServerManager : IDisposable
 
         process.OutputDataReceived += (_, e) => { if (e.Data is not null) Log(e.Data); };
         process.ErrorDataReceived += (_, e) => { if (e.Data is not null) Log(e.Data); };
+        // The handler captures this launch's generation so a stale process can
+        // never fail a newer launch: it must still be the current generation,
+        // no stop may have been requested since, and the process it captured
+        // must still be the tracked one.
         process.Exited += (_, _) =>
         {
             int? code = null;
             try { code = process.ExitCode; } catch { /* process already disposed */ }
+
+            if (!ShouldApplyProcessUpdate(generation, Volatile.Read(ref _startGeneration), _stopRequested, ReferenceEquals(_process, process)))
+            {
+                return;
+            }
 
             if (State is ServerState.Starting or ServerState.Running)
             {
@@ -224,35 +273,50 @@ public sealed class EngineServerManager : IDisposable
             }
         };
 
-        if (generation != _startGeneration || _stopRequested || State == ServerState.Running)
+        // Install this launch as one atomic step. The guard, the tracked
+        // process swap and the job rotation all run under the same handoff
+        // lock the monitor's timeout cleanup re-checks under, so a stale
+        // monitor can never dispose this process or close the job handle it
+        // just assigned, and a concurrent launch fails the guard inside the
+        // lock instead of racing through the same swap.
+        lock (_launchHandoffLock)
         {
-            process.Dispose();
-            return;
-        }
-        if (_process is { HasExited: false } previous)
-        {
-            try { previous.Kill(entireProcessTree: true); } catch { }
-        }
-        _process?.Dispose();
-        _process = process;
-        Port = settings.Port;
-        LastError = null;
-        LoadPercent = null;
-        SetState(ServerState.Starting);
+            if (generation != Volatile.Read(ref _startGeneration) || _stopRequested || State == ServerState.Running)
+            {
+                process.Dispose();
+                return;
+            }
+            if (_process is { HasExited: false } previous)
+            {
+                try { previous.Kill(entireProcessTree: true); } catch { }
+            }
+            _process?.Dispose();
+            _process = process;
+            Port = settings.Port;
+            LastError = null;
+            LoadPercent = null;
+            SetState(ServerState.Starting);
 
-        try
-        {
-            process.Start();
-            AssignToJob(process);
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-        }
-        catch (Exception ex)
-        {
-            Fail($"Could not start {_displayName}: " + ex.Message);
-            process.Dispose();
-            _process = null;
-            throw;
+            try
+            {
+                process.Start();
+                AssignToJob(process, generation);
+                process.BeginOutputReadLine();
+                process.BeginErrorReadLine();
+            }
+            catch (Exception ex)
+            {
+                Fail($"Could not start {_displayName}: " + ex.Message);
+                process.Dispose();
+                _process = null;
+                // Generation-qualified: only this failing launch's own job
+                // closes. A previous launch's handle (when the failure hit
+                // before the rotation) stays armed for the next rotation or
+                // app exit to close, and a newer launch — which cannot install
+                // while this launch holds the handoff lock — is never touched.
+                CloseJobHandleForLaunch(generation);
+                throw;
+            }
         }
 
         Log($"[app] Started \"{ResolvedExePath}\" {string.Join(' ', startInfo.ArgumentList)}");
@@ -261,7 +325,7 @@ public sealed class EngineServerManager : IDisposable
         _monitorCts?.Dispose();
         _monitorCts = new CancellationTokenSource();
         var token = _monitorCts.Token;
-        _ = MonitorUntilReadyAsync(descriptor, process, token);
+        _ = MonitorUntilReadyAsync(descriptor, process, generation, Port, token);
 
         await Task.CompletedTask;
     }
@@ -457,13 +521,30 @@ public sealed class EngineServerManager : IDisposable
 
     public async Task StopAsync()
     {
-        _startGeneration++;
+        // Invalidate every Exited/monitor callback of the running launch before
+        // killing its process, so the kill cannot fail a newer launch's state.
+        // The generation captured here is the only one whose job handle this
+        // stop may close — a launch that starts afterwards owns a newer one.
+        // The bump is one atomic step (Interlocked returns the post-bump
+        // value, so subtracting one captures the pre-bump generation): a
+        // concurrent stop can never lose an increment or share the capture.
+        var stoppedGeneration = Interlocked.Increment(ref _startGeneration) - 1;
         _stopRequested = true;
         KillSetupProcess();
         _monitorCts?.Cancel();
 
-        var process = _process;
-        _process = null;
+        // Capture-and-clear the tracked process under the handoff lock so the
+        // take is atomic with a concurrent launch's install: this can neither
+        // capture a process a newer launch is mid-swap on nor null the field a
+        // newer launch just installed into. The kill and the wait stay outside
+        // the lock; an adopted Ollama server was never tracked, so it is never
+        // killed or swept here.
+        Process? process;
+        lock (_launchHandoffLock)
+        {
+            process = _process;
+            _process = null;
+        }
 
         if (process is not null)
         {
@@ -496,7 +577,9 @@ public sealed class EngineServerManager : IDisposable
             Log("[app] Detached from the existing Ollama server (it keeps running).");
         }
 
-        CleanupAfterStop();
+        // Generation-qualified cleanup: a launch that installed while we were
+        // killing keeps its own freshly assigned job handle.
+        CleanupAfterStop(stoppedGeneration);
         _adoptedServer = false;
         LastError = null;
         SetState(ServerState.Stopped);
@@ -552,11 +635,14 @@ public sealed class EngineServerManager : IDisposable
         return null;
     }
 
-    private async Task MonitorUntilReadyAsync(EngineDescriptor descriptor, Process process, CancellationToken token)
+    private async Task MonitorUntilReadyAsync(EngineDescriptor descriptor, Process process, int generation, int port, CancellationToken token)
     {
         var deadline = DateTime.UtcNow.AddMinutes(30);
-        var healthUrl = $"http://127.0.0.1:{Port}{descriptor.HealthPath}";
+        var healthUrl = $"http://127.0.0.1:{port}{descriptor.HealthPath}";
         var lastTenth = -1;
+
+        bool IsStillCurrentLaunch() =>
+            ShouldApplyProcessUpdate(generation, Volatile.Read(ref _startGeneration), _stopRequested, ReferenceEquals(_process, process));
 
         while (!token.IsCancellationRequested)
         {
@@ -566,8 +652,9 @@ public sealed class EngineServerManager : IDisposable
                 {
                     // The Exited handler usually fails first; this covers the case where
                     // the process vanished without that event, so the state cannot sit at
-                    // Starting forever. (A user stop has already moved state off Starting.)
-                    if (State == ServerState.Starting)
+                    // Starting forever. A stale monitor must not fail a newer launch, so
+                    // prove this launch is still current first.
+                    if (State == ServerState.Starting && IsStillCurrentLaunch())
                     {
                         Fail($"{_displayName} exited before it became ready.");
                     }
@@ -589,10 +676,13 @@ public sealed class EngineServerManager : IDisposable
 
                 if (descriptor.IsReady((int)response.StatusCode, body))
                 {
+                    // A stale monitor must never mark a newer launch ready.
+                    if (!IsStillCurrentLaunch()) return;
+
                     LastError = null;
                     LoadPercent = null;
                     SetState(ServerState.Running);
-                    Log($"[app] Server is ready on http://127.0.0.1:{Port}");
+                    Log($"[app] Server is ready on http://127.0.0.1:{port}");
                     return;
                 }
 
@@ -601,7 +691,7 @@ public sealed class EngineServerManager : IDisposable
                     double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var percent))
                 {
                     var tenth = (int)(percent / 10);
-                    if (tenth > lastTenth)
+                    if (tenth > lastTenth && IsStillCurrentLaunch())
                     {
                         lastTenth = tenth;
                         LoadPercent = (int)percent;
@@ -621,17 +711,41 @@ public sealed class EngineServerManager : IDisposable
 
             if (DateTime.UtcNow > deadline)
             {
-                if (State == ServerState.Starting)
+                // The currency check, the stale-launch state failure and the
+                // kill request are one atomic step: under the handoff lock no
+                // StartAsync can install a newer launch between the check
+                // passing and the state change, so a stale callback can no
+                // longer fail a newer launch's state or overwrite its
+                // LastError. StateChanged/Log may fire while the lock is held;
+                // the section stays short and never awaits.
+                lock (_launchHandoffLock)
                 {
+                    if (State != ServerState.Starting || !IsStillCurrentLaunch())
+                    {
+                        // A newer launch (or a stop) owns the state now.
+                        return;
+                    }
+
                     Fail($"Timed out waiting for {_displayName} to become ready.");
                     try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+                }
 
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                    try { await process.WaitForExitAsync(cts.Token); } catch { }
-                    if (ReferenceEquals(_process, process))
+                // The wait for the kill stays outside the lock.
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try { await process.WaitForExitAsync(cts.Token); } catch { }
+
+                // A new launch may have started while we waited for the kill.
+                // The re-check, the final ownership cleanup and the
+                // generation-qualified job close are one atomic step again:
+                // this can only ever dispose this launch's own process and
+                // close this launch's own job — never a newer launch's.
+                lock (_launchHandoffLock)
+                {
+                    if (IsStillCurrentLaunch())
                     {
-                        try { _process.Dispose(); } catch { }
+                        try { _process?.Dispose(); } catch { }
                         _process = null;
+                        CloseJobHandleForLaunch(generation);
                     }
                 }
 
@@ -648,6 +762,20 @@ public sealed class EngineServerManager : IDisposable
             }
         }
     }
+
+    /// <summary>
+    /// True when a process callback (Exited handler, readiness monitor) still belongs
+    /// to the launch that created it: its captured generation is still current, no stop
+    /// has been requested since, and the process it captured is still the tracked one.
+    /// Stale callbacks from a replaced or stopped launch must not touch shared state —
+    /// a newer launch owns it now.
+    /// </summary>
+    internal static bool ShouldApplyProcessUpdate(
+        int callbackGeneration,
+        int currentGeneration,
+        bool stopRequested,
+        bool isCurrentProcess) =>
+        callbackGeneration == currentGeneration && !stopRequested && isCurrentProcess;
 
     private void Fail(string message)
     {
@@ -670,7 +798,7 @@ public sealed class EngineServerManager : IDisposable
     }
 
     // ---------------------------------------------------------------------
-    // Cleanup: job object (children die with us, even on a hard kill) + port sweep
+    // Cleanup: job object (children die with us, even on a hard kill)
     // ---------------------------------------------------------------------
 
     private const uint JobObjectLimitKillOnClose = 0x00002000;
@@ -723,115 +851,104 @@ public sealed class EngineServerManager : IDisposable
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr handle);
 
-    /// <summary>Puts the server in a kill-on-close job so it (and any children) cannot outlive this app.</summary>
-    private void AssignToJob(Process process)
+    /// <summary>
+    /// Puts the server in a kill-on-close job so it (and any children) cannot
+    /// outlive this app. The rotation runs under the handoff lock and is
+    /// generation-qualified: the obsolete handle is captured and both shared
+    /// fields cleared before the new job exists, so no concurrent cleanup can
+    /// pair the new handle with the old generation or double-close the
+    /// captured one — and the captured obsolete handle is closed outside the
+    /// lock, never a newer launch's handle.
+    /// </summary>
+    private void AssignToJob(Process process, int launchGeneration)
     {
+        var obsoleteHandle = IntPtr.Zero;
         try
         {
-            CloseJobHandle();
-            _jobHandle = CreateJobObject(IntPtr.Zero, null);
-            if (_jobHandle == IntPtr.Zero) return;
-
-            var limits = new ExtendedLimitInformation
+            lock (_launchHandoffLock)
             {
-                BasicLimitInformation = new BasicLimitInformation { LimitFlags = JobObjectLimitKillOnClose }
-            };
+                // Take the superseded launch's handle out of shared ownership
+                // first: from here on no cleanup path can close it again or
+                // see it paired with the new job.
+                obsoleteHandle = _jobHandle;
+                _jobHandle = IntPtr.Zero;
+                _jobHandleGeneration = 0;
 
-            // JobObjectExtendedLimitInformation = 9
-            if (!SetInformationJobObject(_jobHandle, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimitInformation>())) return;
+                var job = CreateJobObject(IntPtr.Zero, null);
+                if (job == IntPtr.Zero) return;
 
-            AssignProcessToJobObject(_jobHandle, process.Handle);
+                // Pair the handle with its owning launch's generation from the
+                // moment it exists, so every cleanup path can prove ownership.
+                _jobHandle = job;
+                _jobHandleGeneration = launchGeneration;
+
+                var limits = new ExtendedLimitInformation
+                {
+                    BasicLimitInformation = new BasicLimitInformation { LimitFlags = JobObjectLimitKillOnClose }
+                };
+
+                // JobObjectExtendedLimitInformation = 9
+                if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<ExtendedLimitInformation>())) return;
+
+                AssignProcessToJobObject(job, process.Handle);
+            }
         }
         catch
         {
             // Job assignment is best effort; tree-kill on stop still applies.
         }
-    }
-
-    private void CleanupAfterStop()
-    {
-        // An adopted Ollama server belongs to the user (e.g. the desktop app);
-        // never sweep its port, that would kill their server.
-        if (!_adoptedServer) KillPortListener(Port);
-        CloseJobHandle();
-    }
-
-    private void CloseJobHandle()
-    {
-        if (_jobHandle != IntPtr.Zero)
+        finally
         {
-            CloseHandle(_jobHandle);
-            _jobHandle = IntPtr.Zero;
+            // Close the captured obsolete handle after releasing the lock: it
+            // belongs to a superseded launch — never to the one just installed.
+            if (obsoleteHandle != IntPtr.Zero)
+            {
+                try { CloseHandle(obsoleteHandle); } catch { }
+            }
         }
+    }
+
+    private void CleanupAfterStop(int launchGeneration)
+    {
+        // Only what this manager launched and tracked is ever stopped: the caller
+        // has already killed the process tree, and closing our own kill-on-close
+        // job handle below takes any surviving children with it. Nothing sweeps by
+        // port, so an adopted Ollama server — or an engine the user started
+        // themselves on the same port — is never touched. The close is
+        // generation-qualified, so a launch that started while we were killing
+        // keeps its own freshly assigned job handle.
+        CloseJobHandleForLaunch(launchGeneration);
     }
 
     /// <summary>
-    /// After stopping, frees our port if a detached engine child is still holding it.
-    /// Only processes that look like a known engine are touched.
+    /// Closes the kill-on-close job handle only while it still belongs to the
+    /// given launch generation. The ownership check and the take-and-clear run
+    /// under the handoff lock — a concurrent rotation or cleanup can never
+    /// double-close the handle — and the taken handle is closed outside it.
+    /// A newer launch's job is never touched.
     /// </summary>
-    private static void KillPortListener(int port)
+    private void CloseJobHandleForLaunch(int launchGeneration)
     {
-        if (port <= 0) return;
-
-        try
+        IntPtr taken;
+        lock (_launchHandoffLock)
         {
-            using var netstat = new Process
+            if (_jobHandleGeneration == launchGeneration && _jobHandle != IntPtr.Zero)
             {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = "netstat.exe",
-                    Arguments = "-ano -p TCP",
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    CreateNoWindow = true
-                }
-            };
-
-            netstat.Start();
-            var output = netstat.StandardOutput.ReadToEnd();
-            netstat.WaitForExit(5000);
-
-            foreach (var line in output.Split('\n'))
+                // Atomically take the handle out of shared ownership.
+                taken = _jobHandle;
+                _jobHandle = IntPtr.Zero;
+                _jobHandleGeneration = 0;
+            }
+            else
             {
-                if (!line.Contains($":{port} ", StringComparison.Ordinal) ||
-                    !line.Contains("LISTENING", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length == 0 || !int.TryParse(parts[^1], out var pid)) continue;
-
-                try
-                {
-                    using var owner = Process.GetProcessById(pid);
-                    var name = owner.ProcessName;
-                    var modulePath = "";
-                    try { modulePath = owner.MainModule?.FileName ?? ""; } catch { }
-
-                    var looksOurs =
-                        name.Contains("basalt", StringComparison.OrdinalIgnoreCase) ||
-                        name.Contains("llama", StringComparison.OrdinalIgnoreCase) ||
-                        name.Contains("ollama", StringComparison.OrdinalIgnoreCase) ||
-                        modulePath.Contains("basalt", StringComparison.OrdinalIgnoreCase) ||
-                        modulePath.Contains("llama", StringComparison.OrdinalIgnoreCase) ||
-                        modulePath.Contains("ollama", StringComparison.OrdinalIgnoreCase);
-
-                    if (looksOurs)
-                    {
-                        owner.Kill(entireProcessTree: true);
-                    }
-                }
-                catch
-                {
-                    // Process already gone or inaccessible.
-                }
+                // Not this launch's job: a newer launch installed its own, or
+                // nothing is tracked. Never close what another launch owns.
+                return;
             }
         }
-        catch
-        {
-            // Best effort cleanup only.
-        }
+
+        // The handle is exclusively ours now; close it outside the lock.
+        CloseHandle(taken);
     }
 
     public void Dispose()
@@ -839,14 +956,26 @@ public sealed class EngineServerManager : IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        // Same rule as StopAsync: no callback of the killed process may touch
+        // state afterwards, so invalidate before killing. The captured
+        // generation is the only one whose job handle this dispose may close,
+        // and the atomic bump means the capture can never be lost or shared
+        // with a concurrent stop.
+        var stoppedGeneration = Interlocked.Increment(ref _startGeneration) - 1;
         _stopRequested = true;
         KillSetupProcess();
         _monitorCts?.Cancel();
         _monitorCts?.Dispose();
         _monitorCts = null;
 
-        var process = _process;
-        _process = null;
+        // Same atomic ownership take as StopAsync; the kill and the wait stay
+        // outside the lock.
+        Process? process;
+        lock (_launchHandoffLock)
+        {
+            process = _process;
+            _process = null;
+        }
 
         if (process is not null)
         {
@@ -868,7 +997,9 @@ public sealed class EngineServerManager : IDisposable
             }
         }
 
-        CleanupAfterStop();
+        // Generation-qualified cleanup: a launch that installed while we were
+        // shutting down keeps its own freshly assigned job handle.
+        CleanupAfterStop(stoppedGeneration);
         _healthClient.Dispose();
     }
 }

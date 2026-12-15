@@ -50,6 +50,9 @@ public static class EngineCatalog
     /// <summary>Ollama's default listen port (where the Ollama desktop app's server runs).</summary>
     public const int DefaultOllamaPort = 11434;
 
+    /// <summary>Process-lifetime client for Ollama /api/tags probes (reuses connections across refreshes).</summary>
+    private static readonly HttpClient OllamaHttp = new() { Timeout = TimeSpan.FromMilliseconds(1500) };
+
     private static readonly EngineDescriptor BasaltDescriptor = new()
     {
         Kind = EngineKind.Basalt,
@@ -206,7 +209,18 @@ public static class EngineCatalog
         void Consider(EngineKind kind, string? currentPath, Action<string> assign)
         {
             var descriptor = Get(kind);
-            var exe = descriptor.FindExecutable(settings);
+            string? exe;
+            try
+            {
+                exe = descriptor.FindExecutable(settings);
+            }
+            catch
+            {
+                // A malformed persisted path for one engine must not prevent
+                // detection of the other engines.
+                return;
+            }
+
             if (exe is null) return;
 
             found.Add(kind);
@@ -234,10 +248,17 @@ public static class EngineCatalog
         int preferredPort,
         CancellationToken ct = default)
     {
-        var fromServer = await ListOllamaModelsFromServerAsync(preferredPort, ct)
-            ?? (preferredPort == DefaultOllamaPort ? null : await ListOllamaModelsFromServerAsync(DefaultOllamaPort, ct));
+        ct.ThrowIfCancellationRequested();
+
+        var fromServer = await ListOllamaModelsFromServerAsync(preferredPort, ct);
+        if (fromServer is null && preferredPort != DefaultOllamaPort)
+        {
+            ct.ThrowIfCancellationRequested();
+            fromServer = await ListOllamaModelsFromServerAsync(DefaultOllamaPort, ct);
+        }
         if (fromServer is not null) return fromServer;
 
+        ct.ThrowIfCancellationRequested();
         return exePath is null
             ? new List<(string Name, string Size)>()
             : await ListOllamaModelsFromCliAsync(exePath, ct);
@@ -248,41 +269,49 @@ public static class EngineCatalog
     {
         try
         {
-            using var client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(1500) };
-            var json = await client.GetStringAsync($"http://127.0.0.1:{port}/api/tags", ct);
-
-            using var document = JsonDocument.Parse(json);
-            if (!document.RootElement.TryGetProperty("models", out var models) ||
-                models.ValueKind != JsonValueKind.Array)
-            {
-                return null;
-            }
-
-            var results = new List<(string Name, string Size)>();
-            foreach (var model in models.EnumerateArray())
-            {
-                var name = model.TryGetProperty("name", out var nameElement) &&
-                           nameElement.ValueKind == JsonValueKind.String
-                    ? nameElement.GetString()
-                    : null;
-                if (string.IsNullOrWhiteSpace(name)) continue;
-
-                var size = "";
-                if (model.TryGetProperty("size", out var sizeElement) &&
-                    sizeElement.TryGetInt64(out var bytes) && bytes > 0)
-                {
-                    size = FormatBytes(bytes);
-                }
-
-                results.Add((name, size));
-            }
-
-            return results;
+            var json = await OllamaHttp.GetStringAsync($"http://127.0.0.1:{port}/api/tags", ct);
+            return ParseOllamaTagsJson(json);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {
             return null;
         }
+    }
+
+    /// <summary>Parses an Ollama /api/tags response body, or returns null when it has no "models" array.</summary>
+    internal static List<(string Name, string Size)>? ParseOllamaTagsJson(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        if (!document.RootElement.TryGetProperty("models", out var models) ||
+            models.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var results = new List<(string Name, string Size)>();
+        foreach (var model in models.EnumerateArray())
+        {
+            var name = model.TryGetProperty("name", out var nameElement) &&
+                       nameElement.ValueKind == JsonValueKind.String
+                ? nameElement.GetString()
+                : null;
+            if (string.IsNullOrWhiteSpace(name)) continue;
+
+            var size = "";
+            if (model.TryGetProperty("size", out var sizeElement) &&
+                sizeElement.TryGetInt64(out var bytes) && bytes > 0)
+            {
+                size = FormatBytes(bytes);
+            }
+
+            results.Add((name, size));
+        }
+
+        return results;
     }
 
     /// <summary>
@@ -341,6 +370,7 @@ public static class EngineCatalog
 
     private static async Task<List<(string Name, string Size)>> ListOllamaModelsFromCliAsync(string exePath, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         var results = new List<(string, string)>();
 
         try
@@ -367,6 +397,11 @@ public static class EngineCatalog
             {
                 await process.WaitForExitAsync(cts.Token);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                throw;
+            }
             catch (OperationCanceledException)
             {
                 try { process.Kill(entireProcessTree: true); } catch { }
@@ -392,6 +427,10 @@ public static class EngineCatalog
 
                 results.Add((parts[0], size));
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {

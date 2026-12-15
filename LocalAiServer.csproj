@@ -21,7 +21,9 @@
   </PropertyGroup>
 
   <!--
-    Release builds publish a single self-contained exe into bin\Release.
+    Release builds publish a single framework-dependent exe into bin\Release
+    (SelfContained=false, so the .NET 10 Desktop Runtime must be installed,
+    as the README states). Intermediate build output goes to bin\Release\_build.
     Debug builds keep the normal bin\Debug\net10.0-windows layout.
   -->
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
@@ -43,6 +45,15 @@
     <PackageReference Include="System.Speech" Version="10.0.0" />
   </ItemGroup>
 
+  <!--
+    LocalAiServer.Tests lives in a subfolder of this project, so the SDK's default Compile
+    glob would pull its sources (and its generated obj files) into the app build. Keep the
+    test sources compiled only by the test project.
+  -->
+  <ItemGroup>
+    <Compile Remove="LocalAiServer.Tests\**\*.cs" />
+  </ItemGroup>
+
   <!-- Runs the single-file publish after a successful Release build. The published exe is NOT started automatically. -->
   <Target Name="PublishSingleExeAfterBuild"
           AfterTargets="Build"
@@ -53,38 +64,53 @@
   </Target>
 
   <!--
-    Clean empties bin\$(Configuration), including the untracked
-    LocalAiServer.json that lives next to the exe.
+    Clean deletes build output only, in every configuration. User data under
+    bin\$(Configuration) survives:
 
-    Release: everything inside bin\Release is deleted, the published exe,
-    the _build output, and the runtime folders (AiModels, Resources) with
-    their contents, and bin\Release is recreated empty. So keep any model
-    or reference files that must survive a Release clean out of bin\Release
-    (e.g. in a custom folder elsewhere).
+      - the runtime folders AiModels (the user's model files) and Resources
+        (their reference documents) with all their contents, wherever they
+        sit: at the configuration root (next to the published Release exe),
+        in the TFM subfolder (the Debug exe), or under _build (the
+        intermediate Release output);
+      - LocalAiServer.json (settings, with the DPAPI-encrypted API keys)
+        plus its LocalAiServer.json.tmp/.bak save siblings, plus
+        LocalAiServer.log and startup-error.log, at the same three levels.
 
-    Debug: the runtime folders (AiModels, Resources, in the tfm subfolder
-    in Debug, or under _build) are EXCLUDED from the file deletion: AiModels
-    can hold the user's actual Basalt install and model files and Resources
-    their reference documents, which a Debug clean must never delete. The
-    folders themselves (and the tfm/_build shells) are removed only when no
-    runtime files remain anywhere, i.e. when the runtime folders are empty.
+    Everything else under bin\$(Configuration) — the published exe, the
+    _build output and any other build artifact — is deleted file by file.
+    The runtime folders and the TFM/_build shells are removed afterwards
+    only when nothing remains inside them (the lists below are re-globbed
+    after the delete, so a folder is dropped only once it is provably
+    empty). bin\$(Configuration) itself is never removed.
   -->
   <Target Name="CleanConfigurationOutput" AfterTargets="Clean">
-    <!-- Release: remove the whole configuration folder, then recreate it empty. -->
-    <RemoveDir Directories="$(MSBuildProjectDirectory)\bin\$(Configuration)"
-               Condition="'$(Configuration)' == 'Release' and Exists('$(MSBuildProjectDirectory)\bin\$(Configuration)')" />
-    <MakeDir Directories="$(MSBuildProjectDirectory)\bin\$(Configuration)"
-             Condition="'$(Configuration)' == 'Release'" />
-
-    <ItemGroup Condition="'$(Configuration)' != 'Release'">
-      <_RuntimeFolderFiles Include="$(MSBuildProjectDirectory)\bin\$(Configuration)\AiModels\**\*.*;$(MSBuildProjectDirectory)\bin\$(Configuration)\Resources\**\*.*;$(MSBuildProjectDirectory)\bin\$(Configuration)\$(TargetFramework)\AiModels\**\*.*;$(MSBuildProjectDirectory)\bin\$(Configuration)\$(TargetFramework)\Resources\**\*.*;$(MSBuildProjectDirectory)\bin\$(Configuration)\_build\AiModels\**\*.*;$(MSBuildProjectDirectory)\bin\$(Configuration)\_build\Resources\**\*.*" />
-      <_ConfigurationOutput Include="$(MSBuildProjectDirectory)\bin\$(Configuration)\**\*.*"
-                            Exclude="@(_RuntimeFolderFiles)" />
+    <PropertyGroup>
+      <_CleanRoot>$(MSBuildProjectDirectory)\bin\$(Configuration)</_CleanRoot>
+    </PropertyGroup>
+    <ItemGroup>
+      <!-- Runtime folders that must survive Clean. -->
+      <_RuntimeFolderFiles Include="$(_CleanRoot)\AiModels\**\*;$(_CleanRoot)\Resources\**\*;$(_CleanRoot)\$(TargetFramework)\AiModels\**\*;$(_CleanRoot)\$(TargetFramework)\Resources\**\*;$(_CleanRoot)\_build\AiModels\**\*;$(_CleanRoot)\_build\Resources\**\*" />
+      <!-- Settings and log files that must survive Clean. -->
+      <_RuntimeDataFiles Include="$(_CleanRoot)\LocalAiServer.json;$(_CleanRoot)\LocalAiServer.json.tmp;$(_CleanRoot)\LocalAiServer.json.bak;$(_CleanRoot)\LocalAiServer.log;$(_CleanRoot)\startup-error.log;$(_CleanRoot)\$(TargetFramework)\LocalAiServer.json;$(_CleanRoot)\$(TargetFramework)\LocalAiServer.json.tmp;$(_CleanRoot)\$(TargetFramework)\LocalAiServer.json.bak;$(_CleanRoot)\$(TargetFramework)\LocalAiServer.log;$(_CleanRoot)\$(TargetFramework)\startup-error.log;$(_CleanRoot)\_build\LocalAiServer.json;$(_CleanRoot)\_build\LocalAiServer.json.tmp;$(_CleanRoot)\_build\LocalAiServer.json.bak;$(_CleanRoot)\_build\LocalAiServer.log;$(_CleanRoot)\_build\startup-error.log" />
+      <!-- Build artifacts only: the whole configuration tree minus the preserved files above. -->
+      <_ConfigurationOutput Include="$(_CleanRoot)\**\*"
+                            Exclude="@(_RuntimeFolderFiles);@(_RuntimeDataFiles)" />
     </ItemGroup>
-    <Delete Files="@(_ConfigurationOutput)"
-            Condition="'$(Configuration)' != 'Release'" />
-    <RemoveDir Directories="$(MSBuildProjectDirectory)\bin\$(Configuration)\AiModels;$(MSBuildProjectDirectory)\bin\$(Configuration)\Resources;$(MSBuildProjectDirectory)\bin\$(Configuration)\$(TargetFramework);$(MSBuildProjectDirectory)\bin\$(Configuration)\_build"
-               Condition="'$(Configuration)' != 'Release' and '@(_RuntimeFolderFiles)' == ''" />
+    <!-- File-based delete for every configuration; bin\$(Configuration) itself is never RemoveDir'd. -->
+    <Delete Files="@(_ConfigurationOutput)" />
+
+    <!-- Re-glob after the delete: whatever still exists must survive, so a folder is removed only when empty. -->
+    <ItemGroup>
+      <_RootRuntimeFolderRemainder Include="$(_CleanRoot)\AiModels\**\*;$(_CleanRoot)\Resources\**\*" />
+      <_TfmRemainder Include="$(_CleanRoot)\$(TargetFramework)\**\*" />
+      <_BuildRemainder Include="$(_CleanRoot)\_build\**\*" />
+    </ItemGroup>
+    <RemoveDir Directories="$(_CleanRoot)\AiModels;$(_CleanRoot)\Resources"
+               Condition="'@(_RootRuntimeFolderRemainder)' == ''" />
+    <RemoveDir Directories="$(_CleanRoot)\$(TargetFramework)"
+               Condition="'@(_TfmRemainder)' == ''" />
+    <RemoveDir Directories="$(_CleanRoot)\_build"
+               Condition="'@(_BuildRemainder)' == ''" />
   </Target>
 
 </Project>
