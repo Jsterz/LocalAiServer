@@ -5,8 +5,6 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
-using System.Net;
-using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -195,31 +193,28 @@ public static partial class PcTools
             var dir = pending.Pop();
             visited++;
 
-            string[] files;
-            string[] subdirs;
             try
             {
-                files = Directory.GetFiles(dir);
-                subdirs = Directory.GetDirectories(dir);
+                foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+                {
+                    if (entry is FileInfo)
+                    {
+                        if (matcher.IsMatch(entry.Name))
+                        {
+                            results.Add(Path.Combine(dir, entry.Name));
+                            if (results.Count >= MaxFindResults) break;
+                        }
+                    }
+                    else if (entry is DirectoryInfo)
+                    {
+                        if (SkippedFolders.Contains(entry.Name)) continue;
+                        pending.Push(Path.Combine(dir, entry.Name));
+                    }
+                }
             }
             catch
             {
                 continue;
-            }
-
-            foreach (var file in files)
-            {
-                if (matcher.IsMatch(Path.GetFileName(file)))
-                {
-                    results.Add(file);
-                    if (results.Count >= MaxFindResults) break;
-                }
-            }
-
-            foreach (var subdir in subdirs)
-            {
-                if (SkippedFolders.Contains(Path.GetFileName(subdir))) continue;
-                pending.Push(subdir);
             }
         }
 
@@ -355,13 +350,11 @@ public static partial class PcTools
                 return "Error: only http/https URLs can be downloaded.";
             }
 
-            if (WebTools.IsPrivateOrLoopback(uri))
-            {
-                return "Error: downloading from local/private addresses is not allowed.";
-            }
-
+            // SendPublicAsync validates the host - and every redirect target - against
+            // private addresses before any request is sent; validation failures throw
+            // InvalidOperationException, handled by the catch below.
             long total = 0;
-            using (var response = await WebTools.Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
+            using (var response = await WebTools.SendPublicAsync(uri, cancellationToken))
             {
                 response.EnsureSuccessStatusCode();
                 await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);

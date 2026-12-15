@@ -48,7 +48,9 @@ public sealed class EngineServerManager : IDisposable
     private int _startGeneration;
     private CancellationTokenSource? _monitorCts;
     private bool _disposed;
-    private bool _adoptedServer;
+    // Volatile: browser/status callers read it off the UI thread through
+    // EffectiveContextTokens while a launch on the UI thread may flip it.
+    private volatile bool _adoptedServer;
     private IntPtr _jobHandle = IntPtr.Zero;
     // Generation of the launch that owns _jobHandle (0 = no job assigned).
     private int _jobHandleGeneration;
@@ -589,6 +591,31 @@ public sealed class EngineServerManager : IDisposable
     {
         await StopAsync();
         await StartAsync(settings, modelPath);
+    }
+
+    /// <summary>
+    /// Context tokens the engine will actually honor for prompt budgeting, per the
+    /// launch this manager owns: Remote mode uses the configured profile size; Basalt/
+    /// llama.cpp and a standalone Ollama serve are launched with the configured context
+    /// (see EngineCatalog), but an adopted Ollama server keeps its own 4096 default and
+    /// the OpenAI endpoint ignores num_ctx — budget prompts for that so nothing is
+    /// truncated away.
+    /// </summary>
+    public int EffectiveContextTokens(AppSettings settings) =>
+        ResolveEffectiveContextTokens(settings, _adoptedServer);
+
+    /// <summary>
+    /// Pure budgeting rule shared by desktop and browser chat: Remote → the configured
+    /// profile size; an adopted Ollama server → its own 4096 default, clamped by the
+    /// configured size; every other case (Basalt, llama.cpp, standalone Ollama) → the
+    /// configured size the engine was launched with.
+    /// </summary>
+    internal static int ResolveEffectiveContextTokens(AppSettings settings, bool adoptedServer)
+    {
+        if (settings.IsRemoteMode) return settings.ContextSize;
+        return settings.EngineKindValue == EngineKind.Ollama && adoptedServer
+            ? Math.Min(settings.ContextSize, 4096)
+            : settings.ContextSize;
     }
 
     /// <summary>Returns <paramref name="port"/> when an Ollama server answers /api/tags there, else null.</summary>

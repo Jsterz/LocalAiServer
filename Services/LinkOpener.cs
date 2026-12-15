@@ -26,6 +26,7 @@ public enum LinkKind
 public static class LinkOpener
 {
     private const long MaxImageBytes = 25 * 1024 * 1024;
+    private const long MaxDownloadBytes = 500L * 1024 * 1024;
 
     private static readonly HashSet<string> ImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -101,18 +102,77 @@ public static class LinkOpener
     /// <summary>Downloads <paramref name="url"/> into the user's Downloads folder (suffixing on clashes).</summary>
     public static async Task<string> DownloadAsync(string url, CancellationToken cancellationToken = default)
     {
-        if (!IsHttpUrl(url)) throw new InvalidOperationException("Only http/https links can be downloaded.");
-
         var downloads = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-        Directory.CreateDirectory(downloads);
-        var destination = UniquePath(downloads, FileNameFromUrl(url));
+        return await DownloadAsync(url, Http, downloads, MaxDownloadBytes, cancellationToken);
+    }
 
-        using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+    /// <summary>
+    /// Downloads <paramref name="url"/> into <paramref name="downloadsFolder"/> with a byte cap.
+    /// A failed, cancelled, timed out, or oversized download removes only the partial file it created.
+    /// </summary>
+    internal static async Task<string> DownloadAsync(
+        string url,
+        HttpClient client,
+        string downloadsFolder,
+        long maxDownloadBytes,
+        CancellationToken cancellationToken)
+    {
+        if (!IsHttpUrl(url)) throw new InvalidOperationException("Only http/https links can be downloaded.");
+
+        Directory.CreateDirectory(downloadsFolder);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(5));
+        var token = timeout.Token;
+
+        using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, token);
         response.EnsureSuccessStatusCode();
-        await using var file = File.Create(destination);
-        await response.Content.CopyToAsync(file, cancellationToken);
-        return destination;
+        if (response.Content.Headers.ContentLength is long declaredLength && declaredLength > maxDownloadBytes)
+        {
+            throw new InvalidOperationException("The file is too large to download.");
+        }
+
+        FileStream? file = null;
+        string? createdPath = null;
+        try
+        {
+            file = CreateUniqueFile(downloadsFolder, FileNameFromUrl(url));
+            createdPath = file.Name;
+            await using var stream = await response.Content.ReadAsStreamAsync(token);
+            var buffer = new byte[81920];
+            long total = 0;
+            int read;
+            while ((read = await stream.ReadAsync(buffer.AsMemory(), token)) > 0)
+            {
+                total += read;
+                if (total > maxDownloadBytes)
+                {
+                    throw new InvalidOperationException("The file is too large to download.");
+                }
+
+                await file.WriteAsync(buffer.AsMemory(0, read), token);
+            }
+
+            await file.DisposeAsync();
+            file = null;
+            return createdPath;
+        }
+        catch
+        {
+            if (file is not null)
+            {
+                try { await file.DisposeAsync(); }
+                catch { }
+            }
+
+            if (createdPath is not null)
+            {
+                try { File.Delete(createdPath); }
+                catch { }
+            }
+
+            throw;
+        }
     }
 
     /// <summary>Fetches an image URL and decodes it for the expanded viewer.</summary>
@@ -147,17 +207,24 @@ public static class LinkOpener
         return ChatController.LoadBitmap(collected.ToArray());
     }
 
-    private static string UniquePath(string folder, string fileName)
+    private static FileStream CreateUniqueFile(string folder, string fileName)
     {
-        var candidate = Path.Combine(folder, fileName);
-        if (!File.Exists(candidate)) return candidate;
-
         var name = Path.GetFileNameWithoutExtension(fileName);
         var extension = Path.GetExtension(fileName);
-        for (var i = 1; ; i++)
+        for (var suffix = 0; ; suffix++)
         {
-            candidate = Path.Combine(folder, $"{name} ({i}){extension}");
-            if (!File.Exists(candidate)) return candidate;
+            var candidate = suffix == 0
+                ? Path.Combine(folder, fileName)
+                : Path.Combine(folder, $"{name} ({suffix}){extension}");
+            try
+            {
+                return new FileStream(
+                    candidate, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+            }
+            catch (IOException) when (File.Exists(candidate))
+            {
+                // Another file took this name; try the next numeric suffix.
+            }
         }
     }
 }

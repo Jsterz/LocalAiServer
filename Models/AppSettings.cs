@@ -96,6 +96,15 @@ public sealed class AppSettings
     /// 0 = no limit; when set, the minimum is 5 seconds.
     /// </summary>
     public int AgentTaskTimeLimitSeconds { get; set; } = 60;
+
+    /// <summary>
+    /// Maximum number of chat messages kept in the transcript before the oldest
+    /// ones are dropped (oldest first; the newest two entries are always kept).
+    /// 20-500; values outside that range fall back to 120 (the default, which
+    /// matches the previous fixed cap). JSON-only advanced option (no Settings
+    /// control), applied when the next message is added.
+    /// </summary>
+    public int ChatHistoryMessageLimit { get; set; } = 120;
     /// <summary>Stock system prompt when Online mode is on.</summary>
     public const string DefaultSystemPromptOnline = """
         You are a concise, accurate AI assistant running on the user's Windows PC with live web search.
@@ -168,6 +177,14 @@ public sealed class AppSettings
 
     /// <summary>Serve the browser page over HTTPS with a runtime-generated self-signed certificate (browsers warn once). Off by default.</summary>
     public bool WebChatUseHttps { get; set; }
+
+    /// <summary>
+    /// Serve the browser chat on this PC only (http://127.0.0.1:&lt;see cref="WebChatPort"/&gt;)
+    /// instead of the whole LAN: the listener binds the loopback address, so other devices
+    /// on the network cannot connect. Off by default - existing LAN behavior and previously
+    /// saved settings files are unchanged.
+    /// </summary>
+    public bool WebChatLoopbackOnly { get; set; }
 
     /// <summary>
     /// Let LAN browser chat use the read-only PC tools (system_info, file listing/search/reading,

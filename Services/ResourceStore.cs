@@ -15,7 +15,9 @@ namespace LocalAiServer.Services;
 /// <summary>
 /// Reference material from the user's Resources folder (manuals, notes, documents).
 /// Only file metadata (path, size, timestamp) is indexed; contents are read one file
-/// at a time on demand so the folder is never preloaded into memory. The model is
+/// at a time on demand so the folder is never preloaded into memory. At most four
+/// recent extractions are kept in a bounded cache (<see cref="ExtractTextCachedAsync"/>)
+/// so one conversation parses each file once. The model is
 /// steered to check this material first: a short index notice and the best matching
 /// excerpt are injected into each chat request (<see cref="BuildPromptContextAsync"/>),
 /// and the search/read tools (<see cref="SearchAsync"/>/<see cref="ReadAsync"/>) let it
@@ -71,8 +73,33 @@ public sealed class ResourceStore
     // never see a folder paired with another snapshot's documents/signature.
     private sealed record StoreSnapshot(IReadOnlyList<ResourceDocument> Documents, string? Folder, string? Signature);
 
+    /// <summary>
+    /// One metadata scan of a folder: the indexed documents, the signature describing that
+    /// same eligible set, and how many entries were unsupported or oversize. Shared by the
+    /// reload and change-check paths so both always agree.
+    /// </summary>
+    private sealed record ResourceScan(IReadOnlyList<ResourceDocument> Documents, string Signature, int Skipped);
+
+    /// <summary>
+    /// Extraction cache key: a document's indexed identity (relative path, size, modified
+    /// ticks) plus the folder it was indexed from, so changed metadata misses and different
+    /// folders or documents never share an entry.
+    /// </summary>
+    private sealed record ExtractionCacheKey(string Folder, string RelativePath, long SizeBytes, long ModifiedUtcTicks);
+
+    /// <summary>One extraction cache entry: the full extraction stored under its key.</summary>
+    private sealed record CachedExtraction(ExtractionCacheKey Key, ExtractedText Extraction);
+
     private volatile StoreSnapshot _snapshot = new([], null, null);
     private readonly SemaphoreSlim _reloadGate = new(1, 1);
+
+    // The four-entry LRU over full extractions (see ExtractTextCachedAsync): lookup and
+    // insertion are atomic and bounded; the lock is never held during file I/O.
+    private const int MaxCachedExtractions = 4;
+    private readonly object _cacheLock = new();
+    private readonly Dictionary<ExtractionCacheKey, LinkedListNode<CachedExtraction>> _cacheIndex = new();
+    private readonly LinkedList<CachedExtraction> _cacheLru = new();
+    private int _extractionCount;
 
     public bool IsLoadedFor(string? folder)
     {
@@ -82,6 +109,12 @@ public sealed class ResourceStore
     }
 
     public IReadOnlyList<ResourceDocument> Documents => _snapshot.Documents;
+
+    /// <summary>
+    /// Actual extractions performed since construction, never counting cache hits:
+    /// diagnostics and test assertions for the extraction cache.
+    /// </summary>
+    internal int ExtractionCount => _extractionCount;
 
     /// <summary>
     /// Indexes file metadata (path, size, timestamp) under <paramref name="folder"/>. File
@@ -95,90 +128,15 @@ public sealed class ResourceStore
         await _reloadGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var documents = new List<ResourceDocument>();
-            var skipped = 0;
-            long totalBytes = 0;
-            var signature = new StringBuilder();
+            // One metadata scan (shared with the change check) produces the documents
+            // and the signature from the same eligible set.
+            var scan = ScanFolder(folder);
 
-            // A missing folder is NOT created here (no default folders on startup or
-            // server start): it simply yields no documents, reported below.
-            try
-            {
-                if (Directory.Exists(folder))
-                {
-                    var files = Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
-                        .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
-                        .Take(MaxFiles)
-                        .ToList();
-
-                    foreach (var file in files)
-                    {
-                        try
-                        {
-                            // Stat only: no contents are opened or read here.
-                            var info = new FileInfo(file);
-                            var length = info.Length;
-                            var modifiedTicks = info.LastWriteTimeUtc.Ticks;
-                            var relative = Path.GetRelativePath(folder, file).Replace('\\', '/');
-
-                            // Build the signature from the same stat: a file that vanished or
-                            // became unreadable is skipped (caught below) instead of aborting
-                            // the whole reload, so one deletion cannot empty the index.
-                            if (signature.Length > 0) signature.Append(';');
-                            signature.Append(relative).Append('|').Append(length).Append('|').Append(modifiedTicks);
-
-                            if (length > MaxFileBytes)
-                            {
-                                skipped++;
-                                continue;
-                            }
-
-                            var extension = Path.GetExtension(file);
-                            var supported = extension.ToLowerInvariant() switch
-                            {
-                                ".pdf" or ".docx" or ".xlsx" or ".pptx" or ".html" or ".htm" => true,
-                                _ => TextExtensions.Contains(extension)
-                            };
-                            if (!supported)
-                            {
-                                skipped++;
-                                continue;
-                            }
-
-                            documents.Add(new ResourceDocument(relative, length, modifiedTicks));
-                            totalBytes += length;
-                        }
-                        catch (Exception ex)
-                        {
-                            // Keep the signature format aligned with ComputeSignature: a file that
-                            // cannot be stat'ed contributes the same stable "?" marker there.
-                            if (signature.Length > 0) signature.Append(';');
-                            signature.Append('?');
-
-                            skipped++;
-                            log?.Invoke($"[app] Resources: skipped {Path.GetFileName(file)}: {ex.Message}");
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                // Enumeration itself failed: publish the same empty signature ComputeSignature
-                // reports, so EnsureLoadedAsync does not loop on a random sentinel value.
-                signature.Clear();
-                log?.Invoke($"[app] Resources reload failed: {ex.Message}");
-            }
-
-            // Whatever was collected is published in one assignment.
-            _snapshot = new StoreSnapshot(documents, folder, signature.ToString());
-
-            var totalMb = totalBytes / (1024.0 * 1024.0);
-            log?.Invoke(documents.Count == 0
-                ? Directory.Exists(folder)
-                    ? $"[app] Resources: no readable reference files in {folder} (drop manuals/notes there; txt, md, pdf, docx supported)."
-                    : $"[app] Resources: folder {folder} does not exist (create it and drop manuals/notes there if wanted; txt, md, pdf, docx supported)."
-                : $"[app] Resources: indexed {documents.Count} file(s) from {folder} ({totalMb:0.0} MB total, read on demand" +
-                  (skipped > 0 ? $", {skipped} skipped" : "") + "). The model checks this folder first.");
+            // Whatever was collected is published in one assignment, and the extraction
+            // cache is emptied with it: cached text belongs to the snapshot it was read under.
+            _snapshot = new StoreSnapshot(scan.Documents, folder, scan.Signature);
+            ClearExtractionCache();
+            LogScanResult(scan, folder, log);
         }
         finally
         {
@@ -190,63 +148,179 @@ public sealed class ResourceStore
     /// Reloads only when the folder changed or its contents changed (file added,
     /// removed or modified), so emptying the folder takes effect on the next
     /// message without a server restart, falling back to generic knowledge. The
-    /// signature is computed off the caller thread (it enumerates the folder).
+    /// folder is scanned once, off the caller thread; that scan both decides
+    /// whether anything changed and supplies the data to publish.
     /// </summary>
     public async Task EnsureLoadedAsync(string folder, Action<string>? log = null)
     {
-        var signature = await Task.Run(() => ComputeSignature(folder)).ConfigureAwait(false);
-        var snapshot = _snapshot;
-        if (!string.Equals(snapshot.Folder, folder, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(snapshot.Signature, signature, StringComparison.Ordinal))
+        // Capture the snapshot this call compares against, then scan once off the
+        // caller thread: an unchanged folder keeps the published documents (and never
+        // touches the gate), and a changed folder is enumerated only this once.
+        var captured = _snapshot;
+        var scan = await Task.Run(() => ScanFolder(folder)).ConfigureAwait(false);
+
+        if (string.Equals(captured.Folder, folder, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(captured.Signature, scan.Signature, StringComparison.Ordinal))
         {
-            await ReloadAsync(folder, log).ConfigureAwait(false);
+            return;
+        }
+
+        // The folder or its contents changed: take the gate only now, and publish under it.
+        await _reloadGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (ReferenceEquals(_snapshot, captured))
+            {
+                // Nothing else published while we scanned: the precomputed scan is still
+                // the freshest view of the folder, so publish it without a second scan.
+                _snapshot = new StoreSnapshot(scan.Documents, folder, scan.Signature);
+                ClearExtractionCache();
+                LogScanResult(scan, folder, log);
+                return;
+            }
+
+            if (string.Equals(_snapshot.Folder, folder, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(_snapshot.Signature, scan.Signature, StringComparison.Ordinal))
+            {
+                // Another reload already published this exact state; nothing left to do.
+                return;
+            }
+
+            // Another reload published something newer: discard the stale scan and rescan
+            // under the gate, so a stale scan can never overwrite a newer snapshot.
+            var fresh = ScanFolder(folder);
+            _snapshot = new StoreSnapshot(fresh.Documents, folder, fresh.Signature);
+            ClearExtractionCache();
+            LogScanResult(fresh, folder, log);
+        }
+        finally
+        {
+            _reloadGate.Release();
         }
     }
 
-    private static string ComputeSignature(string folder)
+    /// <summary>
+    /// One metadata scan of <paramref name="folder"/>: the first <see cref="MaxFiles"/>
+    /// eligible documents (supported extension, at most <see cref="MaxFileBytes"/> bytes),
+    /// deterministically ordered by relative path, plus the signature describing that same
+    /// eligible set. Unsupported and oversize entries count as skipped and can never
+    /// consume the document cap, so they cannot hide later valid documents. Missing
+    /// folders and failed enumerations yield the same empty scan.
+    /// </summary>
+    private static ResourceScan ScanFolder(string folder)
     {
-        // Enumerate first so a failure here yields "" instead of a half-written signature.
-        List<string> files;
+        var documents = new List<ResourceDocument>();
+        var signature = new StringBuilder();
+        var skipped = 0;
+
+        // A missing folder is NOT created here (no default folders on startup or server
+        // start): it simply yields no documents, reported by the caller's summary log.
+        if (!Directory.Exists(folder))
+        {
+            return new ResourceScan(documents, signature.ToString(), skipped);
+        }
+
+        List<(string Relative, string FullPath)> entries;
         try
         {
-            if (!Directory.Exists(folder)) return "";
-            files = Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
-                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
-                .Take(MaxFiles)
-                .ToList();
+            // Enumerate the whole folder first so a failure here yields the same empty
+            // result as a missing folder instead of a half-written signature.
+            var paths = Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).ToList();
+            entries = new List<(string Relative, string FullPath)>(paths.Count);
+            foreach (var path in paths)
+            {
+                try
+                {
+                    entries.Add((Path.GetRelativePath(folder, path).Replace('\\', '/'), path));
+                }
+                catch
+                {
+                    // A name that cannot be relativized keeps the signature's stable
+                    // "?" marker instead of aborting the whole scan.
+                    if (signature.Length > 0) signature.Append(';');
+                    signature.Append('?');
+                    skipped++;
+                }
+            }
         }
         catch
         {
-            return "";
+            // Enumeration itself failed: the same empty signature a missing folder
+            // reports, so EnsureLoadedAsync does not loop on a random sentinel value.
+            return new ResourceScan([], "", 0);
         }
 
-        // Same shape as ReloadAsync's signature: relative|length|lastWriteTicks joined by ';',
-        // with a stable "?" part for files that vanish or become unreadable between steps.
-        // Numbers go through StringBuilder.Append(long) exactly like ReloadAsync, so both
-        // signatures stay byte-identical even under a culture with non-Latin digits.
-        var builder = new StringBuilder();
-        var partBuilder = new StringBuilder();
-        foreach (var file in files)
+        // Deterministic order by relative path: the same folder state always yields the
+        // same scan, whatever order the filesystem happened to enumerate.
+        entries.Sort((x, y) => string.Compare(x.Relative, y.Relative, StringComparison.OrdinalIgnoreCase));
+
+        foreach (var (relative, fullPath) in entries)
         {
-            partBuilder.Clear();
+            // The cap counts eligible documents only; entries beyond it are not indexed.
+            if (documents.Count >= MaxFiles) break;
+
+            var extension = Path.GetExtension(relative);
+            var supported = extension.ToLowerInvariant() switch
+            {
+                ".pdf" or ".docx" or ".xlsx" or ".pptx" or ".html" or ".htm" => true,
+                _ => TextExtensions.Contains(extension)
+            };
+            if (!supported)
+            {
+                skipped++;
+                continue;
+            }
+
             try
             {
-                var info = new FileInfo(file);
-                var relative = Path.GetRelativePath(folder, file).Replace('\\', '/');
-                partBuilder.Append(relative).Append('|')
-                    .Append(info.Length).Append('|')
-                    .Append(info.LastWriteTimeUtc.Ticks);
+                // Stat only: no contents are opened or read here.
+                var info = new FileInfo(fullPath);
+                var length = info.Length;
+                var modifiedTicks = info.LastWriteTimeUtc.Ticks;
+
+                if (length > MaxFileBytes)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                // The signature is built from the same stat as the document, so it always
+                // describes the indexed set. Numbers go through StringBuilder.Append(long),
+                // keeping the signature stable even under a culture with non-Latin digits.
+                if (signature.Length > 0) signature.Append(';');
+                signature.Append(relative).Append('|').Append(length).Append('|').Append(modifiedTicks);
+
+                documents.Add(new ResourceDocument(relative, length, modifiedTicks));
             }
             catch
             {
-                partBuilder.Clear().Append('?');
+                // A file that vanished or became unreadable between the enumeration and
+                // the stat contributes a stable "?" marker and is skipped, so one
+                // deletion cannot abort the scan or empty the index.
+                if (signature.Length > 0) signature.Append(';');
+                signature.Append('?');
+                skipped++;
             }
-
-            if (builder.Length > 0) builder.Append(';');
-            builder.Append(partBuilder.ToString());
         }
 
-        return builder.ToString();
+        return new ResourceScan(documents, signature.ToString(), skipped);
+    }
+
+    /// <summary>The per-folder summary the reload paths log; wording unchanged.</summary>
+    private static void LogScanResult(ResourceScan scan, string folder, Action<string>? log)
+    {
+        if (log is null) return;
+
+        var totalBytes = 0L;
+        foreach (var document in scan.Documents) totalBytes += document.SizeBytes;
+        var totalMb = totalBytes / (1024.0 * 1024.0);
+
+        log(scan.Documents.Count == 0
+            ? Directory.Exists(folder)
+                ? $"[app] Resources: no readable reference files in {folder} (drop manuals/notes there; txt, md, pdf, docx supported)."
+                : $"[app] Resources: folder {folder} does not exist (create it and drop manuals/notes there if wanted; txt, md, pdf, docx supported)."
+            : $"[app] Resources: indexed {scan.Documents.Count} file(s) from {folder} ({totalMb:0.0} MB total, read on demand" +
+              (scan.Skipped > 0 ? $", {scan.Skipped} skipped" : "") + "). The model checks this folder first.");
     }
 
     // ---------------------------------------------------------------------
@@ -255,7 +329,7 @@ public sealed class ResourceStore
 
     /// <summary>
     /// Keyword search over the indexed folder; reads candidate files one at a time on
-    /// demand (bounded) and returns ranked excerpts. Contents are never kept between calls.
+    /// demand (bounded, through the shared extraction cache) and returns ranked excerpts.
     /// </summary>
     public async Task<string> SearchAsync(string query, CancellationToken ct = default)
     {
@@ -298,7 +372,7 @@ public sealed class ResourceStore
             string text;
             try
             {
-                text = (await ExtractTextAsync(fullPath, MaxStoredCharsPerFile, ct).ConfigureAwait(false)).Text;
+                text = (await ExtractTextCachedAsync(folder, candidate.Document, fullPath, MaxStoredCharsPerFile, ct).ConfigureAwait(false)).Text;
             }
             catch (OperationCanceledException)
             {
@@ -347,8 +421,8 @@ public sealed class ResourceStore
     }
 
     /// <summary>
-    /// Reads one indexed resource by relative path (or file name) in chunks, extracting only
-    /// what the requested window needs, and tells the model which offset to use next.
+    /// Reads one indexed resource by relative path (or file name) in chunks, serving each
+    /// window from one cached full extraction, and tells the model which offset to use next.
     /// </summary>
     public async Task<string> ReadAsync(string path, int offset = 0, int maxChars = MaxReadChunkChars, CancellationToken ct = default)
     {
@@ -373,11 +447,12 @@ public sealed class ResourceStore
                    "Use search_resources to locate the relevant part instead.";
         }
 
-        // Extract only as far as this window needs (still bounded by the per-file cap).
-        // The size arithmetic is done in long so a large offset cannot overflow.
+        // Extract through the four-entry cache: the file parses once at the per-file cap
+        // and this window is served from that cached text. The size arithmetic is done in
+        // long so a large offset cannot overflow.
         var requestLimit = (long)offset + maxChars + 1;
         var extractionLimit = (int)Math.Min(MaxStoredCharsPerFile, Math.Max(0, requestLimit));
-        var extraction = await ExtractTextAsync(fullPath, extractionLimit, ct).ConfigureAwait(false);
+        var extraction = await ExtractTextCachedAsync(folder!, document, fullPath, extractionLimit, ct).ConfigureAwait(false);
         var text = extraction.Text;
 
         // A file with no text at all needs a different answer than "you read past the end":
@@ -470,7 +545,7 @@ public sealed class ResourceStore
                 string text;
                 try
                 {
-                    text = (await ExtractTextAsync(fullPath, MaxStoredCharsPerFile, ct).ConfigureAwait(false)).Text;
+                    text = (await ExtractTextCachedAsync(folder, candidate.Document, fullPath, MaxStoredCharsPerFile, ct).ConfigureAwait(false)).Text;
                 }
                 catch (OperationCanceledException)
                 {
@@ -759,6 +834,108 @@ public sealed class ResourceStore
 
     /// <summary>Result of an extraction: the bounded text plus whether the source had more.</summary>
     private sealed record ExtractedText(string Text, bool Truncated);
+
+    // ---------------------------------------------------------------------
+    // Extraction cache: a four-entry LRU over full extractions
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// Extracts one indexed document through the extraction cache. A miss parses the file
+    /// once at <see cref="MaxStoredCharsPerFile"/> and caches the result — including empty
+    /// and failed-to-extract results, and never beyond the per-file limits that
+    /// <see cref="ExtractTextAsync"/> already enforces. A hit serves the requested window
+    /// from that cached full text, recomputing the window's <c>Truncated</c> flag. The cache
+    /// lock is never held during file I/O, so concurrent calls may duplicate one extraction,
+    /// but every lookup and insertion is atomic and the cache stays bounded to
+    /// <see cref="MaxCachedExtractions"/> entries.
+    /// </summary>
+    private async Task<ExtractedText> ExtractTextCachedAsync(
+        string folder, ResourceDocument document, string fullPath, int maxChars, CancellationToken ct)
+    {
+        var key = new ExtractionCacheKey(
+            folder, document.RelativePath, document.SizeBytes, document.ModifiedUtcTicks);
+
+        var cached = TryGetCachedExtraction(key);
+        if (cached is not null)
+        {
+            return WindowOfCachedExtraction(cached, maxChars);
+        }
+
+        // Actual parse (counted, never under the cache lock): the whole file is extracted
+        // once at the per-file cap so every later window can be served from this result.
+        Interlocked.Increment(ref _extractionCount);
+        var full = await ExtractTextAsync(fullPath, MaxStoredCharsPerFile, ct).ConfigureAwait(false);
+        StoreCachedExtraction(key, full);
+        return WindowOfCachedExtraction(full, maxChars);
+    }
+
+    /// <summary>
+    /// One requested window of a cached full extraction: the text capped to
+    /// <paramref name="maxChars"/>, with <c>Truncated</c> recomputed for that window — more
+    /// text existed beyond the window when the cached text had to be cut, and beyond the
+    /// file exactly when the full extraction itself was truncated.
+    /// </summary>
+    private static ExtractedText WindowOfCachedExtraction(ExtractedText full, int maxChars)
+    {
+        if (maxChars <= 0) return new ExtractedText("", false);
+        if (full.Text.Length <= maxChars) return full;
+        return new ExtractedText(full.Text[..maxChars], Truncated: true);
+    }
+
+    private ExtractedText? TryGetCachedExtraction(ExtractionCacheKey key)
+    {
+        lock (_cacheLock)
+        {
+            if (_cacheIndex.TryGetValue(key, out var node))
+            {
+                // Promote the hit to most recently used so eviction tracks actual use.
+                _cacheLru.Remove(node);
+                _cacheLru.AddFirst(node);
+                return node.Value.Extraction;
+            }
+
+            return null;
+        }
+    }
+
+    private void StoreCachedExtraction(ExtractionCacheKey key, ExtractedText extraction)
+    {
+        lock (_cacheLock)
+        {
+            // A concurrent duplicate extraction simply replaces the earlier entry in place.
+            if (_cacheIndex.TryGetValue(key, out var existing))
+            {
+                _cacheLru.Remove(existing);
+                _cacheIndex.Remove(key);
+            }
+
+            var node = new LinkedListNode<CachedExtraction>(new CachedExtraction(key, extraction));
+            _cacheLru.AddFirst(node);
+            _cacheIndex[key] = node;
+
+            // Bounded: evict the least recently used entry beyond the cap.
+            while (_cacheIndex.Count > MaxCachedExtractions)
+            {
+                var lru = _cacheLru.Last;
+                if (lru is null) break;
+                _cacheLru.RemoveLast();
+                _cacheIndex.Remove(lru.Value.Key);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Empties the cache: called with every published snapshot, so cached text never
+    /// outlives the index it was extracted under (changed metadata also misses by key).
+    /// </summary>
+    private void ClearExtractionCache()
+    {
+        lock (_cacheLock)
+        {
+            _cacheIndex.Clear();
+            _cacheLru.Clear();
+        }
+    }
 
     /// <summary>
     /// Extracts a bounded amount of text from one file, on demand. Plain-text (and HTML)

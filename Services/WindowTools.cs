@@ -510,7 +510,11 @@ public static class WindowTools
             var processName = "";
             try
             {
-                if (pid != 0) processName = Process.GetProcessById((int)pid).ProcessName;
+                if (pid != 0)
+                {
+                    using var process = Process.GetProcessById((int)pid);
+                    processName = process.ProcessName;
+                }
             }
             catch { /* process may have exited */ }
 

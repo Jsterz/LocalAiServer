@@ -187,9 +187,15 @@ reconnects automatically, and clearing desktop chat forgets browser sessions.
   server-side: image data URIs only, ≤ 2 per message, ~1.5 MB each) and
   read-aloud buttons; unsupported buttons disable themselves with an
   explanation. Desktop read-aloud (🔊) uses the local System.Speech voice.
+- **This PC only (loopback)** — turn on Settings → **Allow browser chat on
+  this PC only (127.0.0.1; no LAN access)** to serve browser chat only at
+  `http://127.0.0.1:<port>` on this PC. It is **off by default** (LAN behavior
+  unchanged); in this mode other devices on the network cannot connect and
+  **no Windows Firewall rule is needed**, so the firewall button is disabled.
 - **Firewall** — if another device cannot connect, use Settings → **Allow
   through Windows Firewall** (Domain/Private profiles, local subnet only);
-  inbound connections to a newly listening app are blocked by default.
+  inbound connections to a newly listening app are blocked by default. Not
+  needed in loopback-only (127.0.0.1) mode.
 
 ### ☁️ Remote API
 
@@ -249,7 +255,7 @@ button.
 | Quick-chat hotkey | `Ctrl+Win+Tab` (old `Ctrl+Shift+S` migrates; if Windows reserves the combo it is logged and the tray icon still opens quick chat) |
 | Open at Windows startup | Current-user Run key |
 | Minimize to tray when closing | Off by default |
-| Network chat | Port 8081 (must differ from the engine port); READ-this-PC on by default |
+| Network chat | Port 8081 (must differ from the engine port); READ-this-PC on by default; loopback-only mode (127.0.0.1, no LAN access, no firewall rule needed) off by default |
 
 - While the local server is running or starting, AI-engine settings (source,
   engine, models folder, max context) are disabled and re-enable when it
@@ -273,6 +279,14 @@ button.
   more free RAM but slower streaming from SSD/PCIe; higher = faster, less
   headroom). Reducing Max context saves only a few tenths of a GiB of KV
   cache, so the resident budget is the effective knob without more RAM.
+- **Chat history retention** — the transcript keeps at most
+  `"ChatHistoryMessageLimit": 120` messages (a JSON-only advanced option in
+  `LocalAiServer.json`, like the Basalt RAM budget; accepted range 20-500,
+  anything else falls back to 120, and Restore defaults sets it back to 120).
+  When the limit is exceeded the oldest messages are dropped first, the newest
+  two entries are always kept, and a lowered value takes effect on the next
+  message added. The existing caps still apply regardless: total kept text
+  stays under 500,000 characters and no more than 12 images stay alive.
 - **Restore defaults** (Settings) clears the permissions Windows has granted
   this app: it removes the startup entry and every firewall rule for
   `LocalAiServer.exe` (including rules from moved/old builds, matched by exe

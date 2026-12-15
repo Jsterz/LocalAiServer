@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -48,6 +49,14 @@ public sealed class WebChatServer : IDisposable
     private const int MaxImageDataUriChars = 2_200_000;
     private const long MaxTotalImageChars = 5_000_000;
 
+    // Request-head bounds: the request line and every header line (and, via the
+    // same reader, chunk-size and trailer lines) are capped at 16,384 bytes,
+    // and a request may carry at most 100 header lines. A real head is a few KB
+    // with far fewer headers, so anything past these caps gets an HTTP 400 JSON
+    // response instead of being parsed.
+    private const int MaxHeaderLineBytes = 16 * 1024;
+    private const int MaxRequestHeaders = 100;
+
     private static readonly byte[] CrLfBytes = Encoding.ASCII.GetBytes("\r\n");
     private static readonly byte[] FinalChunkBytes = Encoding.ASCII.GetBytes("0\r\n\r\n");
 
@@ -58,6 +67,9 @@ public sealed class WebChatServer : IDisposable
     private readonly ResourceStore _resources;
     private readonly ChatClient _chat;
     private readonly Func<ToolCall, CancellationToken, Task<ToolResult>>? _readOnlyToolExecutor;
+    private readonly Func<int>? _contextTokensProvider;
+    private readonly Func<int>? _enginePortProvider;
+    private readonly Func<string?, X509Certificate2> _certificateFactory;
     private readonly SemaphoreSlim _generationGate = new(1, 1);
     private readonly HashSet<TcpClient> _clients = [];
     private readonly object _clientsLock = new();
@@ -66,6 +78,7 @@ public sealed class WebChatServer : IDisposable
     private CancellationTokenSource? _stopCts;
     private X509Certificate2? _certificate;
     private bool _useHttps;
+    private bool _loopbackOnly;
     private bool _disposed;
 
     public WebChatServer(
@@ -74,7 +87,10 @@ public sealed class WebChatServer : IDisposable
         Func<ChatTarget> chatTargetProvider,
         ResourceStore resources,
         Action<string> log,
-        Func<ToolCall, CancellationToken, Task<ToolResult>>? readOnlyToolExecutor = null)
+        Func<ToolCall, CancellationToken, Task<ToolResult>>? readOnlyToolExecutor = null,
+        Func<int>? contextTokensProvider = null,
+        Func<int>? enginePortProvider = null,
+        Func<string?, X509Certificate2>? certificateFactory = null)
     {
         _settingsProvider = settingsProvider;
         _stateProvider = stateProvider;
@@ -83,6 +99,9 @@ public sealed class WebChatServer : IDisposable
         _chat = new ChatClient(resources);
         _log = log;
         _readOnlyToolExecutor = readOnlyToolExecutor;
+        _contextTokensProvider = contextTokensProvider;
+        _enginePortProvider = enginePortProvider;
+        _certificateFactory = certificateFactory ?? CreateSelfSignedCertificate;
     }
 
     public bool IsRunning => _listener is not null;
@@ -94,7 +113,10 @@ public sealed class WebChatServer : IDisposable
     /// <summary>The address to type into a browser on another LAN device, e.g. http://192.168.0.160:8081</summary>
     public string? Url => LanAddress is null ? null : $"http{(_useHttps ? "s" : "")}://{LanAddress}:{Port}";
 
-    /// <summary>Starts listening on all interfaces at <paramref name="port"/> (no-op when already there).</summary>
+    /// <summary>
+    /// Starts listening at <paramref name="port"/> on all interfaces, or on 127.0.0.1
+    /// only when Settings turns on loopback-only network chat (no-op when already there).
+    /// </summary>
     public bool TryStart(int port, out string error)
     {
         error = "";
@@ -104,9 +126,9 @@ public sealed class WebChatServer : IDisposable
             return false;
         }
 
-        var useHttps = _settingsProvider().WebChatUseHttps;
-        if (IsRunning && Port == port && _useHttps == useHttps) return true;
-        Stop();
+        var settings = _settingsProvider();
+        var useHttps = settings.WebChatUseHttps;
+        var loopbackOnly = settings.WebChatLoopbackOnly;
 
         if (port is < 1 or > 65535)
         {
@@ -114,39 +136,58 @@ public sealed class WebChatServer : IDisposable
             return false;
         }
 
-        // Clash check against the configured engine port (local mode only, in remote
-        // mode nothing local listens there unless the user started it manually).
-        if (!_settingsProvider().IsRemoteMode && port == _settingsProvider().Port)
+        // Clash check against the engine's ports (local mode only, in remote
+        // mode nothing local listens there unless the user started it manually):
+        // both the configured engine port and the port the engine actually serves
+        // on when it runs adopted with a different setting.
+        if (!settings.IsRemoteMode)
         {
-            error = $"Network chat port {port} is the same as the AI server port. Pick a different port in Settings.";
-            return false;
+            var enginePort = _enginePortProvider?.Invoke() ?? 0;
+            if (port == settings.Port || (enginePort > 0 && port == enginePort))
+            {
+                error = $"Network chat port {port} is the same as the AI server port. Pick a different port in Settings.";
+                return false;
+            }
         }
 
-        var listener = new TcpListener(IPAddress.Any, port);
+        if (IsRunning && Port == port && _useHttps == useHttps && _loopbackOnly == loopbackOnly) return true;
+        Stop();
+
+        // Atomic start: the listener, HTTPS certificate, and accept loop are all
+        // initialized inside one try, so any failure rolls every partial resource
+        // back through Stop (which disposes the listener and certificate and clears
+        // the port/LAN/HTTPS/bind-mode state) and a later TryStart on the same port
+        // starts from a clean slate instead of throwing past the leftovers.
+        var listener = new TcpListener(GetBindAddress(loopbackOnly), port);
         try
         {
+            _listener = listener;
             listener.Start();
+            Port = port;
+            // Loopback-only mode reports the loopback address (this PC only);
+            // otherwise the LAN address other devices can type into a browser.
+            LanAddress = loopbackOnly ? "127.0.0.1" : GetLanAddress();
+            _useHttps = useHttps;
+            _loopbackOnly = loopbackOnly;
+            if (useHttps)
+            {
+                _certificate = _certificateFactory(LanAddress);
+            }
+
+            _stopCts = new CancellationTokenSource();
+            var token = _stopCts.Token;
+            _ = Task.Run(() => AcceptLoopAsync(listener, token));
         }
-        catch (SocketException ex)
+        catch (Exception ex)
         {
-            error = $"Could not start browser chat on port {port}: {ex.Message} " +
-                    "(another app may already be using that port).";
-            listener.Stop();
+            Stop();
+            error = ex is SocketException
+                ? $"Could not start browser chat on port {port}: {ex.Message} " +
+                  "(another app may already be using that port)."
+                : ex.Message;
             return false;
         }
 
-        _listener = listener;
-        Port = port;
-        LanAddress = GetLanAddress();
-        _useHttps = useHttps;
-        if (useHttps)
-        {
-            _certificate = CreateSelfSignedCertificate(LanAddress);
-        }
-
-        _stopCts = new CancellationTokenSource();
-        var token = _stopCts.Token;
-        _ = Task.Run(() => AcceptLoopAsync(listener, token));
         _log($"[app] Network chat{(useHttps ? " (HTTPS, self-signed certificate, browsers warn once)" : "")}: {Url ?? $"http://<this PC IP>:{port}"}, open it in a browser on this network. " +
              "The page shows the same state messages as desktop chat while the AI server is stopped/starting and connects automatically when it starts. " +
              "If other devices cannot connect, allow this port through Windows Firewall (Settings → Allow through Windows Firewall).");
@@ -194,7 +235,9 @@ public sealed class WebChatServer : IDisposable
             _certificate = null;
         }
 
+        // Runtime bind state only; the persisted setting is never mutated here.
         _useHttps = false;
+        _loopbackOnly = false;
     }
 
     /// <summary>
@@ -286,6 +329,14 @@ public sealed class WebChatServer : IDisposable
         }
     }
 
+    /// <summary>
+    /// Address the browser chat listener binds: loopback-only mode listens on
+    /// 127.0.0.1 so only this PC can connect, otherwise all interfaces so LAN
+    /// devices can reach the page.
+    /// </summary>
+    internal static IPAddress GetBindAddress(bool loopbackOnly) =>
+        loopbackOnly ? IPAddress.Loopback : IPAddress.Any;
+
     // ---------------------------------------------------------------------
     // Accept / request handling
     // ---------------------------------------------------------------------
@@ -366,21 +417,41 @@ public sealed class WebChatServer : IDisposable
         readCts.CancelAfter(TimeSpan.FromSeconds(30));
         var readToken = readCts.Token;
 
-        var requestLine = await reader.ReadLineAsync(readToken);
-        if (string.IsNullOrWhiteSpace(requestLine)) return;
-
-        var parts = requestLine.Split(' ');
-        if (parts.Length < 2) return;
-        var method = parts[0].ToUpperInvariant();
-        var path = parts[1].Split('?', 2)[0];
-
-        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        string? headerLine;
-        while (!string.IsNullOrWhiteSpace(headerLine = await reader.ReadLineAsync(readToken)))
+        // Bounded head parsing: an overlong line or an oversized header block
+        // throws HttpStatusException, answered here with HTTP 400 JSON instead
+        // of only being logged after it escapes this handler.
+        string method;
+        string path;
+        Dictionary<string, string> headers;
+        try
         {
-            var colon = headerLine.IndexOf(':');
-            if (colon <= 0) continue;
-            headers[headerLine[..colon].Trim()] = headerLine[(colon + 1)..].Trim();
+            var requestLine = await reader.ReadLineAsync(readToken);
+            if (string.IsNullOrWhiteSpace(requestLine)) return;
+
+            var parts = requestLine.Split(' ');
+            if (parts.Length < 2) return;
+            method = parts[0].ToUpperInvariant();
+            path = parts[1].Split('?', 2)[0];
+
+            headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var headerLines = 0;
+            string? headerLine;
+            while (!string.IsNullOrWhiteSpace(headerLine = await reader.ReadLineAsync(readToken)))
+            {
+                if (++headerLines > MaxRequestHeaders)
+                {
+                    throw new HttpStatusException(400, "Too many request headers.");
+                }
+
+                var colon = headerLine.IndexOf(':');
+                if (colon <= 0) continue;
+                headers[headerLine[..colon].Trim()] = headerLine[(colon + 1)..].Trim();
+            }
+        }
+        catch (HttpStatusException ex)
+        {
+            await WriteJsonErrorAsync(stream, ex.Status, ex.Message);
+            return;
         }
 
         // LAN client identity for the Status tab (page sends a persistent X-Client-Id).
@@ -461,6 +532,7 @@ public sealed class WebChatServer : IDisposable
             model = string.IsNullOrWhiteSpace(target.Model) ? "local" : target.Model,
             onlineMode = settings.OnlineMode,
             port = Port,
+            loopbackOnly = _loopbackOnly,
             clients = AppStatusService.WebSessionCount,
             active = AppStatusService.WebActiveGenerations,
             pcRead = settings.AllowBrowserPcRead,
@@ -473,6 +545,23 @@ public sealed class WebChatServer : IDisposable
     {
         var target = SafeTarget();
         return string.IsNullOrWhiteSpace(target.Model) ? "local" : target.Model;
+    }
+
+    /// <summary>
+    /// Context tokens the engine will actually honor for a browser request: the desktop
+    /// manager's value when a provider is wired (it knows whether the running Ollama
+    /// server was adopted), else the conservative fallback that clamps every Ollama to
+    /// 4096 so a prompt can never overrun an adopted server's own default.
+    /// </summary>
+    internal int ContextTokensForRequest(AppSettings settings)
+    {
+        if (_contextTokensProvider is { } provider)
+        {
+            var provided = provider();
+            if (provided > 0) return provided;
+        }
+
+        return ChatClient.ResolveContextTokens(settings, null);
     }
 
     private async Task HandleChatAsync(Stream stream, byte[] body, CancellationToken serverToken, string clientId)
@@ -522,11 +611,7 @@ public sealed class WebChatServer : IDisposable
             await WriteStreamingHeadersAsync(stream);
 
             var settings = _settingsProvider();
-            var effectiveContext = settings.IsRemoteMode
-                ? settings.ContextSize
-                : settings.EngineKindValue == EngineKind.Ollama
-                    ? Math.Min(settings.ContextSize, 4096)
-                    : settings.ContextSize;
+            var effectiveContext = ContextTokensForRequest(settings);
 
             // A resource failure must degrade to chat without resource context, not drop
             // the browser connection mid-stream.
@@ -575,7 +660,7 @@ public sealed class WebChatServer : IDisposable
 
                     try
                     {
-                        await WriteChunkAsync(stream, Encoding.UTF8.GetBytes(chunk));
+                        await WriteChunkAsync(stream, Encoding.UTF8.GetBytes(chunk), generationCts.Token);
                     }
                     catch (IOException)
                     {
@@ -590,7 +675,7 @@ public sealed class WebChatServer : IDisposable
 
                 if (!wroteAny && !generationCts.IsCancellationRequested)
                 {
-                    await WriteChunkAsync(stream, Encoding.UTF8.GetBytes("(empty response)"));
+                    await WriteChunkAsync(stream, Encoding.UTF8.GetBytes("(empty response)"), generationCts.Token);
                 }
             }
             catch (OperationCanceledException)
@@ -602,7 +687,7 @@ public sealed class WebChatServer : IDisposable
                 _log($"[app] Network chat failed: {ex.Message}");
                 try
                 {
-                    await WriteChunkAsync(stream, Encoding.UTF8.GetBytes($"\n\n[Error: {ex.Message}]"));
+                    await WriteChunkAsync(stream, Encoding.UTF8.GetBytes($"\n\n[Error: {ex.Message}]"), generationCts.Token);
                 }
                 catch (IOException)
                 {
@@ -627,7 +712,7 @@ public sealed class WebChatServer : IDisposable
         }
     }
 
-    private static List<ChatTurn> ParseChatTurns(byte[] body)
+    internal static List<ChatTurn> ParseChatTurns(byte[] body)
     {
         JsonDocument document;
         try
@@ -780,16 +865,17 @@ public sealed class WebChatServer : IDisposable
         return images;
     }
 
-    private static bool IsValidImageDataUri(string? uri)
+    internal static bool IsValidImageDataUri(string? uri)
     {
         if (string.IsNullOrWhiteSpace(uri) || uri.Length > MaxImageDataUriChars) return false;
-        var lower = uri.ToLowerInvariant();
         string[] prefixes =
         [
             "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/jpg;base64,",
             "data:image/webp;base64,", "data:image/gif;base64,"
         ];
-        var prefix = prefixes.FirstOrDefault(p => lower.StartsWith(p, StringComparison.Ordinal));
+        // Case-insensitive prefix match on the URI itself: multi-megabyte photos
+        // are not copied via ToLowerInvariant just to check their prefix.
+        var prefix = prefixes.FirstOrDefault(p => uri.StartsWith(p, StringComparison.OrdinalIgnoreCase));
         if (prefix is null) return false;
         try
         {
@@ -806,12 +892,12 @@ public sealed class WebChatServer : IDisposable
     // HTTP plumbing (Connection: close; chunked only for the chat stream)
     // ---------------------------------------------------------------------
 
-    private sealed class HttpStatusException(int status, string message) : Exception(message)
+    internal sealed class HttpStatusException(int status, string message) : Exception(message)
     {
         public int Status { get; } = status;
     }
 
-    private static async Task<byte[]> ReadBodyAsync(
+    internal static async Task<byte[]> ReadBodyAsync(
         BufferedNetworkReader reader,
         Dictionary<string, string> headers,
         CancellationToken token)
@@ -850,7 +936,15 @@ public sealed class WebChatServer : IDisposable
 
                 var chunk = await reader.ReadExactAsync(size, token);
                 collected.Write(chunk, 0, chunk.Length);
-                await reader.ReadExactAsync(2, token); // trailing CRLF
+
+                // Every nonempty chunk must end with exactly CRLF; anything
+                // else (bare LF, garbage) is a malformed body, not two bytes
+                // to discard sight unseen.
+                var terminator = await reader.ReadExactAsync(2, token);
+                if (terminator[0] != CrLfBytes[0] || terminator[1] != CrLfBytes[1])
+                {
+                    throw new HttpStatusException(400, "Invalid chunked request body.");
+                }
             }
 
             return collected.ToArray();
@@ -915,13 +1009,27 @@ public sealed class WebChatServer : IDisposable
         await stream.FlushAsync();
     }
 
-    private static async Task WriteChunkAsync(Stream stream, byte[] data)
+    internal static async Task WriteChunkAsync(
+        Stream stream, byte[] data, CancellationToken cancellationToken = default)
     {
         if (data.Length == 0) return;
-        await stream.WriteAsync(Encoding.ASCII.GetBytes(data.Length.ToString("X") + "\r\n"));
-        await stream.WriteAsync(data);
-        await stream.WriteAsync(CrLfBytes);
-        await stream.FlushAsync();
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var headerBytes = Encoding.ASCII.GetBytes(data.Length.ToString("X") + "\r\n");
+        var totalLength = headerBytes.Length + data.Length + CrLfBytes.Length;
+        var buffer = ArrayPool<byte>.Shared.Rent(totalLength);
+        try
+        {
+            headerBytes.CopyTo(buffer, 0);
+            Buffer.BlockCopy(data, 0, buffer, headerBytes.Length, data.Length);
+            CrLfBytes.CopyTo(buffer, headerBytes.Length + data.Length);
+            await stream.WriteAsync(buffer.AsMemory(0, totalLength), cancellationToken);
+            await stream.FlushAsync(cancellationToken);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private static async Task WriteJsonAsync(Stream stream, int status, object payload)
@@ -934,7 +1042,7 @@ public sealed class WebChatServer : IDisposable
         WriteJsonAsync(stream, status, new { error = message });
 
     /// <summary>Buffered line/exact reader over the socket so header bytes past the blank line are kept for the body.</summary>
-    private sealed class BufferedNetworkReader(Stream stream)
+    internal sealed class BufferedNetworkReader(Stream stream)
     {
         private readonly byte[] _buffer = new byte[8192];
         private int _pos;
@@ -960,7 +1068,7 @@ public sealed class WebChatServer : IDisposable
 
                 var b = _buffer[_pos++];
                 if (b == (byte)'\n') break;
-                if (builder.Length > MaxBodyBytes)
+                if (builder.Length >= MaxHeaderLineBytes)
                 {
                     throw new HttpStatusException(400, "Request header line is too long.");
                 }

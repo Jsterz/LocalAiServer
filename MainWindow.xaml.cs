@@ -171,7 +171,9 @@ public partial class MainWindow : Window
                 _settingsService.Settings, _server.Port, GetModelNameForChat()),
             resources: _resources,
             log: AppendLog,
-            readOnlyToolExecutor: _chatController.ExecuteBrowserReadToolAsync);
+            readOnlyToolExecutor: _chatController.ExecuteBrowserReadToolAsync,
+            contextTokensProvider: () => _server.EffectiveContextTokens(_settingsService.Settings),
+            enginePortProvider: () => _server.Port);
 
         _quickChat = new QuickChatWindow { Controller = _chatController };
 
@@ -744,6 +746,9 @@ public partial class MainWindow : Window
 
     private void UpdateWebChatUi()
     {
+        var settings = _settingsService.Settings;
+        AllowFirewallBtn.IsEnabled = !settings.WebChatLoopbackOnly;
+
         var url = _webChat.IsRunning ? _webChat.Url : null;
         if (url is null)
         {
@@ -751,7 +756,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        WebChatText.Text = "Network chat: " + url;
+        WebChatText.Text = (settings.WebChatLoopbackOnly ? "Local browser chat: " : "Network chat: ") + url;
         WebChatText.Visibility = Visibility.Visible;
     }
 
@@ -763,6 +768,12 @@ public partial class MainWindow : Window
     /// </summary>
     private void AllowFirewall_Click(object sender, RoutedEventArgs e)
     {
+        if (_settingsService.Settings.WebChatLoopbackOnly)
+        {
+            AppendLog("[app] Loopback-only browser chat is on, so no Windows Firewall rule is needed (only this PC can connect on 127.0.0.1).");
+            return;
+        }
+
         var port = _settingsService.Settings.WebChatPort;
         var command =
             "Get-NetFirewallRule -DisplayName 'LocalAiServer Browser Chat' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; " +
@@ -1843,6 +1854,7 @@ public partial class MainWindow : Window
         KeepOnTopDuringTaskCheck.IsChecked = settings.KeepWindowOnTopDuringTask;
         BypassConfirmationsCheck.IsChecked = settings.BypassToolConfirmations;
         WebChatEnabledCheck.IsChecked = settings.WebChatEnabled;
+        WebChatLoopbackCheck.IsChecked = settings.WebChatLoopbackOnly;
         WebChatHttpsCheck.IsChecked = settings.WebChatUseHttps;
         AllowBrowserPcReadCheck.IsChecked = settings.AllowBrowserPcRead;
         WebChatPortBox.Text = settings.WebChatPort.ToString(CultureInfo.InvariantCulture);
@@ -2412,6 +2424,7 @@ public partial class MainWindow : Window
         settings.KeepWindowOnTopDuringTask = KeepOnTopDuringTaskCheck.IsChecked == true;
         settings.BypassToolConfirmations = BypassConfirmationsCheck.IsChecked == true;
         settings.WebChatEnabled = WebChatEnabledCheck.IsChecked == true;
+        settings.WebChatLoopbackOnly = WebChatLoopbackCheck.IsChecked == true;
         settings.WebChatUseHttps = WebChatHttpsCheck.IsChecked == true;
         settings.AllowBrowserPcRead = AllowBrowserPcReadCheck.IsChecked == true;
 
@@ -2692,6 +2705,7 @@ public partial class MainWindow : Window
         settings.MaxTokens = defaults.MaxTokens;
         settings.BasaltResidentBudgetGb = defaults.BasaltResidentBudgetGb;
         settings.AgentTaskTimeLimitSeconds = defaults.AgentTaskTimeLimitSeconds;
+        settings.ChatHistoryMessageLimit = defaults.ChatHistoryMessageLimit;
         settings.SystemPrompt = defaults.SystemPrompt;
         settings.RunAtStartup = defaults.RunAtStartup;
         settings.MinimizeToTrayOnClose = defaults.MinimizeToTrayOnClose;
@@ -2699,6 +2713,7 @@ public partial class MainWindow : Window
         settings.KeepWindowOnTopDuringTask = defaults.KeepWindowOnTopDuringTask;
         settings.BypassToolConfirmations = defaults.BypassToolConfirmations;
         settings.WebChatEnabled = defaults.WebChatEnabled;
+        settings.WebChatLoopbackOnly = defaults.WebChatLoopbackOnly;
         settings.WebChatUseHttps = defaults.WebChatUseHttps;
         settings.AllowBrowserPcRead = defaults.AllowBrowserPcRead;
         settings.WebChatPort = defaults.WebChatPort;

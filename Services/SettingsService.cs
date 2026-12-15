@@ -434,6 +434,15 @@ public sealed class SettingsService
             changed = true;
         }
 
+        // Chat history retention: accept 20-500 messages; anything else (hand-edited
+        // JSON) falls back to the 120 default rather than clamping, so a typo never
+        // silently pins history at a boundary value.
+        if (settings.ChatHistoryMessageLimit is < 20 or > 500)
+        {
+            settings.ChatHistoryMessageLimit = 120;
+            changed = true;
+        }
+
         return changed;
     }
 

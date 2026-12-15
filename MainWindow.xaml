@@ -701,6 +701,19 @@
                                     <TextBlock Text="Allow browser chat on this network" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
+                                <CheckBox x:Name="WebChatLoopbackCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed"
+                                          ToolTip="Off by default. When on, browser chat is served only at http://127.0.0.1:&lt;port&gt; on this PC; other devices on the LAN cannot connect and no Windows Firewall rule is needed.">
+                                    <TextBlock Text="Allow browser chat on this PC only (127.0.0.1; no LAN access)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+                                <TextBlock Text="Off by default — only this PC can connect (127.0.0.1); no firewall rule is needed."
+                                           Margin="24,4,0,0"
+                                           FontSize="11"
+                                           Foreground="{StaticResource MutedBrush}"
+                                           TextWrapping="Wrap" />
+
                                 <CheckBox x:Name="WebChatHttpsCheck"
                                           Margin="0,12,0,0"
                                           Checked="BehaviorCheck_Changed"
@@ -725,7 +738,8 @@
                                     <TextBox x:Name="WebChatPortBox" Width="110"
                                              LostFocus="NumericSetting_LostFocus"
                                              ToolTip="Must differ from the AI server port (8080 for Basalt / llama.cpp, 11434 for Ollama)." />
-                                    <Button Grid.Column="1"
+                                    <Button x:Name="AllowFirewallBtn"
+                                            Grid.Column="1"
                                             Content="Allow through Windows Firewall…"
                                             Style="{StaticResource BaseButton}"
                                             HorizontalAlignment="Left"

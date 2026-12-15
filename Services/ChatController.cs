@@ -28,10 +28,11 @@ public sealed class ChatController : INotifyPropertyChanged
     private const long MaxImageBytes = 25 * 1024 * 1024;
 
     // Chat retention caps: oldest bubbles are dropped automatically past these limits
-    // so the (non-virtualized) message list cannot grow without bound. Each kept image
+    // so the (non-virtualized) message list cannot grow without bound. The message-count
+    // cap is the live ChatHistoryMessageLimit setting (20-500, default 120 - see
+    // AppSettings), while the text/image caps stay fixed here. Each kept image
     // counts as ImageHistoryChars of text (vision cost is far above plain text), and no
     // more than MaxChatImages data URIs stay alive across the whole log.
-    private const int MaxChatMessages = 120;
     private const int MaxChatTextChars = 500_000;
     private const int MaxChatImages = 12;
 
@@ -574,7 +575,14 @@ public sealed class ChatController : INotifyPropertyChanged
             // Restore any browser layout the task changed (e.g. the bookmarks sidebar) so the
             // browser ends in the state it had before the task started. Best-effort cleanup,
             // done before the reply is marked idle so a new request cannot race it.
-            await PcTools.RestoreTaskLayoutAsync();
+            try
+            {
+                await PcTools.RestoreTaskLayoutAsync();
+            }
+            catch (Exception ex)
+            {
+                _log($"[app] task layout cleanup failed: {ex.Message}");
+            }
 
             // Close the extra site tabs a browsing task left behind (one per failed candidate
             // site), keeping the final page open. Only tabs that appeared after the task tab
@@ -842,18 +850,22 @@ public sealed class ChatController : INotifyPropertyChanged
 
     /// <summary>
     /// Drops the oldest messages while the count or total text length is over the retention
-    /// caps. Each kept image counts as <see cref="ImageHistoryChars"/> of text, and at most
-    /// <see cref="MaxChatImages"/> data URIs stay alive (cleared from the oldest bubbles
-    /// first; the bubble text stays). The newest two entries are always kept, so the exchange
-    /// that triggered pruning (just-sent user message + its pending reply, or a new system
-    /// message) is never deleted or stripped of its images.
+    /// caps. The message-count cap is the live <c>ChatHistoryMessageLimit</c> setting
+    /// (20-500, default 120; a lowered value applies here, on the next added message -
+    /// there is no timer or background prune), while the 500,000-character cap below and
+    /// the image cap stay fixed. Each kept image counts as <see cref="ImageHistoryChars"/>
+    /// of text, and at most <see cref="MaxChatImages"/> data URIs stay alive (cleared from
+    /// the oldest bubbles first; the bubble text stays). The newest two entries are always
+    /// kept, so the exchange that triggered pruning (just-sent user message + its pending
+    /// reply, or a new system message) is never deleted or stripped of its images.
     /// Pruned messages leave the display, the export, and the history sent to the model alike.
     /// </summary>
     private void PruneOldMessages()
     {
+        var maxMessages = _settingsService.Settings.ChatHistoryMessageLimit;
         var totalChars = Messages.Sum(m => m.Text.Length + m.Images.Count * ImageHistoryChars);
         while (Messages.Count > 2 &&
-               (Messages.Count > MaxChatMessages || totalChars > MaxChatTextChars))
+               (Messages.Count > maxMessages || totalChars > MaxChatTextChars))
         {
             totalChars -= Messages[0].Text.Length + Messages[0].Images.Count * ImageHistoryChars;
             Messages.RemoveAt(0);
@@ -891,18 +903,13 @@ public sealed class ChatController : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// Context tokens the engine will actually honor: Basalt/llama.cpp get the configured
-    /// size at launch, but an adopted Ollama server runs at its own default (4096) and the
-    /// OpenAI endpoint ignores num_ctx, budget prompts for that so nothing is truncated away.
+    /// Context tokens the engine will actually honor, as tracked by the server manager:
+    /// Basalt/llama.cpp get the configured size at launch, but an adopted Ollama server
+    /// runs at its own default (4096) and the OpenAI endpoint ignores num_ctx, budget
+    /// prompts for that so nothing is truncated away.
     /// </summary>
-    private int EffectiveContextTokens()
-    {
-        var settings = _settingsService.Settings;
-        if (settings.IsRemoteMode) return settings.ContextSize;
-        return settings.EngineKindValue == EngineKind.Ollama
-            ? Math.Min(settings.ContextSize, 4096)
-            : settings.ContextSize;
-    }
+    private int EffectiveContextTokens() =>
+        _server.EffectiveContextTokens(_settingsService.Settings);
 
     /// <summary>
     /// Drops the oldest history turns when the conversation outgrows its share of the
@@ -1457,8 +1464,10 @@ public sealed class ChatController : INotifyPropertyChanged
         }
     }
 
-    private async Task<ToolResult> ExecuteToolAsync(ToolCall call, CancellationToken cancellationToken)
+    internal async Task<ToolResult> ExecuteToolAsync(ToolCall call, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         // Any tool call marks this reply as an agent task: when it finishes the epoch
         // closes (see SendAsync) so its context is not carried into the next task.
         _replyUsedTools = true;
@@ -1472,18 +1481,18 @@ public sealed class ChatController : INotifyPropertyChanged
                     if (!_settingsService.Settings.OnlineMode) return "Error: Online mode is off; web tools are unavailable.";
                     var query = GetStringArg(call.Arguments, "query");
                     _log($"[app] web_search: \"{query}\"");
-                    return await WebTools.SearchAsync(query);
+                    return await WebTools.SearchAsync(query, cancellationToken);
                 }
                 case "web_fetch":
                 {
                     if (!_settingsService.Settings.OnlineMode) return "Error: Online mode is off; web tools are unavailable.";
                     var url = GetStringArg(call.Arguments, "url");
                     _log($"[app] web_fetch: {url}");
-                    return await WebTools.FetchAsync(url);
+                    return await WebTools.FetchAsync(url, cancellationToken);
                 }
                 case "system_info":
                     _log("[app] system_info");
-                    return await PcTools.SystemInfoAsync();
+                    return await PcTools.SystemInfoAsync(cancellationToken);
                 case "list_directory":
                 {
                     var path = GetStringArg(call.Arguments, "path");
@@ -1565,7 +1574,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
 
                     _log($"[app] download_file: {destination}");
-                    return WithStatus("download_file", await PcTools.DownloadFileAsync(url, destination));
+                    return WithStatus("download_file", await PcTools.DownloadFileAsync(url, destination, cancellationToken));
                 }
                 case "open_application":
                 {
@@ -2206,6 +2215,10 @@ public sealed class ChatController : INotifyPropertyChanged
                     return $"Error: unknown tool \"{call.Name}\".";
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _log($"[app] {call.Name} failed: {ex.Message}");
@@ -2436,8 +2449,7 @@ public sealed class ChatController : INotifyPropertyChanged
         {
             try
             {
-                var content = File.ReadAllText(path);
-                if (content.Length > 100_000) content = content[..100_000];
+                var content = ReadTextAttachment(path);
 
                 var draft = DraftText;
                 if (draft.Length > 0 && !draft.EndsWith('\n'))
@@ -2461,10 +2473,44 @@ public sealed class ChatController : INotifyPropertyChanged
         return false;
     }
 
+    /// <summary>Reads at most the first 100,000 chars of a text attachment without loading the whole file.</summary>
+    internal static string ReadTextAttachment(string path)
+    {
+        const int MaxChars = 100_000;
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        var buffer = new char[8192];
+        var result = new StringBuilder(Math.Min(MaxChars, buffer.Length));
+        var remaining = MaxChars;
+        while (remaining > 0)
+        {
+            var read = reader.Read(buffer, 0, Math.Min(buffer.Length, remaining));
+            if (read == 0) break;
+            result.Append(buffer, 0, read);
+            remaining -= read;
+        }
+        return result.ToString();
+    }
+
     public bool TryAddImage(string path)
     {
         try
         {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                throw new FileNotFoundException($"Could not find file '{path}'.", path);
+            }
+            if (info.Length == 0)
+            {
+                throw new InvalidDataException("File is empty.");
+            }
+            if (info.Length > MaxImageBytes)
+            {
+                AddSystemMessage($"{Path.GetFileName(path)} is too large (max 25 MB).");
+                return false;
+            }
+
             var bytes = File.ReadAllBytes(path);
             if (bytes.Length > MaxImageBytes)
             {
