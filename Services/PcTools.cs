@@ -564,11 +564,13 @@ public static partial class PcTools
         }
 
         string? image = null;
+        string? viewId = null;
         var captureError = "";
         try
         {
             var shot = await TakeScreenshotAsync(region);
             image = shot.ImageDataUri;
+            viewId = shot.ViewId;
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -578,11 +580,11 @@ public static partial class PcTools
         }
 
         var tail = captureError.Length == 0
-            ? " A screenshot of the screen now is attached: check it to see whether loading finished" +
-              " (take a separate screenshot only if you need a different monitor or a closer look)."
+            ? $" A screenshot of the screen now is attached (view_id=\"{viewId}\"; pass it with click_at/scroll_at aimed from this image): " +
+              "check it to see whether loading finished (take a separate screenshot only if you need a different monitor or a closer look)."
             : $" (Screenshot capture failed: {captureError})";
         return new ToolResult(
-            head + tail, image, ScreenChanged: sawChange, Settled: settledEarlyAny);
+            head + tail, image, ScreenChanged: sawChange, Settled: settledEarlyAny, ViewId: viewId);
     }
 
     /// <summary>A tiny grayscale-ish frame used only to tell "still changing" from "settled".</summary>
@@ -615,6 +617,9 @@ public static partial class PcTools
             return (double)changed / (Width * Height);
         }
     }
+
+    internal static object? CaptureScreenBaselineFrame(string? region) =>
+        CaptureScreenFingerprint(region) is { } frame ? frame : null;
 
     private static ScreenFingerprint? CaptureScreenFingerprint(string? region)
     {
@@ -752,20 +757,37 @@ public static partial class PcTools
     /// </summary>
     private static async Task<ToolResult> SettleAndScreenshotAsync(
         string resultText, string? region, ScreenFingerprint? baseline, CancellationToken cancellationToken,
-        string? titleBefore = null, bool navigationPossible = false, bool reportNoChange = true)
+        string? titleBefore = null, bool navigationPossible = false, bool reportNoChange = true,
+        ToolResult? semantics = null, IntPtr targetHandle = default, string? addressBefore = null)
     {
         var note = "";
         bool? sawChange = null;
         var settledEarly = false;
         var navigated = false;
         string? titleAfter = titleBefore;
+        bool? navigationVerified = null;
         try
         {
             TimeSpan elapsed;
             if (navigationPossible)
             {
                 (elapsed, settledEarly, sawChange, navigated, titleAfter) = await PollNavigationSettleAsync(
-                    region, baseline, titleBefore, cancellationToken);
+                    region, baseline, titleBefore, cancellationToken, targetHandle);
+                if (targetHandle != IntPtr.Zero)
+                {
+                    // Navigation is only verified within the verified selected task tab:
+                    // if the selected tab changed, before/after URIs would belong to
+                    // different tabs and prove nothing.
+                    if (await SelectedTaskTabStillMatchesAsync(targetHandle, cancellationToken))
+                    {
+                        var addressAfter = await ReadTargetAddressAsync(targetHandle, cancellationToken);
+                        navigationVerified = BrowserUrlVerifier.NavigationFromAddresses(addressBefore, addressAfter);
+                    }
+                    else
+                    {
+                        navigationVerified = false;
+                    }
+                }
             }
             else
             {
@@ -774,22 +796,25 @@ public static partial class PcTools
                     TimeSpan.FromMilliseconds(800), baseline, TimeSpan.FromMilliseconds(1200), cancellationToken);
             }
 
-            note = ActionChangeNote(sawChange, settledEarly, elapsed, navigated, titleAfter, reportNoChange);
+            note = ActionChangeNote(sawChange, settledEarly, elapsed, navigated, titleAfter, reportNoChange, navigationVerified);
         }
         catch (OperationCanceledException) { throw; }
         catch
         {
             // Settle polling itself failed (locked session etc.): the screen was not
             // observed, so report it as unknown rather than as "no change".
-            note = ActionChangeNote(null, false, TimeSpan.Zero, false, null, reportNoChange);
+            note = ActionChangeNote(null, false, TimeSpan.Zero, false, null, reportNoChange, null);
         }
 
         string? image = null;
+        string? viewId = null;
         var shotNote = "A screenshot of the screen after the action is attached, so you can verify the result from it.";
         try
         {
             var shot = await TakeScreenshotAsync(region);
             image = shot.ImageDataUri;
+            viewId = shot.ViewId;
+            shotNote = $"A screenshot of the screen after the action is attached (view_id=\"{viewId}\"; pass it with click_at/scroll_at aimed from this image), so you can verify the result from it.";
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -798,24 +823,55 @@ public static partial class PcTools
             shotNote = $"(Screenshot capture failed: {ex.Message})";
         }
 
+        var sem = semantics ?? new ToolResult("");
         return new ToolResult(
             resultText + note + " " + shotNote,
             image,
             ScreenChanged: sawChange,
-            Navigated: navigationPossible ? navigated : null,
-            PageTitle: navigationPossible ? titleAfter : null,
-            Settled: settledEarly);
+            Navigated: navigationPossible ? navigated : sem.Navigated,
+            PageTitle: navigationPossible ? titleAfter : sem.PageTitle,
+            Settled: settledEarly,
+            InputApplied: sem.InputApplied,
+            SubmitAttempted: sem.SubmitAttempted,
+            SubmitBlocked: sem.SubmitBlocked,
+            AddressMatch: sem.AddressMatch,
+            AddressClass: sem.AddressClass,
+            FocusKind: sem.FocusKind,
+            ViewId: viewId ?? sem.ViewId,
+            NavigationVerified: navigationVerified ?? sem.NavigationVerified,
+            Dispatched: sem.Dispatched,
+            TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : sem.TargetHwnd);
+    }
+
+    private static async Task<string?> ReadTargetAddressAsync(IntPtr targetHandle, CancellationToken cancellationToken)
+    {
+        if (targetHandle == IntPtr.Zero) return null;
+        try
+        {
+            return await BrowserPageInfo.TryGetAddressBarAsync(
+                targetHandle, TimeSpan.FromMilliseconds(1000), cancellationToken);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>Human/model-facing summary of what a settle poll observed after an action.</summary>
     private static string ActionChangeNote(
-        bool? sawChange, bool settledEarly, TimeSpan elapsed, bool navigated, string? titleAfter, bool reportNoChange)
+        bool? sawChange, bool settledEarly, TimeSpan elapsed, bool navigated, string? titleAfter,
+        bool reportNoChange, bool? navigationVerified = null)
     {
         var seconds = $"{elapsed.TotalSeconds:0.#}";
+        if (navigationVerified == true)
+        {
+            return $" (the target tab's address changed - navigation verified from the full URI after {seconds}s; check the screenshot for the page state).";
+        }
         if (navigated)
         {
             var title = (titleAfter ?? "").Replace("\"", "'");
-            return $" (the window title changed to \"{title}\" after {seconds}s - the page/browser likely navigated and may still be loading; verify from the screenshot, and wait before acting if it is not settled).";
+            return $" (the target window title changed to \"{title}\" after {seconds}s - a hint only; the title change alone does not prove navigation, verify the page/address and wait if it is not settled).";
         }
         if (sawChange is null)
         {
@@ -824,14 +880,14 @@ public static partial class PcTools
         }
         if (sawChange == true && settledEarly)
         {
-            return $" (screen changed, then settled after {seconds}s).";
+            return $" (screen changed, then settled after {seconds}s; pixel change is a hint, not proof of the action's result).";
         }
         if (sawChange == true)
         {
             return $" (the screen was still changing after {seconds}s, so it may still be loading or playing; verify from the screenshot).";
         }
         return reportNoChange
-            ? " (the screen did not change after this action - take a fresh screenshot and re-plan, or ask the user, instead of repeating the same action)."
+            ? " (no visible pixel change after this action - changed=false is only a hint and does not prove failure; verify target-specific evidence before repeating it)."
             : "";
     }
 
@@ -843,10 +899,14 @@ public static partial class PcTools
     /// </summary>
     private static async Task<(TimeSpan Elapsed, bool SettledEarly, bool? SawChange, bool Navigated, string? TitleAfter)>
         PollNavigationSettleAsync(
-            string? region, ScreenFingerprint? baseline, string? titleBefore, CancellationToken cancellationToken)
+            string? region, ScreenFingerprint? baseline, string? titleBefore, CancellationToken cancellationToken,
+            IntPtr targetHandle = default)
     {
         var stopwatch = Stopwatch.StartNew();
         var pollInterval = TimeSpan.FromMilliseconds(250);
+        // Observe the target browser window, never "whatever is foreground now": a
+        // foreground switch is not a navigation, and a background page can navigate.
+        string TargetTitle() => targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
         ScreenFingerprint? previous;
         try
         {
@@ -861,7 +921,7 @@ public static partial class PcTools
         if (previous is null)
         {
             await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
-            var title = WindowTools.ForegroundTitle();
+            var title = TargetTitle();
             var titleChanged = title.Length > 0 && !string.IsNullOrWhiteSpace(titleBefore) &&
                                !string.Equals(title, titleBefore, StringComparison.Ordinal);
             // The screen could not be observed: sawChange stays null (unknown).
@@ -913,7 +973,7 @@ public static partial class PcTools
                 stablePolls++;
             }
 
-            var title = WindowTools.ForegroundTitle();
+            var title = TargetTitle();
             if (title.Length > 0)
             {
                 if (!navigated && !string.IsNullOrWhiteSpace(titleBefore) &&
@@ -1136,11 +1196,12 @@ public static partial class PcTools
     /// only that zoomed rectangle is captured (upscaled up to 4x, to at most 1280px on its
     /// longest side); without one the full monitor is downscaled to fit 1280px as before.
     /// </summary>
-    public static async Task<(string Text, string ImageDataUri, int Width, int Height, Rectangle ViewBounds, ScreenshotCrop? Crop)>
+    public static async Task<(string Text, string ImageDataUri, int Width, int Height, Rectangle ViewBounds, ScreenshotCrop? Crop, string ViewId)>
         TakeScreenshotAsync(string? region, ScreenshotCrop? crop = null) =>
         await Task.Run(() =>
         {
             var viewBounds = GetViewBounds(region, crop);
+            var view = RegisterScreenshotView(region, crop, viewBounds);
             using var bitmap = new Bitmap(viewBounds.Width, viewBounds.Height);
             using (var graphics = Graphics.FromImage(bitmap))
             {
@@ -1186,23 +1247,24 @@ public static partial class PcTools
 
                 var spec = string.IsNullOrWhiteSpace(region) ? "primary" : region.Trim();
                 string text;
+                var viewHint =
+                    $" view_id=\"{view.ViewId}\": pass this exact view_id with click_at/scroll_at aimed from this image; " +
+                    "coordinates are normalized 0-1000 across this view (0,0 top-left). A newer screenshot/action image makes this view_id stale and it is rejected.";
                 if (crop is { } zoom)
                 {
                     text = $"Zoomed screenshot of the {RegionLabel(region)} screen ({DescribeCrop(zoom)} normalized over that monitor, " +
-                           $"covering screen rect origin {viewBounds.Left},{viewBounds.Top} size {viewBounds.Width}x{viewBounds.Height} native pixels, shown at {source.Width}x{source.Height}). " +
-                           $"For click_at/scroll_at aimed from THIS zoomed image, pass region=\"{spec}\" together with the same crop_* values " +
-                           "(crop_x=" + $"{zoom.X:0}" + ", crop_y=" + $"{zoom.Y:0}" + ", crop_width=" + $"{zoom.Width:0}" + ", crop_height=" + $"{zoom.Height:0}" + ")" +
-                           " - or omit the crop_* values to aim inside this same zoom; coordinates are normalized 0-1000 across this zoomed image (0,0 top-left). " +
-                           "A full-monitor screenshot, wait or click result clears the zoom.";
+                           $"covering screen rect origin {viewBounds.Left},{viewBounds.Top} size {viewBounds.Width}x{viewBounds.Height} native pixels, shown at {source.Width}x{source.Height})." +
+                           viewHint +
+                           $" This view carries crop_x={zoom.X:0}, crop_y={zoom.Y:0}, crop_width={zoom.Width:0}, crop_height={zoom.Height:0}, region=\"{spec}\"; you do not need to resend crop_* (and conflicting crop_* values are rejected).";
                 }
                 else
                 {
-                    text = $"Screenshot of the {RegionLabel(region)} screen ({source.Width}x{source.Height} pixels, origin {viewBounds.Left},{viewBounds.Top}). " +
-                           $"For click_at/scroll_at aimed from this image, pass region=\"{spec}\" (or omit region to reuse this screenshot's region); coordinates are normalized 0-1000 across this image (0,0 top-left). " +
-                           "To read a small control (dropdown, bookmark label), take another screenshot with crop_x/crop_y/crop_width/crop_height. " +
+                    text = $"Screenshot of the {RegionLabel(region)} screen ({source.Width}x{source.Height} pixels, origin {viewBounds.Left},{viewBounds.Top})." +
+                           viewHint +
+                           $" This view is region=\"{spec}\" (omit region or pass the same value). To read a small control (dropdown, bookmark label), take another screenshot with crop_x/crop_y/crop_width/crop_height. " +
                            "This shows only this monitor: an app missing here is on another monitor, not necessarily behind other windows - check list_windows/display_info for which monitor it is on.";
                 }
-                return (text, "data:image/jpeg;base64," + Convert.ToBase64String(stream.ToArray()), source.Width, source.Height, viewBounds, crop);
+                return (text, "data:image/jpeg;base64," + Convert.ToBase64String(stream.ToArray()), source.Width, source.Height, viewBounds, crop, view.ViewId);
             }
             finally
             {
@@ -1210,30 +1272,37 @@ public static partial class PcTools
             }
         });
 
-    public static async Task<ToolResult> ClickAtAsync(double x, double y, string? button, bool doubleClick, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null)
+    public static async Task<ToolResult> ClickAtAsync(double x, double y, string? button, bool doubleClick, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null)
     {
         if (double.IsNaN(x) || double.IsNaN(y) || x < 0 || x > 1000 || y < 0 || y > 1000)
         {
-            return "Error: x and y must be numbers between 0 and 1000 (normalized screenshot coordinates).";
+            return new ToolResult("Error: x and y must be numbers between 0 and 1000 (normalized screenshot coordinates).",
+                Dispatched: false, InputApplied: false);
         }
 
         var bounds = GetViewBounds(region, crop);
+        if (storedViewBounds is { } storedBounds &&
+            !BrowserViewGeometry.BoundsMatch(storedBounds, bounds))
+        {
+            return new ToolResult(BrowserViewGeometry.GeometryChangedError(null),
+                Dispatched: false, InputApplied: false);
+        }
+        // Dispatch maps through the exact same bounds validated/resolved for the view and
+        // checked by the target/chrome guards (never a recomputed different region).
+        if (storedViewBounds is { } pinnedBounds) bounds = pinnedBounds;
         var (px, py) = MapNormalizedToScreen(x, y, bounds);
 
         var btn = (button ?? "").Trim().ToLowerInvariant();
         if (btn.Length == 0) btn = "left";
-        var (down, up) = btn switch
-        {
-            "right" => (MouseRightDown, MouseRightUp),
-            "middle" => (MouseMiddleDown, MouseMiddleUp),
-            "left" => (MouseLeftDown, MouseLeftUp),
-            _ => (0u, 0u)
-        };
-        if (down == 0) return $"Error: unknown button '{button}' (use left, right or middle).";
+        if (MouseButtonFlags(btn) is null) return new ToolResult($"Error: unknown button '{button}' (use left, right or middle).",
+            Dispatched: false, InputApplied: false);
 
-        // Foreground title before the click: a change afterwards means the click
-        // navigated (link/page load), which gets the longer navigation settle below.
-        var titleBefore = WindowTools.ForegroundTitle();
+        // Observe the target window the click lands in (the task tab when live), not
+        // whatever happened to be foreground: a foreground switch is not navigation.
+        var pointWindow = WindowTools.FindWindowAtPoint(px, py)?.Handle ?? IntPtr.Zero;
+        var targetHandle = ResolveActionTargetHandle(pointWindow);
+        var titleBefore = targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
+        var addressBefore = await ReadTargetAddressAsync(targetHandle, cancellationToken);
 
         // Baseline frame before the click, so the settle poll below can tell the
         // click's effect (a change, then stillness) from a screen that never moved.
@@ -1250,16 +1319,13 @@ public static partial class PcTools
         InputLock.Begin();
         try
         {
-            SetCursorPos(px, py);
-            var clicks = doubleClick ? 2 : 1;
-            result = "";
-            for (var i = 0; i < clicks; i++)
+            var dispatch = await BrowserPointerDispatcher.ClickAsync(
+                RealBrowserUiBackend.Instance, px, py, btn, doubleClick, cancellationToken);
+            if (!dispatch.Dispatched)
             {
-                if (!Send(MouseInput(down), MouseInput(up)))
-                {
-                    return "Error: the click could not be sent (SendInput failed).";
-                }
-                if (i + 1 < clicks) await Task.Delay(120);
+                return new ToolResult(dispatch.Error,
+                    Dispatched: false, InputApplied: false,
+                    TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
             }
 
             result = $"Clicked {btn} at screen ({px},{py}) [normalized {x:0},{y:0}] on the {RegionLabel(region)} screen" +
@@ -1274,13 +1340,36 @@ public static partial class PcTools
         // the settled screen, saving the model a separate wait + screenshot round.
         // A click may navigate, so settle with the navigation-aware poll (full-monitor
         // screenshot, which also clears any zoom the click was aimed from).
-        return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken, titleBefore, navigationPossible: true);
+        var clickSemantics = new ToolResult("", InputApplied: true, Dispatched: true);
+        return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken, titleBefore,
+            navigationPossible: true, semantics: clickSemantics, targetHandle: targetHandle, addressBefore: addressBefore);
     }
 
     public static string TypeText(string? text)
     {
-        if (string.IsNullOrEmpty(text)) return "Error: empty text.";
-        if (text.Length > 1000) return "Error: text is too long (1000 characters max per call).";
+        var result = TypeTextDetailed(text);
+        if (result.Error is not null && result.InsertedEvents == 0)
+        {
+            return result.Error;
+        }
+        if (result.InsertedEvents < result.TotalEvents)
+        {
+            return $"Error: typing partially failed (SendInput inserted {result.InsertedEvents} of {result.TotalEvents} key events).";
+        }
+        return $"Typed {(text ?? "").Length} characters.";
+    }
+
+    /// <summary>Sends Unicode key events and reports the actual SendInput insertion counts (partial-safe).</summary>
+    internal static BrowserTextInputResult TypeTextDetailed(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return new BrowserTextInputResult(false, 0, 0, "Error: empty text.");
+        }
+        if (text.Length > 1000)
+        {
+            return new BrowserTextInputResult(false, 0, 0, "Error: text is too long (1000 characters max per call).");
+        }
 
         var inputs = new List<INPUT>();
         foreach (var ch in text)
@@ -1292,7 +1381,13 @@ public static partial class PcTools
         InputLock.Begin();
         try
         {
-            return Send(inputs.ToArray()) ? $"Typed {text.Length} characters." : "Error: typing failed (SendInput).";
+            var array = inputs.ToArray();
+            var inserted = (int)SendInputCount(array);
+            var dispatched = inserted > 0;
+            var error = inserted == array.Length
+                ? null
+                : $"SendInput inserted {inserted} of {array.Length} key events";
+            return new BrowserTextInputResult(dispatched, inserted, array.Length, error);
         }
         finally
         {
@@ -1302,7 +1397,25 @@ public static partial class PcTools
 
     public static string KeyPress(string? keys)
     {
-        if (!TryParseKeyCombo(keys, out var vks, out var error)) return error;
+        var result = KeyPressDetailed(keys);
+        if (result.TotalEvents == 0)
+        {
+            return result.Error ?? $"Error: key press failed (SendInput).";
+        }
+        if (result.InsertedEvents < result.TotalEvents)
+        {
+            return $"Error: key press partially failed (SendInput inserted {result.InsertedEvents} of {result.TotalEvents} key events).";
+        }
+        return $"Pressed {keys!.Trim()}.";
+    }
+
+    /// <summary>Sends a key combination and reports the actual SendInput insertion counts.</summary>
+    internal static BrowserKeyInputResult KeyPressDetailed(string? keys)
+    {
+        if (!TryParseKeyCombo(keys, out var vks, out var error))
+        {
+            return new BrowserKeyInputResult(false, 0, 0, error);
+        }
 
         var inputs = new List<INPUT>();
         foreach (var vk in vks) inputs.Add(VirtualKeyInput(vk, keyUp: false));
@@ -1311,7 +1424,13 @@ public static partial class PcTools
         InputLock.Begin();
         try
         {
-            return Send(inputs.ToArray()) ? $"Pressed {keys!.Trim()}." : "Error: key press failed (SendInput).";
+            var array = inputs.ToArray();
+            var inserted = (int)SendInputCount(array);
+            var dispatched = inserted > 0;
+            var sendError = inserted == array.Length
+                ? null
+                : $"SendInput inserted {inserted} of {array.Length} key events";
+            return new BrowserKeyInputResult(dispatched, inserted, array.Length, sendError);
         }
         finally
         {
@@ -1333,84 +1452,151 @@ public static partial class PcTools
     /// combine with the shortcut) and the result says the submit was ignored.
     /// </summary>
     public static async Task<ToolResult> TypeTextAndObserveAsync(
-        string? text, string? region, CancellationToken cancellationToken = default, bool submit = false)
+        string? text, string? region, CancellationToken cancellationToken = default, bool submit = false,
+        BrowserTypingTarget target = BrowserTypingTarget.Any)
     {
-        ScreenFingerprint? baseline = null;
-        try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+        var targetHandle = ResolveActionTargetHandle();
+        if (target != BrowserTypingTarget.Any && (!HasLiveTaskTab() || _taskBrowserHandle == IntPtr.Zero))
+        {
+            return new ToolResult(
+                "Refused: this browser task has no dedicated task tab, so site-search/page-field typing is not allowed in the user's browser tab. " +
+                "Create the task tab with open_url or key_press 'ctrl+t' first.",
+                Dispatched: false, InputApplied: false, SubmitAttempted: false, SubmitBlocked: false);
+        }
+        if (target != BrowserTypingTarget.Any) targetHandle = _taskBrowserHandle;
+        var titleBefore = targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
+        var addressBeforeAction = await ReadTargetAddressAsync(targetHandle, cancellationToken);
+        ScreenFingerprint? initialBaseline = null;
+        try { initialBaseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
         catch (OperationCanceledException) { throw; }
         catch { /* settle falls back to the timed poll */ }
 
         var shortcut = (text ?? "").Trim();
         if (IsShortcutNotation(shortcut))
         {
-            var titleBefore = WindowTools.ForegroundTitle();
             var pressed = KeyPress(shortcut);
-            if (pressed.StartsWith("Error:", StringComparison.Ordinal)) return pressed;
+            if (pressed.StartsWith("Error:", StringComparison.Ordinal))
+            {
+                return new ToolResult(pressed, Dispatched: false, InputApplied: false,
+                    TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
+            }
             var shortcutText = pressed + $" (\"{shortcut}\" was sent as a key combination, not typed as text.)";
             if (shortcut.ToLowerInvariant().Replace(" ", "").Replace("control", "ctrl", StringComparison.Ordinal) == "ctrl+l")
             {
-                // Chrome/Edge/Firefox select the URL without visibly changing the page, so
-                // "changed=false" here is expected and does NOT mean the key was ignored.
                 shortcutText += " Ctrl+L focuses the browser address bar; its highlight may barely change the screen. " +
-                                "Type the URL/search text, then press Enter once (or use open_url) - this key press alone did not navigate.";
+                                "Type the URL/search text with type_text target=\"address_bar\", then press Enter once (or use open_url) - this key press alone did not navigate.";
             }
             if (submit)
             {
-                // Enter after a shortcut would press Enter on top of the combination (e.g.
-                // ctrl+enter), not submit a field: report the ignored submit instead.
                 shortcutText += " Note: submit=true was ignored because this is a keyboard shortcut - no Enter was pressed after it.";
             }
             return await SettleAndScreenshotAsync(
-                shortcutText, region, baseline, cancellationToken, titleBefore,
-                navigationPossible: IsNavigationKey(shortcut), reportNoChange: false);
+                shortcutText, region, initialBaseline, cancellationToken, titleBefore,
+                navigationPossible: IsNavigationKey(shortcut), reportNoChange: false,
+                semantics: new ToolResult("", InputApplied: true, Dispatched: true), targetHandle: targetHandle,
+                addressBefore: addressBeforeAction);
         }
 
+        // Backward-compatible target="any" for non-browser apps keeps the original direct
+        // typing behavior (select-all replacement is only for browser fields/site search).
+        var typingWindow = targetHandle != IntPtr.Zero ? WindowTools.FindWindowByHandle(targetHandle) : null;
+        var isBrowserTypingTarget = typingWindow is not null && IsBrowserWindow(typingWindow);
+        if (target == BrowserTypingTarget.Any && !isBrowserTypingTarget)
+        {
+            var legacy = TypeTextDetailed(text);
+            if (!legacy.Dispatched && legacy.InsertedEvents == 0)
+            {
+                return new ToolResult(legacy.Error ?? "Error: typing failed (SendInput).",
+                    Dispatched: false, InputApplied: false,
+                    TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
+            }
+            if (legacy.InsertedEvents < legacy.TotalEvents)
+            {
+                return new ToolResult(
+                    $"PARTIAL input: SendInput inserted only {legacy.InsertedEvents} of {legacy.TotalEvents} key events; " +
+                    "the text is not verified as complete and was not retried.",
+                    InputApplied: false, SubmitAttempted: false, SubmitBlocked: submit,
+                    Dispatched: true,
+                    TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
+            }
+            var legacySemantics = new ToolResult("", InputApplied: true, Dispatched: true);
+            var legacyText = $"Typed {(text ?? "").Length} characters.";
+            if (submit)
+            {
+                try { initialBaseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+                catch (OperationCanceledException) { throw; }
+                catch { /* settle falls back */ }
+                var enterResult = KeyPressDetailed("enter");
+                if (!enterResult.Dispatched)
+                {
+                    return new ToolResult(legacyText + " Enter could not be sent.",
+                        InputApplied: true, SubmitAttempted: false, SubmitBlocked: true, Dispatched: true,
+                        TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
+                }
+                if (enterResult.InsertedEvents < enterResult.TotalEvents)
+                {
+                    // Partial key delivery: records that Enter was attempted, but marked
+                    // blocked/partial so it is never reported as clean success and never
+                    // verifies progress or resets guards.
+                    return new ToolResult(
+                        legacyText + $" PARTIAL Enter input: SendInput inserted {enterResult.InsertedEvents} of {enterResult.TotalEvents} key events; " +
+                        "the submit is not verified as a clean success and was not retried.",
+                        InputApplied: true, SubmitAttempted: true, SubmitBlocked: true, Dispatched: true,
+                        TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
+                }
+                legacySemantics = legacySemantics with { SubmitAttempted = true, SubmitBlocked = false };
+                legacyText += " Pressed Enter.";
+            }
+            return await SettleAndScreenshotAsync(
+                legacyText, region, initialBaseline, cancellationToken, titleBefore,
+                navigationPossible: false, reportNoChange: false,
+                semantics: legacySemantics, targetHandle: targetHandle, addressBefore: addressBeforeAction);
+        }
+
+        // Browser/site typing runs through the fail-safe flow: target validation before
+        // typing, ValuePattern.SetValue+exact readback when available, bounded chunked
+        // keyboard fallback with one correction, partial SendInput reporting, post-type
+        // pre-Enter baseline, and exact-field validation immediately before one Enter.
+        var flow = await BrowserTypingFlow.TypeAndMaybeSubmitAsync(
+            RealBrowserUiBackend.Instance, ScreenBaselineFrameProvider.Instance,
+            targetHandle, text ?? "", region, target, submit, cancellationToken);
+        var semantics = new ToolResult("",
+            InputApplied: flow.InputApplied,
+            SubmitAttempted: flow.SubmitAttempted,
+            SubmitBlocked: flow.SubmitBlocked,
+            FocusKind: flow.FocusKind.ToString(),
+            Dispatched: flow.Dispatched);
+        var resultText = flow.Message + (string.IsNullOrWhiteSpace(flow.RecoveryHint) ? "" : " " + flow.RecoveryHint);
+
+        if (flow.Refused)
+        {
+            return new ToolResult(resultText,
+                InputApplied: flow.InputApplied,
+                SubmitAttempted: flow.SubmitAttempted,
+                SubmitBlocked: flow.SubmitBlocked,
+                FocusKind: flow.FocusKind.ToString(),
+                Dispatched: false,
+                TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
+        }
+
+        ScreenFingerprint? settleBaseline;
         if (submit)
         {
-            // Type + Enter in one round: the address bar/search box is only submitted by
-            // Enter, and a round that stops after typing leaves the query unsubmitted.
-            var titleBefore = WindowTools.ForegroundTitle();
-            var typedAndSubmit = TypeText(text);
-            if (typedAndSubmit.StartsWith("Error:", StringComparison.Ordinal)) return typedAndSubmit;
-
-            // Read the focused field before submitting: a query that landed in the address
-            // bar is a web search, and a field that dropped the first characters ("Konosuba"
-            // -> "uba" in a real log) must not be submitted and read as "no results".
-            var typingCheck = await CheckBrowserTextAfterTypingAsync(text, cancellationToken);
-            if (typingCheck.BlockSubmit)
-            {
-                return await SettleAndScreenshotAsync(
-                    typedAndSubmit + " " + typingCheck.Note,
-                    region, baseline, cancellationToken, titleBefore, navigationPossible: false);
-            }
-
-            var enter = KeyPress("enter");
-            if (enter.StartsWith("Error:", StringComparison.Ordinal)) return enter;
-
-            return await SettleAndScreenshotAsync(
-                $"Typed {(text ?? "").Length} characters and pressed Enter to submit the field." +
-                (typingCheck.Note.Length > 0 ? " " + typingCheck.Note : "") +
-                " If the note says the screen did not change, the submit did not register: click the field once and retry (one submit per query).",
-                region, baseline, cancellationToken, titleBefore, navigationPossible: true);
+            // For a submit, only the NEW post-type/pre-Enter baseline captured after field
+            // readback is used: pixel changes caused by typing alone must never verify it.
+            settleBaseline = flow.PostTypeBaseline is ScreenFingerprint captured ? captured : null;
+        }
+        else
+        {
+            settleBaseline = initialBaseline;
         }
 
-        var typed = TypeText(text);
-        if (typed.StartsWith("Error:", StringComparison.Ordinal)) return typed;
-
-        // A URL typed into the address bar or a page field is only text: the page does not
-        // navigate until Enter, and a click that missed the address bar types it into the
-        // page (a real log showed exactly that being read as "searched, no results").
-        var urlTip = (text ?? "").TrimStart().StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                     (text ?? "").TrimStart().StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-            ? " Note: a URL typed as text only navigates after Enter; if this was meant to open a site, open_url is the reliable way (it opens the URL in the running browser and returns a screenshot of the loaded page). Verify from the screenshot that the URL landed in the address bar before pressing Enter once."
-            : "";
-
-        var typingNote = await CheckBrowserTextAfterTypingAsync(text, cancellationToken);
-        if (typingNote.Note.Length > 0) urlTip += " " + typingNote.Note;
-
-        // A few typed characters may stay under the change threshold, so this settle does
-        // not report "screen did not change" - the attached screenshot is the verification.
-        return await SettleAndScreenshotAsync(typed + urlTip, region, baseline, cancellationToken, reportNoChange: false);
+        var navigationPossible = submit && flow.SubmitAttempted && !flow.SubmitBlocked;
+        return await SettleAndScreenshotAsync(
+            resultText, region, settleBaseline, cancellationToken, titleBefore,
+            navigationPossible: navigationPossible,
+            reportNoChange: submit ? !navigationPossible : false,
+            semantics: semantics, targetHandle: targetHandle, addressBefore: addressBeforeAction);
     }
 
     /// <summary>True for explicit key notation like "ctrl+a", "ctrl+shift+t" or "alt+Tab" (not plain words).</summary>
@@ -1433,29 +1619,64 @@ public static partial class PcTools
     /// first when given, then verifies with a screenshot.
     /// </summary>
     public static async Task<ToolResult> VideoFullscreenAndObserveAsync(
-        string? window, string? region, CancellationToken cancellationToken = default)
+        string? window, string? region, CancellationToken cancellationToken = default, IntPtr intendedHandle = default)
     {
         var activation = "";
+        var fullscreenTarget = intendedHandle;
         if (!string.IsNullOrWhiteSpace(window))
         {
-            activation = WindowTools.ActivateWindow(window);
+            activation = fullscreenTarget != IntPtr.Zero
+                ? WindowTools.ActivateWindowByHandle(fullscreenTarget)
+                : WindowTools.ActivateWindow(window);
             if (activation.StartsWith("Error", StringComparison.Ordinal))
             {
-                return activation + " No fullscreen key was sent; call list_windows to find the window playing the video.";
+                return new ToolResult(activation + " No fullscreen key was sent; call list_windows to find the window playing the video.",
+                    Dispatched: false, InputApplied: false);
             }
             if (activation.Contains("kept focus elsewhere", StringComparison.OrdinalIgnoreCase))
             {
                 // Windows refused to hand focus to the player: the 'f' would land on whatever
                 // window is foreground instead (typing "f" into another app's field). A refusal
                 // must read as an error, not a successful (screen unchanged) fullscreen.
-                return "Error: " + activation +
-                       " No fullscreen key was sent; call list_windows to find the window playing the video.";
+                return new ToolResult("Error: " + activation +
+                       " No fullscreen key was sent; call list_windows to find the window playing the video.",
+                    Dispatched: false, InputApplied: false);
             }
 
             activation += " ";
             try { await Task.Delay(150, cancellationToken); }
             catch (OperationCanceledException) { throw; }
+            if (fullscreenTarget == IntPtr.Zero && WindowTools.FindWindow(window) is { } located)
+            {
+                fullscreenTarget = located.Handle;
+            }
         }
+        else if (fullscreenTarget != IntPtr.Zero && WindowTools.ForegroundHandle() != fullscreenTarget)
+        {
+            activation = WindowTools.ActivateWindowByHandle(fullscreenTarget);
+            if (activation.StartsWith("Error", StringComparison.Ordinal) ||
+                activation.Contains("kept focus elsewhere", StringComparison.OrdinalIgnoreCase))
+            {
+                return new ToolResult("Error: " + activation +
+                       " No fullscreen key was sent; call list_windows to find the window playing the video.",
+                    Dispatched: false, InputApplied: false);
+            }
+            activation += " ";
+            try { await Task.Delay(150, cancellationToken); }
+            catch (OperationCanceledException) { throw; }
+        }
+
+        // The fullscreen key must go to the captured/intended target window, never to the
+        // chat/owner window that might own focus after confirmation.
+        if (fullscreenTarget != IntPtr.Zero && WindowTools.ForegroundHandle() != fullscreenTarget)
+        {
+            return new ToolResult(
+                "Error: the video fullscreen target window is not in the foreground (input would go to another window); " +
+                "No fullscreen key was sent. Activate the playing window and retry.",
+                Dispatched: false, InputApplied: false,
+                TargetHwnd: fullscreenTarget.ToInt64());
+        }
+        if (fullscreenTarget == IntPtr.Zero) fullscreenTarget = ResolveActionTargetHandle();
 
         ScreenFingerprint? baseline = null;
         try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
@@ -1463,7 +1684,11 @@ public static partial class PcTools
         catch { /* settle falls back to the timed poll */ }
 
         var pressed = KeyPress("f");
-        if (pressed.StartsWith("Error:", StringComparison.Ordinal)) return pressed;
+        if (pressed.StartsWith("Error:", StringComparison.Ordinal))
+        {
+            return new ToolResult(pressed, Dispatched: false, InputApplied: false,
+                TargetHwnd: fullscreenTarget != IntPtr.Zero ? fullscreenTarget.ToInt64() : null);
+        }
 
         var text = activation +
                    "Sent the player fullscreen key ('f') to toggle the video's own fullscreen" +
@@ -1471,7 +1696,9 @@ public static partial class PcTools
                    ". If the screenshot does not show the video filling the screen - for example the player is still a small " +
                    "floating/miniplayer window - open the video's own watch page again and retry, or click the player's fullscreen " +
                    "button (usually at the bottom-right of the video).";
-        return await SettleAndScreenshotAsync(text, region, baseline, cancellationToken);
+        return await SettleAndScreenshotAsync(text, region, baseline, cancellationToken,
+            semantics: new ToolResult("", InputApplied: true, Dispatched: true),
+            targetHandle: fullscreenTarget);
     }
 
     /// <summary>
@@ -1498,17 +1725,30 @@ public static partial class PcTools
     /// </summary>
     public static async Task<ToolResult> PressKeyAndObserveAsync(string? keys, string? region, CancellationToken cancellationToken = default)
     {
-        if (!IsNavigationKey(keys)) return KeyPress(keys);
+        if (!IsNavigationKey(keys))
+        {
+            var plain = KeyPress(keys);
+            return new ToolResult(plain,
+                Dispatched: !plain.StartsWith("Error", StringComparison.Ordinal),
+                InputApplied: !plain.StartsWith("Error", StringComparison.Ordinal));
+        }
 
-        var titleBefore = WindowTools.ForegroundTitle();
+        var targetHandle = ResolveActionTargetHandle();
+        var titleBefore = targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
+        var addressBeforeAction = await ReadTargetAddressAsync(targetHandle, cancellationToken);
         ScreenFingerprint? baseline = null;
         try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
         catch (OperationCanceledException) { throw; }
         catch { /* settle falls back to the timed poll */ }
 
         var pressed = KeyPress(keys);
-        if (pressed.StartsWith("Error:", StringComparison.Ordinal)) return pressed;
+        if (pressed.StartsWith("Error:", StringComparison.Ordinal))
+        {
+            return new ToolResult(pressed, Dispatched: false, InputApplied: false,
+                TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
+        }
 
+        var keySemantics = new ToolResult("", InputApplied: true, Dispatched: true);
         var normalized = (keys ?? "").Trim().ToLowerInvariant()
             .Replace(" ", "", StringComparison.Ordinal)
             .Replace("control", "ctrl", StringComparison.Ordinal);
@@ -1518,12 +1758,16 @@ public static partial class PcTools
             // "changed=false" here is expected and does NOT mean the key was ignored.
             return await SettleAndScreenshotAsync(
                 pressed + " Ctrl+L focuses the browser address bar; its highlight may barely change the screen; " +
-                "type the query, then press Enter once or use open_url - this key press alone did not navigate.",
+                "type the query with type_text target=\"address_bar\" (a deliberate browser web search), then press Enter once, " +
+                "or use open_url - this key press alone did not navigate.",
                 region, baseline, cancellationToken, titleBefore,
-                navigationPossible: true, reportNoChange: false);
+                navigationPossible: true, reportNoChange: false, semantics: keySemantics, targetHandle: targetHandle,
+                addressBefore: addressBeforeAction);
         }
 
-        return await SettleAndScreenshotAsync(pressed, region, baseline, cancellationToken, titleBefore, navigationPossible: true);
+        return await SettleAndScreenshotAsync(pressed, region, baseline, cancellationToken, titleBefore,
+            navigationPossible: true, semantics: keySemantics, targetHandle: targetHandle,
+            addressBefore: addressBeforeAction);
     }
 
     /// <summary>
@@ -1623,20 +1867,30 @@ public static partial class PcTools
         return true;
     }
 
-    public static async Task<ToolResult> ScrollAtAsync(double x, double y, double deltaY, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null)
+    public static async Task<ToolResult> ScrollAtAsync(double x, double y, double deltaY, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null)
     {
         if (double.IsNaN(x) || double.IsNaN(y) || x < 0 || x > 1000 || y < 0 || y > 1000)
         {
-            return "Error: x and y must be numbers between 0 and 1000 (normalized screenshot coordinates).";
+            return new ToolResult("Error: x and y must be numbers between 0 and 1000 (normalized screenshot coordinates).",
+                Dispatched: false, InputApplied: false);
         }
         if (double.IsNaN(deltaY) || deltaY == 0)
         {
-            return "Error: delta_y must be a non-zero number of wheel clicks (positive = down).";
+            return new ToolResult("Error: delta_y must be a non-zero number of wheel clicks (positive = down).",
+                Dispatched: false, InputApplied: false);
         }
 
         var steps = (int)Math.Clamp(Math.Round(deltaY), -50, 50);
         var bounds = GetViewBounds(region, crop);
+        if (storedViewBounds is { } storedBounds &&
+            !BrowserViewGeometry.BoundsMatch(storedBounds, bounds))
+        {
+            return new ToolResult(BrowserViewGeometry.GeometryChangedError(null),
+                Dispatched: false, InputApplied: false);
+        }
+        if (storedViewBounds is { } pinnedBounds) bounds = pinnedBounds;
         var (px, py) = MapNormalizedToScreen(x, y, bounds);
+        var targetHandle = ResolveActionTargetHandle(WindowTools.FindWindowAtPoint(px, py)?.Handle ?? IntPtr.Zero);
 
         ScreenFingerprint? baseline = null;
         try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
@@ -1647,10 +1901,14 @@ public static partial class PcTools
         InputLock.Begin();
         try
         {
-            SetCursorPos(px, py);
-            // Positive delta = page down = wheel rotated away from the user (negative data).
-            var sent = Send(MouseInput(MouseWheel, unchecked((uint)(-steps * 120))));
-            if (!sent) return "Error: scrolling failed (SendInput).";
+            var dispatch = await BrowserPointerDispatcher.ScrollAsync(
+                RealBrowserUiBackend.Instance, px, py, steps, cancellationToken);
+            if (!dispatch.Dispatched)
+            {
+                return new ToolResult(dispatch.Error,
+                    Dispatched: false, InputApplied: false,
+                    TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
+            }
 
             result = $"Scrolled {(steps > 0 ? "down" : "up")} {Math.Abs(steps)} wheel click(s) at screen ({px},{py}) [normalized {x:0},{y:0}]" +
                      (crop is { } zoom ? $" inside the zoomed view ({DescribeCrop(zoom)})." : ".");
@@ -1660,7 +1918,8 @@ public static partial class PcTools
             InputLock.End();
         }
 
-        return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken);
+        return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken,
+            semantics: new ToolResult("", InputApplied: true, Dispatched: true), targetHandle: targetHandle);
     }
 
     // Win32 input ----------------------------------------------------------
@@ -1717,9 +1976,75 @@ public static partial class PcTools
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetCursorPos(int x, int y);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    /// <summary>
+    /// Places the cursor at the exact screen pixel and reads it back. A failed placement or
+    /// readback mismatch returns Placed=false with the actual error; callers must send no
+    /// mouse input in that case (never click at the old cursor position).
+    /// </summary>
+    internal static BrowserCursorPlacement TryPlaceCursorCore(int x, int y)
+    {
+        try
+        {
+            if (!SetCursorPos(x, y))
+            {
+                var error = Marshal.GetLastWin32Error();
+                return new BrowserCursorPlacement(false, x, y, $"SetCursorPos({x},{y}) failed (Win32 error {error})");
+            }
+            if (!GetCursorPos(out var point))
+            {
+                var error = Marshal.GetLastWin32Error();
+                return new BrowserCursorPlacement(false, x, y, $"GetCursorPos failed (Win32 error {error})");
+            }
+            if (point.X != x || point.Y != y)
+            {
+                return new BrowserCursorPlacement(false, point.X, point.Y,
+                    $"cursor readback is at ({point.X},{point.Y}) instead of requested ({x},{y})");
+            }
+            return new BrowserCursorPlacement(true, point.X, point.Y, null);
+        }
+        catch (Exception ex)
+        {
+            return new BrowserCursorPlacement(false, x, y, ex.Message);
+        }
+    }
+
+    private static (uint Down, uint Up)? MouseButtonFlags(string? button) => (button ?? "").Trim().ToLowerInvariant() switch
+    {
+        "right" => (MouseRightDown, MouseRightUp),
+        "middle" => (MouseMiddleDown, MouseMiddleUp),
+        "left" => (MouseLeftDown, MouseLeftUp),
+        _ => null
+    };
+
+    internal static async Task<bool> SendClickEventsCoreAsync(string button, bool doubleClick, CancellationToken cancellationToken)
+    {
+        if (MouseButtonFlags(button) is not { } flags) return false;
+        var clicks = doubleClick ? 2 : 1;
+        for (var i = 0; i < clicks; i++)
+        {
+            if (!Send(MouseInput(flags.Down), MouseInput(flags.Up))) return false;
+            if (i + 1 < clicks) await Task.Delay(120, cancellationToken);
+        }
+        return true;
+    }
+
+    internal static bool SendScrollEventCore(int deltaSteps) =>
+        Send(MouseInput(MouseWheel, unchecked((uint)(-deltaSteps * 120))));
 
     private static INPUT MouseInput(uint flags, uint data = 0) => new()
     {
@@ -1741,6 +2066,9 @@ public static partial class PcTools
 
     private static bool Send(params INPUT[] inputs) =>
         inputs.Length > 0 && SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>()) == inputs.Length;
+
+    private static uint SendInputCount(INPUT[] inputs) =>
+        inputs.Length == 0 ? 0u : SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
 
     private static int CountOccurrences(string text, string value)
     {

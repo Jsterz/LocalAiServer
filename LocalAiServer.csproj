@@ -13,7 +13,7 @@
     <ApplicationManifest>app.manifest.xml</ApplicationManifest>
     <Product>Local AI Server</Product>
     <AssemblyTitle>Local AI Server</AssemblyTitle>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
     <!-- Restore RID assets for both debug and release so Clean/Publish do not fail after switching configurations. -->
@@ -21,15 +21,18 @@
   </PropertyGroup>
 
   <!--
-    Release builds publish a single framework-dependent exe into bin\Release
-    (SelfContained=false, so the .NET 10 Desktop Runtime must be installed,
-    as the README states). Intermediate build output goes to bin\Release\_build.
-    Debug builds keep the normal bin\Debug\net10.0-windows layout.
+    Release builds publish one compressed, self-contained single-file exe into
+    bin\Release (SelfContained=true with the .NET runtime bundled, so no
+    installed .NET 10 Desktop Runtime is required). Intermediate build output
+    goes to bin\Release\_build. Debug builds keep the normal
+    bin\Debug\net10.0-windows layout. Trimming and ReadyToRun are intentionally
+    not enabled to avoid WPF compatibility risk.
   -->
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <SelfContained>false</SelfContained>
+    <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
@@ -64,53 +67,137 @@
   </Target>
 
   <!--
-    Clean deletes build output only, in every configuration. User data under
-    bin\$(Configuration) survives:
+    Clean empties bin\$(Configuration) in every configuration. Every
+    descendant file is deleted and every child directory is removed
+    recursively — including the TFM folder, Release _build and publish
+    output, and any runtime-data folders placed there. Nothing under the
+    configuration folder is preserved, so user data must live outside bin.
 
-      - the runtime folders AiModels (the user's model files) and Resources
-        (their reference documents) with all their contents, wherever they
-        sit: at the configuration root (next to the published Release exe),
-        in the TFM subfolder (the Debug exe), or under _build (the
-        intermediate Release output);
-      - LocalAiServer.json (settings, with the DPAPI-encrypted API keys)
-        plus its LocalAiServer.json.tmp/.bak save siblings, plus
-        LocalAiServer.log and startup-error.log, at the same three levels.
-
-    Everything else under bin\$(Configuration) — the published exe, the
-    _build output and any other build artifact — is deleted file by file.
-    The runtime folders and the TFM/_build shells are removed afterwards
-    only when nothing remains inside them (the lists below are re-globbed
-    after the delete, so a folder is dropped only once it is provably
-    empty). bin\$(Configuration) itself is never removed.
+    The target resolves its root only to
+    $(MSBuildProjectDirectory)\bin\$(Configuration) and fails the build if
+    that path is empty or resolves anywhere else. The configuration
+    directory itself is never removed and is recreated if missing, leaving
+    an existing empty folder with zero files and zero subdirectories.
   -->
+  <!-- Safe recursive enumeration for Clean: skips reparse points (junctions/symlinks)
+       so deletion inputs can never resolve outside bin\$(Configuration), and clears
+       read-only attributes on enumerated files before the Delete task runs. -->
+  <UsingTask TaskName="EnumerateCleanConfigurationEntries"
+             TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Root ParameterType="System.String" Required="true" />
+      <Files ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+      <Directories ParameterType="Microsoft.Build.Framework.ITaskItem[]" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        Files = new ITaskItem[0];
+        Directories = new ITaskItem[0];
+        if (string.IsNullOrWhiteSpace(Root))
+        {
+            Log.LogError("EnumerateCleanConfigurationEntries: clean root is empty; refusing to enumerate.");
+            return false;
+        }
+        if (!Directory.Exists(Root)) return true;
+        // Manual recursive enumeration that skips reparse points (junctions/symlinks)
+        // entirely, so Delete/RemoveDir inputs can never resolve outside the root.
+        var files = new List<ITaskItem>();
+        var directories = new List<ITaskItem>();
+        var pending = new Stack<string>();
+        pending.Push(Root);
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            IEnumerable<string> entries;
+            try
+            {
+                entries = Directory.EnumerateFileSystemEntries(current);
+            }
+            catch
+            {
+                continue;
+            }
+            foreach (var entry in entries)
+            {
+                FileAttributes attributes;
+                try
+                {
+                    attributes = File.GetAttributes(entry);
+                }
+                catch
+                {
+                    continue;
+                }
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    // Never follow or delete junctions/symlinks (could point outside bin).
+                    continue;
+                }
+                if ((attributes & FileAttributes.Directory) != 0)
+                {
+                    directories.Add(new TaskItem(entry));
+                    pending.Push(entry);
+                }
+                else
+                {
+                    try
+                    {
+                        if ((attributes & FileAttributes.ReadOnly) != 0)
+                        {
+                            File.SetAttributes(entry, attributes & ~FileAttributes.ReadOnly);
+                        }
+                    }
+                    catch
+                    {
+                        // Best effort: Delete runs with ContinueOnError="WarnAndContinue".
+                    }
+                    files.Add(new TaskItem(entry));
+                }
+            }
+        }
+        directories.Sort((left, right) => right.ItemSpec.Length.CompareTo(left.ItemSpec.Length));
+        Files = files.ToArray();
+        Directories = directories.ToArray();
+        return true;
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
   <Target Name="CleanConfigurationOutput" AfterTargets="Clean">
     <PropertyGroup>
-      <_CleanRoot>$(MSBuildProjectDirectory)\bin\$(Configuration)</_CleanRoot>
+      <CleanConfigurationRoot>$(MSBuildProjectDirectory)\bin\$(Configuration)</CleanConfigurationRoot>
+      <_CleanRootFull>$([System.IO.Path]::GetFullPath('$(CleanConfigurationRoot)'))</_CleanRootFull>
+      <_CleanProjectFull>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)'))</_CleanProjectFull>
     </PropertyGroup>
-    <ItemGroup>
-      <!-- Runtime folders that must survive Clean. -->
-      <_RuntimeFolderFiles Include="$(_CleanRoot)\AiModels\**\*;$(_CleanRoot)\Resources\**\*;$(_CleanRoot)\$(TargetFramework)\AiModels\**\*;$(_CleanRoot)\$(TargetFramework)\Resources\**\*;$(_CleanRoot)\_build\AiModels\**\*;$(_CleanRoot)\_build\Resources\**\*" />
-      <!-- Settings and log files that must survive Clean. -->
-      <_RuntimeDataFiles Include="$(_CleanRoot)\LocalAiServer.json;$(_CleanRoot)\LocalAiServer.json.tmp;$(_CleanRoot)\LocalAiServer.json.bak;$(_CleanRoot)\LocalAiServer.log;$(_CleanRoot)\startup-error.log;$(_CleanRoot)\$(TargetFramework)\LocalAiServer.json;$(_CleanRoot)\$(TargetFramework)\LocalAiServer.json.tmp;$(_CleanRoot)\$(TargetFramework)\LocalAiServer.json.bak;$(_CleanRoot)\$(TargetFramework)\LocalAiServer.log;$(_CleanRoot)\$(TargetFramework)\startup-error.log;$(_CleanRoot)\_build\LocalAiServer.json;$(_CleanRoot)\_build\LocalAiServer.json.tmp;$(_CleanRoot)\_build\LocalAiServer.json.bak;$(_CleanRoot)\_build\LocalAiServer.log;$(_CleanRoot)\_build\startup-error.log" />
-      <!-- Build artifacts only: the whole configuration tree minus the preserved files above. -->
-      <_ConfigurationOutput Include="$(_CleanRoot)\**\*"
-                            Exclude="@(_RuntimeFolderFiles);@(_RuntimeDataFiles)" />
-    </ItemGroup>
-    <!-- File-based delete for every configuration; bin\$(Configuration) itself is never RemoveDir'd. -->
-    <Delete Files="@(_ConfigurationOutput)" />
 
-    <!-- Re-glob after the delete: whatever still exists must survive, so a folder is removed only when empty. -->
-    <ItemGroup>
-      <_RootRuntimeFolderRemainder Include="$(_CleanRoot)\AiModels\**\*;$(_CleanRoot)\Resources\**\*" />
-      <_TfmRemainder Include="$(_CleanRoot)\$(TargetFramework)\**\*" />
-      <_BuildRemainder Include="$(_CleanRoot)\_build\**\*" />
-    </ItemGroup>
-    <RemoveDir Directories="$(_CleanRoot)\AiModels;$(_CleanRoot)\Resources"
-               Condition="'@(_RootRuntimeFolderRemainder)' == ''" />
-    <RemoveDir Directories="$(_CleanRoot)\$(TargetFramework)"
-               Condition="'@(_TfmRemainder)' == ''" />
-    <RemoveDir Directories="$(_CleanRoot)\_build"
-               Condition="'@(_BuildRemainder)' == ''" />
+    <!-- Refuse to run if property expansion could point outside bin\$(Configuration). -->
+    <Error Condition="'$(Configuration)' == ''"
+           Text="CleanConfigurationOutput: Configuration is empty; refusing to clean an unresolved path." />
+    <Error Condition="'$(MSBuildProjectDirectory)' == ''"
+           Text="CleanConfigurationOutput: MSBuildProjectDirectory is empty; refusing to clean an unresolved path." />
+    <Error Condition="'$(_CleanRootFull)' != '$(_CleanProjectFull)\bin\$(Configuration)'"
+           Text="CleanConfigurationOutput: resolved root '$(_CleanRootFull)' is not $(MSBuildProjectDirectory)\bin\$(Configuration); refusing to clean." />
+
+    <!-- Enumerate descendants without following junctions/symlinks. -->
+    <EnumerateCleanConfigurationEntries Root="$(CleanConfigurationRoot)"
+                                        Condition="Exists('$(CleanConfigurationRoot)')">
+      <Output TaskParameter="Files" ItemName="_CleanFiles" />
+      <Output TaskParameter="Directories" ItemName="_CleanDirectories" />
+    </EnumerateCleanConfigurationEntries>
+
+    <!-- Delete every descendant file, including runtime-data files and folders.
+         Continue on per-file failures so cleanup still processes the rest. -->
+    <Delete Files="@(_CleanFiles)" ContinueOnError="WarnAndContinue"
+            Condition="Exists('$(CleanConfigurationRoot)')" />
+
+    <!-- Recursively remove every child directory (deepest first); the configuration
+         root itself stays. Continue on a locked directory so the rest is cleaned. -->
+    <RemoveDir Directories="@(_CleanDirectories)" ContinueOnError="WarnAndContinue"
+               Condition="Exists('$(CleanConfigurationRoot)')" />
+
+    <!-- Keep or recreate bin\$(Configuration): exists, zero files, zero subdirectories. -->
+    <MakeDir Directories="$(CleanConfigurationRoot)" />
   </Target>
 
 </Project>

@@ -4,15 +4,16 @@ using System.Windows.Input;
 namespace LocalAiServer.Services;
 
 /// <summary>
-/// Converts between the stored hotkey string (e.g. "Ctrl+Win+Tab") and WPF
+/// Converts between the stored hotkey string (e.g. "Ctrl+Shift+OemTilde") and WPF
 /// <see cref="ModifierKeys"/>/<see cref="Key"/> pairs. The stored form uses
-/// <see cref="Key"/> enum names ("D1" for the 1 key); the display form is prettier.
-/// A usable global hotkey needs at least Ctrl, Alt or Windows so it never
-/// swallows plain typing.
+/// <see cref="Key"/> enum names ("D1" for the 1 key, "OemTilde" for the backtick key);
+/// the display form is prettier ("Ctrl+Shift+`"). A literal backtick is accepted
+/// when parsing as an alias for "OemTilde". A usable global hotkey needs at least
+/// Ctrl, Alt or Windows so it never swallows plain typing.
 /// </summary>
 public static class HotkeyGesture
 {
-    public const string DefaultGesture = "Ctrl+Win+Tab";
+    public const string DefaultGesture = "Ctrl+Shift+OemTilde";
 
     public static bool HasRequiredModifier(ModifierKeys modifiers) =>
         (modifiers & (ModifierKeys.Control | ModifierKeys.Alt | ModifierKeys.Windows)) != 0;
@@ -56,7 +57,12 @@ public static class HotkeyGesture
         }
 
         var keyToken = parts[^1].Trim();
-        if (keyToken.Length == 1 && char.IsDigit(keyToken[0]))
+        if (keyToken == "`")
+        {
+            // Accept the displayed backtick as an alias for the stored OemTilde key.
+            keyToken = nameof(Key.OemTilde);
+        }
+        else if (keyToken.Length == 1 && char.IsDigit(keyToken[0]))
         {
             keyToken = "D" + keyToken;
         }
@@ -71,10 +77,10 @@ public static class HotkeyGesture
         return HasRequiredModifier(modifiers);
     }
 
-    /// <summary>Stored form, e.g. modifiers Ctrl+Win + Key.Tab → "Ctrl+Win+Tab".</summary>
+    /// <summary>Stored form, e.g. modifiers Ctrl+Shift + Key.OemTilde → "Ctrl+Shift+OemTilde".</summary>
     public static string Format(ModifierKeys modifiers, Key key) => FormatCore(modifiers, key, display: false);
 
-    /// <summary>UI form, e.g. "Ctrl+Win+Tab", digit keys shown without the enum's "D" prefix.</summary>
+    /// <summary>UI form, e.g. "Ctrl+Shift+`", digit keys shown without the enum's "D" prefix.</summary>
     public static string FormatDisplay(ModifierKeys modifiers, Key key) => FormatCore(modifiers, key, display: true);
 
     /// <summary>UI form of a stored gesture; empty/invalid gestures display as "None".</summary>
@@ -94,10 +100,19 @@ public static class HotkeyGesture
         if ((modifiers & ModifierKeys.Shift) != 0) parts += "Shift+";
         if ((modifiers & ModifierKeys.Windows) != 0) parts += "Win+";
 
-        var keyName = key.ToString();
-        if (display && keyName.Length == 2 && keyName[0] == 'D' && char.IsDigit(keyName[1]))
+        // Key.OemTilde has a duplicate Oem3 enum name; pin the canonical
+        // stored token to "OemTilde" instead of relying on Enum.ToString().
+        var keyName = key == Key.OemTilde ? nameof(Key.OemTilde) : key.ToString();
+        if (display)
         {
-            keyName = keyName[1].ToString();
+            if (key == Key.OemTilde)
+            {
+                keyName = "`";
+            }
+            else if (keyName.Length == 2 && keyName[0] == 'D' && char.IsDigit(keyName[1]))
+            {
+                keyName = keyName[1].ToString();
+            }
         }
 
         return parts + keyName;

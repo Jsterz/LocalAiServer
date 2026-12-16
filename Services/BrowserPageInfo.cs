@@ -204,7 +204,7 @@ internal static class BrowserPageInfo
     /// page of the same site) must read as <see cref="AddressBarWriteResult.Failed"/> so the
     /// caller retries through the keyboard instead of pressing Enter on an unverified bar.
     /// </summary>
-    private static bool AddressBarValueLooksLikeUrl(string? value, string url)
+    internal static bool AddressBarValueLooksLikeUrl(string? value, string url)
     {
         if (string.IsNullOrWhiteSpace(value)) return false;
         return string.Equals(
@@ -213,11 +213,16 @@ internal static class BrowserPageInfo
             StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Shared full-URI comparison (scheme and one trailing slash stripped) used by the
+    /// address-bar writer/readback and by URL verification throughout the agent.</summary>
+    internal static bool AddressBarValueMatches(string? value, string url) =>
+        AddressBarValueLooksLikeUrl(value, url);
+
     /// <summary>
     /// Address-bar value without its scheme and one trailing slash, trimmed and lowercased,
     /// so "https://example.com/" and "example.com" compare equal.
     /// </summary>
-    private static string NormalizeAddressBarText(string? text)
+    internal static string NormalizeAddressBarText(string? text)
     {
         var value = (text ?? "").Trim();
         var scheme = value.IndexOf("://", StringComparison.Ordinal);
@@ -343,6 +348,86 @@ internal static class BrowserPageInfo
         }
     }
 
+    /// <summary>
+    /// Prefers UI Automation ValuePattern.SetValue on the currently focused field, followed
+    /// by exact readback. Returns CanSet=false when no editable ValuePattern is available
+    /// (the caller then uses the bounded keyboard fallback); ReadOnly=true refuses input.
+    /// </summary>
+    internal static async Task<BrowserFieldWriteResult> TrySetFocusedValueAsync(
+        IntPtr hwnd, string value, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return new BrowserFieldWriteResult(false, false, false, null, "no target window");
+        }
+        try
+        {
+            return await Task.Run(() => SetFocusedValue(hwnd, value, cancellationToken))
+                .WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancellation must stop typing, never fall through to the keyboard fallback.
+            throw;
+        }
+        catch
+        {
+            return new BrowserFieldWriteResult(false, false, false, null, "UI Automation unavailable or timed out");
+        }
+    }
+
+    private static BrowserFieldWriteResult SetFocusedValue(
+        IntPtr hwnd, string value, CancellationToken cancellationToken)
+    {
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            AutomationElement? focused;
+            try { focused = AutomationElement.FocusedElement; }
+            catch { return new BrowserFieldWriteResult(false, false, false, null, "focused element unavailable"); }
+            if (focused is null || !BelongsToWindow(focused, hwnd, cancellationToken))
+            {
+                return new BrowserFieldWriteResult(false, false, false, null, "focused element is not in the target window");
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!focused.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) ||
+                pattern is not ValuePattern valuePattern)
+            {
+                return new BrowserFieldWriteResult(false, false, false, null, "no ValuePattern on focused element");
+            }
+
+            bool readOnly;
+            try { readOnly = valuePattern.Current.IsReadOnly; }
+            catch { return new BrowserFieldWriteResult(false, false, false, null, "read-only state unavailable"); }
+            if (readOnly)
+            {
+                return new BrowserFieldWriteResult(true, true, false, null, "focused field is read-only");
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            try { valuePattern.SetValue(value); }
+            catch (Exception ex)
+            {
+                return new BrowserFieldWriteResult(true, false, false, null, ex.Message);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            string readback;
+            try { readback = valuePattern.Current.Value ?? ""; }
+            catch { return new BrowserFieldWriteResult(true, false, false, null, "readback failed"); }
+            var applied = string.Equals(readback, value, StringComparison.Ordinal);
+            return new BrowserFieldWriteResult(true, false, applied, readback, applied ? null : "readback did not match exactly");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new BrowserFieldWriteResult(false, false, false, null, ex.Message);
+        }
+    }
+
     private static BrowserFocus? ReadFocus(IntPtr hwnd, CancellationToken cancellationToken)
     {
         try
@@ -402,7 +487,7 @@ internal static class BrowserPageInfo
                 if (focused.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) &&
                     pattern is ValuePattern valuePattern)
                 {
-                    value = (valuePattern.Current.Value ?? "").Trim();
+                    value = valuePattern.Current.Value ?? "";
                 }
             }
             catch { /* focus kind is still useful without its value */ }
@@ -450,21 +535,24 @@ internal static class BrowserPageInfo
 
     /// <summary>
     /// Best-effort UIA read of where the page content of browser window <paramref name="hwnd"/>
-    /// starts and ends, used to refuse clicks that would land on the browser's own chrome
-    /// (tab strip, bookmarks toolbar, address bar). Null when UIA cannot read the window: the
-    /// caller must then allow the click rather than block a legitimate one. Honors
+    /// starts and ends, used with point/ancestor classification to refuse clicks on the
+    /// browser's own chrome (tab strip, bookmarks toolbar, address bar). Null means UIA
+    /// could not read the bounds: the chrome policy then treats unknown targets in the top
+    /// chrome band conservatively as chrome (refused), not as automatically allowed. Honors
     /// <paramref name="timeout"/> so a hung browser cannot stall the agent; never throws
-    /// (except cancellation). Results are cached briefly so the pre- and post-confirmation
-    /// checks of one click share a single UIA scan.
+    /// (except cancellation). Results are cached briefly against the window rectangle so the
+    /// pre- and post-confirmation checks of one click share a scan unless the window moved.
     /// </summary>
     internal static async Task<PageContentBounds?> TryGetPageContentBoundsAsync(
         IntPtr hwnd, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         if (hwnd == IntPtr.Zero) return null;
+        var currentWindowRect = WindowTools.TryGetWindowRect(hwnd);
 
         lock (PageBoundsCacheLock)
         {
             if (_pageBoundsHwnd == hwnd &&
+                _pageBoundsWindowRect == currentWindowRect &&
                 _pageBoundsCached is { } cached &&
                 DateTime.UtcNow - _pageBoundsAtUtc <= PageBoundsCacheTtl)
             {
@@ -481,6 +569,7 @@ internal static class BrowserPageInfo
                 lock (PageBoundsCacheLock)
                 {
                     _pageBoundsHwnd = hwnd;
+                    _pageBoundsWindowRect = currentWindowRect;
                     _pageBoundsAtUtc = DateTime.UtcNow;
                     _pageBoundsCached = found;
                 }
@@ -497,9 +586,142 @@ internal static class BrowserPageInfo
         }
     }
 
+    /// <summary>Invalidates cached/inferred page bounds after a window move/resize/state or layout change.</summary>
+    internal static void InvalidatePageContentBoundsCache()
+    {
+        lock (PageBoundsCacheLock)
+        {
+            _pageBoundsCached = null;
+            _pageBoundsHwnd = IntPtr.Zero;
+            _pageBoundsWindowRect = null;
+            _pageBoundsAtUtc = DateTime.MinValue;
+        }
+    }
+
+    /// <summary>
+    /// Classifies the UI Automation element at screen point (x,y) inside browser window
+    /// hwnd: Page for a Document/page content, Chrome for tab strip/address bar/bookmark
+    /// controls, Unknown when UIA cannot tell. Never throws; bounded by timeout.
+    /// </summary>
+    internal static async Task<BrowserPointClassification> TryClassifyPointAsync(
+        IntPtr hwnd, int x, int y, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (hwnd == IntPtr.Zero)
+        {
+            return new BrowserPointClassification(BrowserPointClass.Unknown, "no target window");
+        }
+        try
+        {
+            return await Task.Run(() => ClassifyPoint(hwnd, x, y, cancellationToken))
+                .WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return new BrowserPointClassification(BrowserPointClass.Unknown, "cancelled");
+        }
+        catch
+        {
+            return new BrowserPointClassification(BrowserPointClass.Unknown, "UI Automation unavailable");
+        }
+    }
+
+    private static BrowserPointClassification ClassifyPoint(
+        IntPtr hwnd, int x, int y, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return new BrowserPointClassification(BrowserPointClass.Unknown, "cancelled");
+            }
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root is null)
+            {
+                return new BrowserPointClassification(BrowserPointClass.Unknown, "window unavailable");
+            }
+            AutomationElement? element;
+            try { element = AutomationElement.FromPoint(new System.Windows.Point(x, y)); }
+            catch { element = null; }
+            if (element is null || !BelongsToWindow(element, hwnd, cancellationToken))
+            {
+                return new BrowserPointClassification(BrowserPointClass.Unknown, "point element not in target window");
+            }
+
+            AutomationElement? current = element;
+            string? editInChrome = null;
+            for (var depth = 0; current is not null && depth < 24; depth++)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return new BrowserPointClassification(BrowserPointClass.Unknown, "cancelled");
+                }
+
+                ControlType controlType;
+                try { controlType = current.Current.ControlType; }
+                catch { controlType = null!; }
+                string automationId;
+                string name;
+                try { automationId = current.Current.AutomationId ?? ""; }
+                catch { automationId = ""; }
+                try { name = current.Current.Name ?? ""; }
+                catch { name = ""; }
+
+                if (controlType == ControlType.Document)
+                {
+                    return new BrowserPointClassification(BrowserPointClass.Page, "page document/content");
+                }
+                if (AddressBarAutomationIds.Any(id =>
+                        string.Equals(id, automationId, StringComparison.OrdinalIgnoreCase)) ||
+                    automationId.Contains("urlbar", StringComparison.OrdinalIgnoreCase) ||
+                    automationId.Contains("omnibox", StringComparison.OrdinalIgnoreCase))
+                {
+                    return new BrowserPointClassification(BrowserPointClass.Chrome, "address bar");
+                }
+                if (controlType == ControlType.TabItem)
+                {
+                    return new BrowserPointClassification(BrowserPointClass.Chrome, "tab strip");
+                }
+                var lowerName = name.ToLowerInvariant();
+                var lowerId = automationId.ToLowerInvariant();
+                if (lowerId.Contains("bookmark", StringComparison.Ordinal) ||
+                    lowerName.Contains("bookmark", StringComparison.Ordinal) ||
+                    lowerId is "tabstoolbar" or "nav-bar" or "toolbarbuttons" or "urlbar" ||
+                    lowerName is "back" or "forward" or "reload" or "home" or "bookmarks toolbar" or "bookmarks")
+                {
+                    return new BrowserPointClassification(BrowserPointClass.Chrome, "browser toolbar/bookmark control");
+                }
+                if (controlType == ControlType.ToolBar && ToolbarLooksLikeChrome(current))
+                {
+                    return new BrowserPointClassification(BrowserPointClass.Chrome, "browser toolbar");
+                }
+                if (controlType == ControlType.Edit || controlType == ControlType.ComboBox)
+                {
+                    editInChrome ??= "edit control";
+                }
+
+                try { current = TreeWalker.ControlViewWalker.GetParent(current); }
+                catch { break; }
+            }
+
+            // An Edit without a page Document ancestor is only treated as page content by
+            // the conservative top-band rule in the policy; leave it Unknown here.
+            if (editInChrome is not null)
+            {
+                return new BrowserPointClassification(BrowserPointClass.Unknown,
+                    "edit control without a page Document ancestor");
+            }
+            return new BrowserPointClassification(BrowserPointClass.Unknown, "no page document/chrome marker");
+        }
+        catch
+        {
+            return new BrowserPointClassification(BrowserPointClass.Unknown, "classification failed");
+        }
+    }
+
     private static readonly object PageBoundsCacheLock = new();
     private static readonly TimeSpan PageBoundsCacheTtl = TimeSpan.FromMilliseconds(700);
     private static IntPtr _pageBoundsHwnd;
+    private static System.Drawing.Rectangle? _pageBoundsWindowRect;
     private static DateTime _pageBoundsAtUtc;
     private static PageContentBounds? _pageBoundsCached;
 

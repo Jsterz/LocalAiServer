@@ -114,12 +114,6 @@ public sealed class ChatController : INotifyPropertyChanged
     // monitor, so coordinates aimed from a monitor-2 screenshot cannot land on primary.
     private string? _lastScreenshotRegion;
 
-    // Zoom crop of the most recent screenshot when the model asked for a cropped view:
-    // click_at/scroll_at coordinates aimed from that image map inside this crop (when
-    // they omit crop_*). Every full-monitor result (wait/click/scroll/key/type/open)
-    // clears it, matching the full-monitor screenshot such results attach.
-    private PcTools.ScreenshotCrop? _lastScreenshotCrop;
-
     // Task epoch: only messages in the current epoch are sent to the model. A reply
     // that used tools (an agent task) closes the epoch whether it finished or failed, so
     // the next task starts with a fresh, small prompt instead of resending every previous
@@ -359,7 +353,6 @@ public sealed class ChatController : INotifyPropertyChanged
         }
 
         _lastScreenshotRegion = null;
-        _lastScreenshotCrop = null;
         Messages.Add(assistant);
         RenderPlanActivity(); // no-op unless a carried plan was restored
         PruneOldMessages();
@@ -616,7 +609,6 @@ public sealed class ChatController : INotifyPropertyChanged
             _planNotes.Clear();
             _planTouchedThisReply = false;
             _lastScreenshotRegion = null;
-            _lastScreenshotCrop = null;
 
             if ((_replyUsedTools && (finishedAgentTask || hardFailed || incompleteTask)) || overflowed)
             {
@@ -759,7 +751,6 @@ public sealed class ChatController : INotifyPropertyChanged
         _continuationSummary = null;
         _carriedPlan = null;
         _lastScreenshotRegion = null;
-        _lastScreenshotCrop = null;
 
         // The next conversation must not steer its browser into this conversation's task tab.
         PcTools.ForgetTaskTab();
@@ -1178,17 +1169,12 @@ public sealed class ChatController : INotifyPropertyChanged
     private string? ResolveRegion(string? explicitRegion) =>
         !string.IsNullOrWhiteSpace(explicitRegion) ? explicitRegion.Trim() : _lastScreenshotRegion;
 
-    /// <summary>
-    /// Remembers the view a result's screenshot shows: its region always, and its zoom
-    /// crop when given (only the screenshot tool passes one). Full-monitor results
-    /// (wait/click/scroll/key/type/open) therefore clear any remembered zoom.
-    /// </summary>
-    private void RememberScreenshotRegion(string? region, ToolResult result, PcTools.ScreenshotCrop? crop = null)
+    /// <summary>Remembers the screen region of the most recent result image for default region arguments.</summary>
+    private void RememberScreenshotRegion(string? region, ToolResult result)
     {
         if (!string.IsNullOrEmpty(result.ImageDataUri))
         {
             _lastScreenshotRegion = NormalizeRegion(region);
-            _lastScreenshotCrop = crop;
         }
     }
 
@@ -1213,32 +1199,30 @@ public sealed class ChatController : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// The crop a click/scroll aims inside: the explicitly passed crop_* values, else the
-    /// remembered zoom when the click targets the same region that zoom was taken on.
+    /// Logs the structured outcome of an action (target HWND/tab identity, view id,
+    /// focus kind, address classification, input/submit status, semantic verification and
+    /// the observational pixel/title hints). Logs lengths/statuses, never field values.
     /// </summary>
-    private PcTools.ScreenshotCrop? ResolveEffectiveCrop(string? resolvedRegion, PcTools.ScreenshotCrop? explicitCrop)
+    private void LogActionOutcome(ToolCall call, ToolResult result)
     {
-        if (explicitCrop is not null) return explicitCrop;
-        if (_lastScreenshotCrop is { } remembered &&
-            string.Equals(NormalizeRegion(resolvedRegion), NormalizeRegion(_lastScreenshotRegion), StringComparison.OrdinalIgnoreCase))
-        {
-            return remembered;
-        }
-        return null;
-    }
-
-    /// <summary>Logs what a settle poll observed (screen changed / navigated / settled / title), when known.</summary>
-    private void LogActionOutcome(string tool, ToolResult result)
-    {
+        var tool = call.Name;
         if (result.ScreenChanged is null && result.Navigated is null && result.PageTitle is null &&
-            result.Settled is null)
+            result.Settled is null && result.InputApplied is null && result.SubmitAttempted is null &&
+            result.SubmitBlocked is null && result.AddressClass is null && result.ViewId is null &&
+            result.NavigationVerified is null && result.Dispatched is null)
         {
             return;
         }
 
         static string Bool(bool? value) => value is null ? "-" : value.Value ? "true" : "false";
-        _log($"[app] {tool} result: changed={Bool(result.ScreenChanged)} navigated={Bool(result.Navigated)} settled={Bool(result.Settled)}" +
-             (string.IsNullOrEmpty(result.PageTitle) ? "" : $" title=\"{result.PageTitle.Replace("\"", "'")}\""));
+        static string Text(string? value) => string.IsNullOrEmpty(value) ? "-" : value;
+        _log($"[app] {tool} result: {PcTools.DescribeTaskTargetForDiagnostics()}" +
+             $" view={Text(result.ViewId)} focus={Text(result.FocusKind)} address={Text(result.AddressClass)} exact={Bool(result.AddressMatch)}" +
+             $" input={Bool(result.InputApplied)} submit_attempted={Bool(result.SubmitAttempted)} submit_blocked={Bool(result.SubmitBlocked)}" +
+             $" dispatched={Bool(result.Dispatched)} nav_verified={Bool(result.NavigationVerified)}" +
+             $" semantic_verified={(ChatClient.IsActionSemanticallyVerified(call, result) ? "true" : "false")}" +
+             $" hint_changed={Bool(result.ScreenChanged)} hint_navigated={Bool(result.Navigated)} settled={Bool(result.Settled)}" +
+             (string.IsNullOrEmpty(result.PageTitle) ? "" : $" title_len={result.PageTitle.Length}"));
     }
 
     // Status lines are display-only (never model history) and stay short: one line, ~140 chars.
@@ -1288,11 +1272,28 @@ public sealed class ChatController : INotifyPropertyChanged
             // rendering it twice as "✗ tool: Error: ...".
             return Shorten($"✗ {tool}: {WithoutErrorLabel(FirstLine(text, 120))}");
         }
+        if (text.StartsWith("Refused", StringComparison.Ordinal))
+        {
+            return Shorten($"✗ {tool}: {FirstLine(text, 120)}");
+        }
 
         switch (tool)
         {
             case "open_url":
             {
+                if (result.AddressClass == "Exact")
+                {
+                    var exactSettle = result.Settled == true ? "settled" : "may still be loading";
+                    return Shorten($"✓ open_url: exact requested URL verified ({exactSettle}){TitleSuffix(result.PageTitle)}");
+                }
+                if (result.AddressClass == "Redirect")
+                {
+                    return Shorten($"✓ open_url: observed redirect (final URL verified, not exact requested URL){TitleSuffix(result.PageTitle)}");
+                }
+                if (result.AddressClass == "Unknown")
+                {
+                    return "⚠ open_url: address unreadable/unknown — page not verified";
+                }
                 if (text.Contains("does NOT match", StringComparison.OrdinalIgnoreCase))
                 {
                     return "⚠ open_url: address does not match — page not verified";
@@ -1306,19 +1307,20 @@ public sealed class ChatController : INotifyPropertyChanged
                     return "⚠ open_url: no browser window located — verify";
                 }
 
+                // Title/pixel observations are neutral hints only (never proof).
                 if (result.Navigated == true && result.Settled == true)
                 {
-                    return Shorten($"✓ open_url: page loaded and settled{TitleSuffix(result.PageTitle)}");
+                    return Shorten($"… open_url: title changed (hint only, URL not verified){TitleSuffix(result.PageTitle)}");
                 }
 
                 if (result.Navigated == true)
                 {
-                    return "… open_url: navigated — may still be loading";
+                    return "… open_url: title changed — hint only; may still be loading";
                 }
 
                 if (result.ScreenChanged == true && result.Settled == true)
                 {
-                    return Shorten($"✓ open_url: page loaded and settled{TitleSuffix(result.PageTitle)}");
+                    return Shorten($"… open_url: screen changed and settled (pixel hint only, URL not verified){TitleSuffix(result.PageTitle)}");
                 }
 
                 if (result.ScreenChanged == true)
@@ -1339,16 +1341,33 @@ public sealed class ChatController : INotifyPropertyChanged
             case "scroll_at":
             case "video_fullscreen":
             {
+                if (result.SubmitBlocked == true)
+                {
+                    return Shorten($"⚠ {tool}: submit blocked — field/submit not verified, Enter not pressed or input rejected");
+                }
+                if (result.NavigationVerified == true)
+                {
+                    var settle = result.Settled == true ? "settled" : "loading";
+                    return Shorten($"✓ {tool}: navigation verified from full URL ({settle})");
+                }
+                if (result.InputApplied == true && result.SubmitAttempted == true)
+                {
+                    return Shorten($"… {tool}: field verified and Enter dispatched — verify results/address");
+                }
+                if (result.InputApplied == true && tool == "type_text")
+                {
+                    return $"✓ type_text: input verified (not submitted)";
+                }
                 if (result.Navigated == true)
                 {
                     var title = string.IsNullOrWhiteSpace(result.PageTitle) ? "unknown" : result.PageTitle;
                     var settle = result.Settled == true ? "settled" : "loading";
-                    return Shorten($"✓ {tool}: navigated — title \"{title}\" ({settle})");
+                    return Shorten($"… {tool}: title changed (hint only, not proof of navigation; {settle})");
                 }
 
                 if (result.ScreenChanged == true && result.Settled == true)
                 {
-                    return $"✓ {tool}: screen changed and settled";
+                    return $"… {tool}: screen changed and settled (hint only — verify the target result)";
                 }
 
                 if (result.ScreenChanged == true && result.Settled != true)
@@ -1358,7 +1377,7 @@ public sealed class ChatController : INotifyPropertyChanged
 
                 if (result.ScreenChanged == false)
                 {
-                    return $"⚠ {tool}: no visible change — verify with a screenshot";
+                    return $"⚠ {tool}: no visible pixel change (hint only, not proof of failure) — verify with a screenshot";
                 }
 
                 return $"… {tool}: result could not be observed — verify";
@@ -1449,7 +1468,6 @@ public sealed class ChatController : INotifyPropertyChanged
         }
 
         var savedRegion = _lastScreenshotRegion;
-        var savedCrop = _lastScreenshotCrop;
         var savedReplyToolFlag = _replyUsedTools;
         try
         {
@@ -1459,7 +1477,6 @@ public sealed class ChatController : INotifyPropertyChanged
         finally
         {
             _lastScreenshotRegion = savedRegion;
-            _lastScreenshotCrop = savedCrop;
             _replyUsedTools = savedReplyToolFlag;
         }
     }
@@ -1617,7 +1634,7 @@ public sealed class ChatController : INotifyPropertyChanged
                         RememberScreenshotRegion(openedUrl.Region, openedUrl.Result);
                         _log($"[app] open_url: located window on monitor {openedUrl.Region}");
                     }
-                    LogActionOutcome("open_url", openedUrl.Result);
+                    LogActionOutcome(call, openedUrl.Result);
                     return WithStatus("open_url", openedUrl.Result);
                 }
                 case "run_command":
@@ -1680,8 +1697,8 @@ public sealed class ChatController : INotifyPropertyChanged
                     var shot = await PcTools.TakeScreenshotAsync(region, crop);
                     _log($"[app] screenshot captured {shot.Width}x{shot.Height} (shown to the model)" +
                          (crop is { } taken ? $" (zoomed {PcTools.DescribeCrop(taken)} on {NormalizeRegion(region)})" : ""));
-                    var screenshotResult = new ToolResult(shot.Text, shot.ImageDataUri);
-                    RememberScreenshotRegion(region, screenshotResult, shot.Crop);
+                    var screenshotResult = new ToolResult(shot.Text, shot.ImageDataUri, ViewId: shot.ViewId);
+                    RememberScreenshotRegion(region, screenshotResult);
                     return screenshotResult;
                 }
                 case "click_at":
@@ -1704,9 +1721,19 @@ public sealed class ChatController : INotifyPropertyChanged
 
                     var button = GetStringArg(call.Arguments, "button");
                     var doubleClick = GetBoolArg(call.Arguments, "double_click");
-                    var region = ResolveRegion(GetStringArg(call.Arguments, "region"));
-                    var effectiveCrop = ResolveEffectiveCrop(region, crop);
-                    var (px, py) = PcTools.MapNormalizedToScreen(cx, cy, PcTools.GetViewBounds(region, effectiveCrop));
+                    var clickViewId = GetStringArg(call.Arguments, "view_id");
+                    // Consume the view identity the coordinates were aimed from: stale/older
+                    // view ids, missing view ids and conflicting region/crop values are
+                    // rejected instead of silently reusing the latest mutable crop.
+                    if (!PcTools.TryResolveViewPoint(
+                            clickViewId, GetStringArg(call.Arguments, "region"), crop,
+                            cx, cy, out var px, out var py, out var clickView, out var viewError))
+                    {
+                        _log($"[app] click_at refused: {viewError}");
+                        return WithStatus("click_at", viewError, "✗ click_at: stale/ambiguous view");
+                    }
+                    var region = clickView.Region;
+                    var effectiveCrop = clickView.Crop;
 
                     // Input lands in whatever window is foreground: never let it reach the
                     // user's browser tab, and never click the browser's own chrome (tab strip,
@@ -1739,10 +1766,21 @@ public sealed class ChatController : INotifyPropertyChanged
                         $"{(doubleClick ? "Double-click" : "Click")} ({(string.IsNullOrWhiteSpace(button) ? "left" : button)}) at normalized ({cx:0}, {cy:0}) = screen ({px}, {py}) on the {NormalizeRegion(region)} monitor." +
                         (effectiveCrop is { } zoomedClick ? $"\nAimed inside the zoomed view ({PcTools.DescribeCrop(zoomedClick)}); coordinates are across that zoomed image." : "") +
                         "\n\nApprove only if the latest screenshot shows that position is the intended target.";
+                    // Capture the intended click target window BEFORE the confirmation
+                    // dialog; reactivate/revalidate it after approval before dispatching.
+                    var intendedClickHandle = PcTools.ResolvePointInputHandle(px, py);
                     if (!await ConfirmToolAsync("Click screen", detail))
                     {
                         _log($"[app] click_at ({cx:0},{cy:0}) denied");
                         return ToolDenied(call.Name);
+                    }
+
+                    var clickTargetRestore = await PcTools.RestoreAndRevalidateInputTargetAsync(
+                        intendedClickHandle, cancellationToken);
+                    if (clickTargetRestore is not null)
+                    {
+                        _log("[app] click_at refused: target not revalidated after confirmation");
+                        return WithStatus("click_at", clickTargetRestore, "✗ click_at: refused — target not revalidated");
                     }
 
                     // Re-check right before sending: the approval interval may have let the
@@ -1773,14 +1811,25 @@ public sealed class ChatController : INotifyPropertyChanged
                         return WithStatus("click_at", clickLateChrome, "✗ click_at: refused — browser chrome");
                     }
 
-                    _log($"[app] click_at: normalized ({cx:0},{cy:0}) button={button} double={doubleClick} region={NormalizeRegion(region)}" +
+                    // Revalidate the view identity right before dispatching: the view must
+                    // still be the current view for this task/tab.
+                    if (!PcTools.TryResolveViewPoint(
+                            clickViewId, GetStringArg(call.Arguments, "region"), crop,
+                            cx, cy, out px, out py, out clickView, out var lateViewError))
+                    {
+                        _log($"[app] click_at refused: {lateViewError}");
+                        return WithStatus("click_at", lateViewError, "✗ click_at: stale/ambiguous view");
+                    }
+
+                    _log($"[app] click_at: normalized ({cx:0},{cy:0}) button={button} double={doubleClick} region={NormalizeRegion(region)} view={clickView.ViewId}" +
                          (effectiveCrop is { } zoomedLog ? $" {PcTools.DescribeCrop(zoomedLog)}" : ""));
                     var windowsBefore = WindowTools.SnapshotHandles();
-                    var clickResult = await PcTools.ClickAtAsync(cx, cy, button, doubleClick, region, cancellationToken, effectiveCrop);
+                    var clickResult = await PcTools.ClickAtAsync(
+                        cx, cy, button, doubleClick, region, cancellationToken, effectiveCrop, clickView.Bounds);
                     await PcTools.NoteTaskTabAddressAsync(
                         WindowTools.ForegroundHandle(), cancellationToken);
                     RememberScreenshotRegion(region, clickResult);
-                    LogActionOutcome("click_at", clickResult);
+                    LogActionOutcome(call, clickResult);
                     var popupNote = WindowTools.NewWindowNote(windowsBefore);
                     // A real task lost count of which result cards it had already tried
                     // ("1st", then "2nd", then back to "1st"). Lead with the bounded factual
@@ -1800,6 +1849,12 @@ public sealed class ChatController : INotifyPropertyChanged
                     // search box / address bar is actually submitted (an unsubmitted query
                     // was read as "no results" in a real log).
                     var submit = GetBoolArg(call.Arguments, "submit");
+                    if (!PcTools.TryParseTypingTarget(
+                            GetStringArg(call.Arguments, "target"), out var typingTarget, out var targetError))
+                    {
+                        _log($"[app] type_text refused: {targetError}");
+                        return WithStatus("type_text", targetError);
+                    }
                     // Shortcut notation reaches the key handler in TypeTextAndObserveAsync;
                     // label the confirmation by what will actually happen.
                     var shortcutText = PcTools.IsShortcutNotation(text);
@@ -1828,48 +1883,52 @@ public sealed class ChatController : INotifyPropertyChanged
                     // address bar) cannot work: check what actually has focus first.
                     if (!shortcutText)
                     {
-                        var browserTextConflict = await PcTools.BrowserTextInputConflictAsync(text, cancellationToken);
+                        var browserTextConflict = await PcTools.BrowserTextInputConflictAsync(text, typingTarget, cancellationToken);
                         if (browserTextConflict is not null)
                         {
-                            _log("[app] type_text refused: wrong browser field focused");
+                            _log("[app] type_text refused: wrong/unreadable browser field focus");
                             return WithStatus("type_text", browserTextConflict);
                         }
                     }
                     // A bare Ctrl+L focuses the address bar and barely changes the screen: label
                     // it as a focused address bar instead of a failed/no-change navigation.
                     var typeStatusOverride = IsAddressBarFocusKey(text)
-                        ? "… type_text: address bar focused — type the query, then press Enter (or use open_url)"
+                        ? "… type_text: address bar focused — use type_text target=\"address_bar\" for a deliberate web search/URL, then press Enter once (or use open_url)"
                         : null;
                     var typeDetail = shortcutText
                         ? $"Press: {text.Trim()} (keyboard shortcut - sent as a key press, not typed as text)"
                         : $"Type at the current cursor position:\n\n{Truncate(text, 2000)}";
                     if (submit && !shortcutText) typeDetail += "\nThen press Enter to submit.";
+                    // Capture the intended target BEFORE the modal confirmation: closing
+                    // the dialog can leave the chat/owner window foreground.
+                    var intendedTypeHandle = PcTools.ResolveIntendedInputHandle(WindowTools.ForegroundHandle());
                     if (!await ConfirmToolAsync(shortcutText ? "Press key" : "Type text", typeDetail))
                     {
                         _log("[app] type_text denied");
                         return ToolDenied(call.Name);
                     }
 
-                    // Re-check right before sending: the approval interval may have let the
-                    // user switch windows/tabs. Ctrl+T with no task tab yet is the one bypass.
-                    if (!(PcTools.IsTabCreateShortcut(text) && !PcTools.HasLiveTaskTab()))
+                    // Reactivate the captured target and revalidate the browser tab/selected
+                    // tab immediately before input; the typing flow revalidates focus again
+                    // right before typing and again right before Enter.
+                    var typeLateConflict = await PcTools.RestoreAndRevalidateInputTargetAsync(
+                        intendedTypeHandle, cancellationToken,
+                        skipBrowserConflict: PcTools.IsTabCreateShortcut(text) && !PcTools.HasLiveTaskTab());
+                    if (typeLateConflict is not null)
                     {
-                        var typeLateConflict = await PcTools.InputTargetConflictAsync(
-                            WindowTools.ForegroundHandle(), cancellationToken);
-                        if (typeLateConflict is not null)
-                        {
-                            _log("[app] type_text refused: target browser is not the task tab");
-                            return WithStatus("type_text", typeLateConflict, typeStatusOverride);
-                        }
+                        _log("[app] type_text refused: target browser/field not revalidated after confirmation");
+                        return WithStatus("type_text", typeLateConflict, typeStatusOverride);
                     }
 
-                    _log($"[app] type_text: {Truncate(text, 200)}" + (submit ? " (submit=True)" : ""));
+                    _log($"[app] type_text: length={text.Length}" + (shortcutText ? " shortcut=true" : "") +
+                         (submit ? " submit=True" : "") + $" target={typingTarget}" +
+                         $" {PcTools.DescribeTaskTargetForDiagnostics()}");
                     var typeRegion = ResolveRegion(GetStringArg(call.Arguments, "region"));
                     var typeForeground = WindowTools.ForegroundHandle();
                     var typeTabBefore = PcTools.IsTabCreateShortcut(text)
                         ? await PcTools.SnapshotBrowserTabAsync(typeForeground, cancellationToken)
                         : null;
-                    var typeResult = await PcTools.TypeTextAndObserveAsync(text, typeRegion, cancellationToken, submit);
+                    var typeResult = await PcTools.TypeTextAndObserveAsync(text, typeRegion, cancellationToken, submit, typingTarget);
                     if (shortcutText)
                     {
                         await PcTools.NoteKeyPressedAsync(
@@ -1882,7 +1941,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     await PcTools.NoteTaskTabAddressAsync(
                         WindowTools.ForegroundHandle(), cancellationToken);
                     RememberScreenshotRegion(typeRegion, typeResult);
-                    LogActionOutcome("type_text", typeResult);
+                    LogActionOutcome(call, typeResult);
                     return WithStatus("type_text", typeResult, typeStatusOverride);
                 }
                 case "key_press":
@@ -1907,26 +1966,28 @@ public sealed class ChatController : INotifyPropertyChanged
                         return WithStatus("key_press",
                             "Refused: the task already has its own browser tab. Reuse it (open_url) or activate its window instead of opening another tab.");
                     }
+                    // Capture the intended target BEFORE the modal confirmation so closing
+                    // the dialog cannot leave keys going to the chat/owner window.
+                    var intendedKeyHandle = PcTools.ResolveIntendedInputHandle(WindowTools.ForegroundHandle());
                     if (!await ConfirmToolAsync("Press key", $"Press: {keys}"))
                     {
                         _log($"[app] key_press denied: {keys}");
                         return ToolDenied(call.Name);
                     }
 
-                    // Re-check right before sending: the approval interval may have let the
-                    // user switch windows/tabs. Ctrl+T with no task tab yet is the one bypass.
-                    if (!(PcTools.IsTabCreateShortcut(keys) && !PcTools.HasLiveTaskTab()))
+                    // Reactivate the captured target and revalidate the browser tab/selected
+                    // tab immediately before the key is sent. Ctrl+T with no task tab yet is
+                    // the one bypass for the tab guard.
+                    var keyLateConflict = await PcTools.RestoreAndRevalidateInputTargetAsync(
+                        intendedKeyHandle, cancellationToken,
+                        skipBrowserConflict: PcTools.IsTabCreateShortcut(keys) && !PcTools.HasLiveTaskTab());
+                    if (keyLateConflict is not null)
                     {
-                        var keyLateConflict = await PcTools.InputTargetConflictAsync(
-                            WindowTools.ForegroundHandle(), cancellationToken);
-                        if (keyLateConflict is not null)
-                        {
-                            _log("[app] key_press refused: target browser is not the task tab");
-                            return WithStatus("key_press", keyLateConflict);
-                        }
+                        _log("[app] key_press refused: target browser not revalidated after confirmation");
+                        return WithStatus("key_press", keyLateConflict);
                     }
 
-                    _log($"[app] key_press: {keys}");
+                    _log($"[app] key_press: {keys} target={PcTools.DescribeTaskTargetForDiagnostics()}");
                     var windowsBefore = WindowTools.SnapshotHandles();
                     var keyRegion = ResolveRegion(GetStringArg(call.Arguments, "region"));
                     var keyForeground = WindowTools.ForegroundHandle();
@@ -1943,11 +2004,11 @@ public sealed class ChatController : INotifyPropertyChanged
                     await PcTools.NoteTaskTabAddressAsync(
                         WindowTools.ForegroundHandle(), cancellationToken);
                     RememberScreenshotRegion(keyRegion, keyResult);
-                    LogActionOutcome("key_press", keyResult);
+                    LogActionOutcome(call, keyResult);
                     var popupNote = WindowTools.NewWindowNote(windowsBefore);
                     // A bare Ctrl+L focus barely changes the screen; say what it was.
                     var keyStatusOverride = IsAddressBarFocusKey(keys)
-                        ? "… key_press: address bar focused — type the query, then press Enter (or use open_url)"
+                        ? "… key_press: address bar focused — use type_text target=\"address_bar\" for a deliberate web search/URL, then press Enter once (or use open_url)"
                         : null;
                     return WithStatus("key_press", popupNote.Length == 0 ? keyResult : keyResult with { Text = keyResult.Text + popupNote }, keyStatusOverride);
                 }
@@ -1970,9 +2031,16 @@ public sealed class ChatController : INotifyPropertyChanged
                             $"Error: invalid crop_* values: {cropError} Omit crop_* to scroll in the full screenshot.");
                     }
 
-                    var region = ResolveRegion(GetStringArg(call.Arguments, "region"));
-                    var effectiveCrop = ResolveEffectiveCrop(region, crop);
-                    var (px, py) = PcTools.MapNormalizedToScreen(sx, sy, PcTools.GetViewBounds(region, effectiveCrop));
+                    var scrollViewId = GetStringArg(call.Arguments, "view_id");
+                    if (!PcTools.TryResolveViewPoint(
+                            scrollViewId, GetStringArg(call.Arguments, "region"), crop,
+                            sx, sy, out var px, out var py, out var scrollView, out var scrollViewError))
+                    {
+                        _log($"[app] scroll_at refused: {scrollViewError}");
+                        return WithStatus("scroll_at", scrollViewError, "✗ scroll_at: stale/ambiguous view");
+                    }
+                    var region = scrollView.Region;
+                    var effectiveCrop = scrollView.Crop;
                     var scrollConflict = PcTools.InputTargetConflictAtPoint(px, py);
                     if (scrollConflict is not null)
                     {
@@ -1981,10 +2049,19 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
                     var detail = $"Scroll {(delta > 0 ? "down" : "up")} {Math.Abs(delta):0} wheel click(s) at normalized ({sx:0}, {sy:0}) = screen ({px}, {py}) on the {NormalizeRegion(region)} monitor." +
                                  (effectiveCrop is { } zoomedScroll ? $" Aimed inside the zoomed view ({PcTools.DescribeCrop(zoomedScroll)})." : "");
+                    var intendedScrollHandle = PcTools.ResolvePointInputHandle(px, py);
                     if (!await ConfirmToolAsync("Scroll screen", detail))
                     {
                         _log($"[app] scroll_at ({sx:0},{sy:0}) denied");
                         return ToolDenied(call.Name);
+                    }
+
+                    var scrollTargetRestore = await PcTools.RestoreAndRevalidateInputTargetAsync(
+                        intendedScrollHandle, cancellationToken);
+                    if (scrollTargetRestore is not null)
+                    {
+                        _log("[app] scroll_at refused: target not revalidated after confirmation");
+                        return WithStatus("scroll_at", scrollTargetRestore, "✗ scroll_at: refused — target not revalidated");
                     }
 
                     var scrollLateConflict = await PcTools.InputTargetConflictAtPointAsync(
@@ -1995,11 +2072,20 @@ public sealed class ChatController : INotifyPropertyChanged
                         return WithStatus("scroll_at", scrollLateConflict);
                     }
 
-                    _log($"[app] scroll_at: normalized ({sx:0},{sy:0}) delta_y={delta:0} region={NormalizeRegion(region)}" +
+                    if (!PcTools.TryResolveViewPoint(
+                            scrollViewId, GetStringArg(call.Arguments, "region"), crop,
+                            sx, sy, out px, out py, out scrollView, out var lateScrollViewError))
+                    {
+                        _log($"[app] scroll_at refused: {lateScrollViewError}");
+                        return WithStatus("scroll_at", lateScrollViewError, "✗ scroll_at: stale/ambiguous view");
+                    }
+
+                    _log($"[app] scroll_at: normalized ({sx:0},{sy:0}) delta_y={delta:0} region={NormalizeRegion(region)} view={scrollView.ViewId}" +
                          (effectiveCrop is { } zoomedScrollLog ? $" {PcTools.DescribeCrop(zoomedScrollLog)}" : ""));
-                    var scrollResult = await PcTools.ScrollAtAsync(sx, sy, delta, region, cancellationToken, effectiveCrop);
+                    var scrollResult = await PcTools.ScrollAtAsync(
+                        sx, sy, delta, region, cancellationToken, effectiveCrop, scrollView.Bounds);
                     RememberScreenshotRegion(region, scrollResult);
-                    LogActionOutcome("scroll_at", scrollResult);
+                    LogActionOutcome(call, scrollResult);
                     return WithStatus("scroll_at", scrollResult);
                 }
                 case "search_resources":
@@ -2119,7 +2205,9 @@ public sealed class ChatController : INotifyPropertyChanged
                         return ToolDenied(call.Name);
                     }
                     _log($"[app] move_window: {window} -> {monitor}");
-                    return WithStatus("move_window", WindowTools.MoveWindow(window, monitor));
+                    var moveResult = WindowTools.MoveWindow(window, monitor);
+                    PcTools.InvalidateBrowserLayoutCaches();
+                    return WithStatus("move_window", moveResult);
                 }
                 case "set_window_state":
                 {
@@ -2131,7 +2219,9 @@ public sealed class ChatController : INotifyPropertyChanged
                         return ToolDenied(call.Name);
                     }
                     _log($"[app] set_window_state: {window} -> {state}");
-                    return WithStatus("set_window_state", WindowTools.SetWindowState(window, state));
+                    var stateResult = WindowTools.SetWindowState(window, state);
+                    PcTools.InvalidateBrowserLayoutCaches();
+                    return WithStatus("set_window_state", stateResult);
                 }
                 case "video_fullscreen":
                 {
@@ -2141,17 +2231,30 @@ public sealed class ChatController : INotifyPropertyChanged
                                      : $"Window: {window}") +
                                  "\nToggle the video player's OWN fullscreen (the 'f' player shortcut), " +
                                  "so the video itself fills the screen - not the browser window.";
+                    // Capture the playing window BEFORE confirmation so the 'f' key is
+                    // reactivated/revalidated to it, never sent to the chat/owner window.
+                    var intendedVideoHandle = PcTools.ResolveVideoFullscreenTargetHandle(window);
                     if (!await ConfirmToolAsync("Fullscreen video", detail, alwaysAsk: true))
                     {
                         _log($"[app] video_fullscreen denied: {(string.IsNullOrWhiteSpace(window) ? "(active window)" : window)}");
                         return ToolDenied(call.Name);
                     }
 
+                    var videoRestore = await PcTools.RestoreAndRevalidateInputTargetAsync(
+                        intendedVideoHandle, cancellationToken);
+                    if (videoRestore is not null)
+                    {
+                        _log("[app] video_fullscreen refused: target not revalidated after confirmation");
+                        return WithStatus("video_fullscreen", videoRestore, "✗ video_fullscreen: refused — target not revalidated");
+                    }
+
                     _log($"[app] video_fullscreen: {(string.IsNullOrWhiteSpace(window) ? "(active window)" : window)}");
                     var fullscreenRegion = ResolveRegion(GetStringArg(call.Arguments, "region"));
-                    var fullscreenResult = await PcTools.VideoFullscreenAndObserveAsync(window, fullscreenRegion, cancellationToken);
+                    var fullscreenResult = await PcTools.VideoFullscreenAndObserveAsync(
+                        window, fullscreenRegion, cancellationToken, intendedVideoHandle);
+                    PcTools.InvalidateBrowserLayoutCaches();
                     RememberScreenshotRegion(fullscreenRegion, fullscreenResult);
-                    LogActionOutcome("video_fullscreen", fullscreenResult);
+                    LogActionOutcome(call, fullscreenResult);
                     return WithStatus("video_fullscreen", fullscreenResult);
                 }
                 case "get_volume":

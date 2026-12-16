@@ -79,7 +79,7 @@ public sealed class GlobalHotkeyService : IDisposable
 
         if (!HotkeyGesture.TryParse(gesture, out var modifiers, out var key))
         {
-            error = $"\"{gesture}\" is not a valid hotkey. Use Ctrl, Alt or Win plus a key, e.g. Ctrl+Win+Tab.";
+            error = $"\"{gesture}\" is not a valid hotkey. Use Ctrl, Alt or Win plus a key, e.g. \"{HotkeyGesture.DisplayFor(HotkeyGesture.DefaultGesture)}\".";
             return false;
         }
 

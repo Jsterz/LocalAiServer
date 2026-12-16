@@ -254,19 +254,7 @@ public sealed class SettingsService
             }
         }
 
-        // A stored hotkey that no longer parses (hand-edited JSON) falls back to the default;
-        // an explicitly empty value means the user disabled it and is kept.
-        if (settings.QuickChatHotkey is null)
-        {
-            settings.QuickChatHotkey = HotkeyGesture.DefaultGesture;
-            changed = true;
-        }
-        else if (settings.QuickChatHotkey.Trim().Length > 0 &&
-                 !HotkeyGesture.TryParse(settings.QuickChatHotkey, out _, out _))
-        {
-            settings.QuickChatHotkey = HotkeyGesture.DefaultGesture;
-            changed = true;
-        }
+        changed |= NormalizeQuickChatHotkey(settings);
 
         // The port is auto-detected (no editable UI field): always the selected engine's
         // default. A running Ollama server's actual port is picked up at Start via adoption.
@@ -322,18 +310,6 @@ public sealed class SettingsService
             }
         }
 
-        // One-time migration: the old default quick-chat hotkey (Ctrl+Shift+S) becomes
-        // the new default (Ctrl+Win+Tab). Matching is by modifiers+key, so an equivalent
-        // spelling migrates too; an empty (disabled) or custom value is left alone.
-        const string OldDefaultGesture = "Ctrl+Shift+S";
-        if (HotkeyGesture.TryParse(OldDefaultGesture, out var oldHotkeyModifiers, out var oldHotkeyKey) &&
-            HotkeyGesture.TryParse(settings.QuickChatHotkey, out var storedHotkeyModifiers, out var storedHotkeyKey) &&
-            storedHotkeyModifiers == oldHotkeyModifiers && storedHotkeyKey == oldHotkeyKey)
-        {
-            settings.QuickChatHotkey = HotkeyGesture.DefaultGesture;
-            changed = true;
-        }
-
         changed |= NormalizeNumericSettings(settings);
 
         // The default runtime folders (AiModels, Resources) are deliberately NOT
@@ -377,6 +353,49 @@ public sealed class SettingsService
             Settings.ModelsFolder = modelsFolder;
             Settings.ResourcesFolder = resourcesFolder;
         }
+    }
+
+    /// <summary>Previous stock quick-chat defaults that migrate to the current default.</summary>
+    private static readonly string[] LegacyDefaultHotkeys = ["Ctrl+Shift+S", "Ctrl+Win+Tab"];
+
+    /// <summary>
+    /// Fixes the stored quick-chat hotkey in place and returns true iff it changed:
+    /// a missing or unparseable value falls back to the default, and settings that
+    /// still match either previous stock default (Ctrl+Shift+S or Ctrl+Win+Tab) migrate
+    /// to the current default. Matching is by modifiers+key, so an equivalent spelling
+    /// migrates too; an explicitly empty (disabled) or unrelated custom value is kept.
+    /// </summary>
+    internal static bool NormalizeQuickChatHotkey(AppSettings settings)
+    {
+        if (settings.QuickChatHotkey is null)
+        {
+            settings.QuickChatHotkey = HotkeyGesture.DefaultGesture;
+            return true;
+        }
+
+        // An explicitly empty value means the user disabled the hotkey and is kept.
+        if (settings.QuickChatHotkey.Trim().Length == 0)
+        {
+            return false;
+        }
+
+        if (!HotkeyGesture.TryParse(settings.QuickChatHotkey, out var storedModifiers, out var storedKey))
+        {
+            settings.QuickChatHotkey = HotkeyGesture.DefaultGesture;
+            return true;
+        }
+
+        foreach (var legacyGesture in LegacyDefaultHotkeys)
+        {
+            if (HotkeyGesture.TryParse(legacyGesture, out var legacyModifiers, out var legacyKey) &&
+                storedModifiers == legacyModifiers && storedKey == legacyKey)
+            {
+                settings.QuickChatHotkey = HotkeyGesture.DefaultGesture;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>

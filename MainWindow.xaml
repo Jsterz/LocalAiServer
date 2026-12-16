@@ -232,7 +232,7 @@
                                 Margin="10,0,0,0"
                                 VerticalAlignment="Center">
                             <TextBlock x:Name="MenuVersionText"
-                                       Text="v0.2"
+                                       Text="v0.3"
                                        FontSize="10.5"
                                        Foreground="{StaticResource MutedBrush}" />
                         </Border>
@@ -819,7 +819,7 @@
                                         <StackPanel VerticalAlignment="Center">
                                             <TextBlock Text="Local AI Server" FontSize="17" FontWeight="SemiBold" />
                                             <Border Background="{StaticResource CardHoverBrush}" CornerRadius="10" Padding="8,2" Margin="0,3,0,0" HorizontalAlignment="Left">
-                                                <TextBlock x:Name="AboutVersionText" Text="v0.2" FontSize="10.5" Foreground="{StaticResource MutedBrush}" />
+                                                <TextBlock x:Name="AboutVersionText" Text="v0.3" FontSize="10.5" Foreground="{StaticResource MutedBrush}" />
                                             </Border>
                                         </StackPanel>
                                     </StackPanel>

@@ -195,8 +195,9 @@ public sealed class AppSettings
     public bool AllowBrowserPcRead { get; set; } = true;
 
     /// <summary>
-    /// Global hotkey that toggles the quick-chat popup, e.g. "Ctrl+Win+Tab".
-    /// Empty disables the hotkey. Stored as modifier names plus a Key enum name.
+    /// Global hotkey that toggles the quick-chat popup, e.g. "Ctrl+Shift+OemTilde"
+    /// (displayed as Ctrl+Shift+`). Empty disables the hotkey. Stored as modifier
+    /// names plus a Key enum name.
     /// </summary>
-    public string QuickChatHotkey { get; set; } = "Ctrl+Win+Tab";
+    public string QuickChatHotkey { get; set; } = "Ctrl+Shift+OemTilde";
 }

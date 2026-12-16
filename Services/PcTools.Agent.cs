@@ -28,6 +28,8 @@ public static partial class PcTools
     private static bool _taskTabOwned;
     private static Uri? _taskTabUri;
     private static int _taskTabEpoch;
+    private static int[]? _taskTabRuntimeId;
+    internal static readonly BrowserViewRegistry Views = new();
 
     // Hosts this task actually loaded in its own tab. A page can redirect itself after the
     // address bar was read (a search URL becomes a browse/filter URL, a site sends the
@@ -101,6 +103,8 @@ public static partial class PcTools
         _taskBrowserProcess = null;
         _taskTabOwned = false;
         _taskTabUri = null;
+        _taskTabRuntimeId = null;
+        Views.Clear();
         TaskVisitedHosts.Clear();
         TaskTabBaseline.Clear();
         _taskTabBaselineCaptured = false;
@@ -120,6 +124,7 @@ public static partial class PcTools
         if (window is null || !IsBrowserWindow(window)) return;
 
         LayoutToggles.Add((windowHandle, combo));
+        InvalidateBrowserLayoutCaches();
         if (LayoutToggles.Count > 20)
         {
             LayoutToggles.RemoveRange(0, LayoutToggles.Count - 20);
@@ -128,6 +133,9 @@ public static partial class PcTools
 
     /// <summary>Discards recorded layout toggles without replaying them (a new task starts).</summary>
     private static void ForgetLayoutToggles() => LayoutToggles.Clear();
+
+    /// <summary>Invalidates inferred/cached browser page bounds after window/layout changes.</summary>
+    internal static void InvalidateBrowserLayoutCaches() => BrowserPageInfo.InvalidatePageContentBoundsCache();
 
     /// <summary>
     /// Replays the layout shortcuts the task used (bookmarks sidebar/toolbar) in the same
@@ -150,6 +158,7 @@ public static partial class PcTools
             if (activation.StartsWith("Error", StringComparison.Ordinal)) continue;
             await Task.Delay(120);
             KeyPress(keys);
+            InvalidateBrowserLayoutCaches();
             await Task.Delay(120);
         }
 
@@ -301,6 +310,60 @@ public static partial class PcTools
         WindowTools.FindWindowByHandle(_taskBrowserHandle) is not null;
 
     /// <summary>
+    /// The browser window/tab an action is observed through: the task's own browser
+    /// window when it exists (never an unrelated foreground window), else the explicit
+    /// fallback, else the current foreground window.
+    /// </summary>
+    internal static IntPtr ResolveActionTargetHandle(IntPtr fallback = default)
+    {
+        if (HasLiveTaskTab() && _taskBrowserHandle != IntPtr.Zero) return _taskBrowserHandle;
+        if (fallback != IntPtr.Zero) return fallback;
+        return WindowTools.ForegroundHandle();
+    }
+
+    private static string? CurrentTaskTabIdentityForViews() =>
+        _taskTabRuntimeId is { Length: > 0 } id ? string.Join(".", id) : null;
+
+    /// <summary>Associates a newly captured screenshot/action view with region, crop, window, epoch and selected tab.</summary>
+    internal static BrowserViewRecord RegisterScreenshotView(string? region, ScreenshotCrop? crop, System.Drawing.Rectangle bounds)
+    {
+        var hwnd = _taskTabOwned && _taskBrowserHandle != IntPtr.Zero ? _taskBrowserHandle : IntPtr.Zero;
+        return Views.Register(region, crop, bounds, hwnd, _taskTabEpoch,
+            hwnd != IntPtr.Zero ? CurrentTaskTabIdentityForViews() : null);
+    }
+
+    /// <summary>Resolves a click/scroll normalized point through the current view identity (rejecting stale/ambiguous views).</summary>
+    internal static bool TryResolveViewPoint(
+        string? viewId, string? explicitRegion, ScreenshotCrop? explicitCrop,
+        double x, double y, out int px, out int py, out BrowserViewRecord view, out string error)
+    {
+        var currentHandle = _taskTabOwned ? _taskBrowserHandle : IntPtr.Zero;
+        if (!Views.TryMapPoint(viewId, explicitRegion, explicitCrop, _taskTabEpoch, currentHandle,
+                CurrentTaskTabIdentityForViews(), x, y, out px, out py, out view, out error))
+        {
+            return false;
+        }
+        // Revalidate the stored screenshot-time bounds against the current geometry
+        // (monitor/window layout changes): conflict checks and dispatch must use the same
+        // pixels; mismatched geometry is refused with a fresh-screenshot recovery.
+        var currentBounds = GetViewBounds(view.Region, view.Crop);
+        if (!BrowserViewGeometry.BoundsMatch(view.Bounds, currentBounds))
+        {
+            error = BrowserViewGeometry.GeometryChangedError(view.ViewId);
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>Target HWND/tab/epoch identity for structured diagnostics (no field contents).</summary>
+    internal static string DescribeTaskTargetForDiagnostics()
+    {
+        var hwnd = _taskBrowserHandle != IntPtr.Zero ? $"0x{_taskBrowserHandle.ToInt64():X}" : "none";
+        var tab = _taskTabRuntimeId is { Length: > 0 } id ? string.Join(".", id) : "none";
+        return $"target_hwnd={hwnd} task_tab={tab} task_epoch={_taskTabEpoch} task_owned={_taskTabOwned}";
+    }
+
+    /// <summary>
     /// Why a click/type/key/scroll must NOT run against the current foreground window, or null
     /// when it is safe. Input is sent to whatever window is foreground, so without this guard
     /// a user who brings their own browser forward mid-task would receive the agent's click or
@@ -376,6 +439,64 @@ public static partial class PcTools
     }
 
     /// <summary>
+    /// The window that must own the foreground for a type/key action: the task's own browser
+    /// window when a browser task tab is live (so input can never fall into the chat/owner
+    /// window after the confirmation dialog closes), otherwise the foreground window captured
+    /// before the confirmation dialog opened.
+    /// </summary>
+    internal static IntPtr ResolveIntendedInputHandle(IntPtr foregroundHandle)
+    {
+        if (HasLiveTaskTab() && _taskBrowserHandle != IntPtr.Zero) return _taskBrowserHandle;
+        if (foregroundHandle != IntPtr.Zero) return foregroundHandle;
+        return WindowTools.ForegroundHandle();
+    }
+
+    /// <summary>
+    /// Called after an action is approved (confirmation dialog closed): reactivates the
+    /// intended target window that was captured BEFORE the dialog, verifies it owns the
+    /// foreground, and re-runs the browser target/tab conflict guard. Returns a refusal
+    /// message (no input may be sent) or null when safe. Focus-field validation is repeated
+    /// again immediately before typing by the typing flow.
+    /// </summary>
+    public static async Task<string?> RestoreAndRevalidateInputTargetAsync(
+        IntPtr intendedHandle, CancellationToken cancellationToken = default, bool skipBrowserConflict = false)
+    {
+        var restoreError = await BrowserTargetRevalidation.RestoreIntendedTargetAsync(
+            RealBrowserUiBackend.Instance, intendedHandle, cancellationToken);
+        if (restoreError is not null) return restoreError;
+
+        var current = WindowTools.ForegroundHandle();
+        if (intendedHandle != IntPtr.Zero && current != intendedHandle)
+        {
+            return "Refused: the intended input window is not the foreground window after confirmation " +
+                   "(input would go to the chat/owner window). No text or keys were sent. Activate the intended window and retry.";
+        }
+        return skipBrowserConflict ? null : await InputTargetConflictAsync(current, cancellationToken);
+    }
+
+    internal static bool TryParseTypingTarget(
+        string? target, out BrowserTypingTarget parsed, out string error) =>
+        BrowserTypingTargets.TryParse(target, out parsed, out error);
+
+    /// <summary>Target window for a coordinate click/scroll: the window at the point, else the intended input window.</summary>
+    internal static IntPtr ResolvePointInputHandle(int x, int y)
+    {
+        var pointWindow = WindowTools.FindWindowAtPoint(x, y);
+        if (pointWindow is not null) return pointWindow.Handle;
+        return ResolveIntendedInputHandle(WindowTools.ForegroundHandle());
+    }
+
+    /// <summary>Target window for video_fullscreen: the named window, or the intended active/task window.</summary>
+    internal static IntPtr ResolveVideoFullscreenTargetHandle(string? window)
+    {
+        if (!string.IsNullOrWhiteSpace(window))
+        {
+            return WindowTools.FindWindow(window)?.Handle ?? IntPtr.Zero;
+        }
+        return ResolveIntendedInputHandle(WindowTools.ForegroundHandle());
+    }
+
+    /// <summary>
     /// During a browser task, refuses a click that would land on this app's own window. A real
     /// task's page sat behind the chat window at the aimed point; the click brought the chat
     /// window forward instead of the page, so the model lost its place. The agent must activate
@@ -395,11 +516,10 @@ public static partial class PcTools
 
     /// <summary>
     /// Refuses a click that would land on a browser's own chrome (tab strip, bookmarks bar or
-    /// address bar) instead of the page. A real task had coordinates left over from an earlier
-    /// zoomed screenshot; the zoom had been cleared, so they mapped to the top of the window
-    /// and one click opened an unrelated "HP Detect My Device" bookmark, derailing the task.
-    /// The page rectangle comes from UI Automation; when it cannot be read the click is allowed
-    /// (a legitimate click must not be blocked by an unreadable browser).
+    /// address bar) instead of the page. UIA point/ancestor classification permits page
+    /// document/content and rejects tab/address/bookmark controls; unknown targets inside the
+    /// top chrome band are treated conservatively as chrome (refused). Page content bounds
+    /// are used as a fallback and are cached against the window rectangle.
     /// </summary>
     internal static async Task<string?> BrowserChromeConflictAtPointAsync(
         int x, int y, CancellationToken cancellationToken = default)
@@ -407,31 +527,34 @@ public static partial class PcTools
         var window = WindowTools.FindWindowAtPoint(x, y);
         if (window is null || !IsBrowserWindow(window)) return null;
 
-        // Cheap pre-check: browser chrome lives in a narrow band at the top of the window.
-        // A point well below that band is page content, so skip the UIA scan entirely.
-        if (WindowTools.TryGetWindowRect(window.Handle) is { } rect)
+        var rect = WindowTools.TryGetWindowRect(window.Handle) ?? new System.Drawing.Rectangle(
+            0, 0, Math.Max(1, System.Windows.Forms.SystemInformation.VirtualScreen.Width),
+            Math.Max(1, System.Windows.Forms.SystemInformation.VirtualScreen.Height));
+
+        // Classify the UIA element/ancestors at the point: Document/page content is
+        // permitted, tab/address/bookmark controls are rejected, and an unknown target in
+        // the top chrome band is treated conservatively as chrome.
+        var pointClass = await BrowserPageInfo.TryClassifyPointAsync(
+            window.Handle, x, y, TimeSpan.FromMilliseconds(1200), cancellationToken);
+        if (pointClass.Class == BrowserPointClass.Page) return null;
+        if (pointClass.Class == BrowserPointClass.Chrome)
         {
-            var chromeBandBottom = rect.Top + Math.Min(rect.Height * 0.3, 360);
-            if (y > chromeBandBottom) return null;
+            return BrowserChromePolicy.Evaluate(pointClass, null, rect, x, y);
         }
 
+        // Unknown: fall back to the page content bounds (cached against the window rect)
+        // and the conservative top-band rule.
         var bounds = await BrowserPageInfo.TryGetPageContentBoundsAsync(
             window.Handle, TimeSpan.FromMilliseconds(1500), cancellationToken);
-        if (bounds is null || bounds.Value.IsEmpty) return null;
-        if (bounds.Value.Contains(x, y)) return null;
-
-        return "Refused: that point is on the browser's own chrome (tab strip, bookmarks/address bar), " +
-               "not on the page. Clicking there changes tabs/bookmarks/settings and derails the task. " +
-               "If the coordinates came from an earlier zoomed (crop_*) screenshot, that zoom is no longer active: " +
-               "take a fresh screenshot (crop_* for a small target) and pass the same crop_* values with click_at. " +
-               "Use open_url or key_press for navigation instead of clicking browser controls.";
+        return BrowserChromePolicy.Evaluate(pointClass, bounds, rect, x, y);
     }
 
     /// <summary>
     /// Reads the task window's active tab and refuses input when it is no longer the task's
-    /// page (the user switched tabs in that same window, or the task tab was closed). The
-    /// remembered task URI is compared EXACTLY (host+path+query), so another tab of the same
-    /// site does not pass.
+    /// page (the user switched tabs in that same window, or the task tab was closed). When
+    /// the selected tab's UIA runtime id was captured at adoption it is validated first;
+    /// otherwise/moreover the address must be readable and match the task page using the
+    /// normalized FULL-URI comparison — a same-host different page does not pass.
     /// </summary>
     private static async Task<string?> TaskTabPageConflictAsync(
         IntPtr windowHandle, CancellationToken cancellationToken)
@@ -441,46 +564,52 @@ public static partial class PcTools
             return null;
         }
 
+        // Validate the selected tab's UIA runtime id FIRST: switching to a different tab
+        // in the task window is refused even when that tab shows the same host/page. Only
+        // same-host redirects inside the verified selected tab may update the URI.
+        IReadOnlyList<BrowserPageInfo.BrowserTab>? tabs = null;
+        if (_taskTabRuntimeId is { Length: > 0 })
+        {
+            tabs = await BrowserPageInfo.TryGetTabsAsync(
+                windowHandle, TimeSpan.FromSeconds(2), cancellationToken);
+            var identityError = BrowserTabGuard.SelectedTabError(tabs, _taskTabRuntimeId);
+            if (identityError is not null) return identityError;
+        }
+
         var address = await BrowserPageInfo.TryGetAddressBarAsync(
             windowHandle, TimeSpan.FromMilliseconds(1500), cancellationToken);
+        var title = WindowTools.TitleByHandle(windowHandle);
+        var guard = BrowserTabGuard.Validate(
+            tabs, _taskTabRuntimeId, address, title, _taskTabUri,
+            allowBlockedPage: true, LooksLikeBlockedPage, IsTaskPageAddress);
+        return guard.Ok ? null : guard.Error;
+    }
 
-        // Unreadable is unknown, not a mismatch: a busy browser must not make every later
-        // click look like a foreign tab. A readable different page is still refused below.
-        if (string.IsNullOrWhiteSpace(address)) return null;
+    private static async Task<string?> SelectedTabIdentityConflictAsync(
+        IntPtr windowHandle, CancellationToken cancellationToken)
+    {
+        if (_taskTabRuntimeId is not { Length: > 0 }) return null;
+        var tabs = await BrowserPageInfo.TryGetTabsAsync(
+            windowHandle, TimeSpan.FromSeconds(2), cancellationToken);
+        return BrowserTabGuard.SelectedTabError(tabs, _taskTabRuntimeId);
+    }
 
-        // A block/error page is not a user page: closing it (ctrl+w) or clicking/typing on it
-        // is safe, and the task tab underneath is still ours.
-        if (LooksLikeBlockedPage(address, WindowTools.TitleByHandle(windowHandle))) return null;
-
-        if (_taskTabUri is not null)
+    /// <summary>
+    /// Whether <paramref name="windowHandle"/> still shows the task's selected tab (UIA
+    /// runtime id captured at adoption). True when there is no recorded identity or the
+    /// handle is not the task window; false when the selected tab changed or UIA cannot confirm.
+    /// </summary>
+    internal static async Task<bool> SelectedTaskTabStillMatchesAsync(
+        IntPtr windowHandle, CancellationToken cancellationToken)
+    {
+        if (!_taskTabOwned || _taskBrowserHandle == IntPtr.Zero ||
+            windowHandle != _taskBrowserHandle || _taskTabRuntimeId is not { Length: > 0 })
         {
-            if (!AddressEquals(address, _taskTabUri))
-            {
-                // The page may have redirected itself (search URL -> browse/filter URL) or the
-                // site changed its canonical path after the address was read. A page on a host
-                // this task already loaded is still the task tab; re-adopt it instead of
-                // refusing every later click/type (which made the model open extra tabs).
-                var pageUri = ParseAddressUri(address);
-                if (pageUri is not null && IsTaskPageAddress(pageUri))
-                {
-                    _taskTabUri = pageUri;
-                    NoteVisitedHost(pageUri);
-                    return null;
-                }
-
-                return "Refused: the task's browser window is now showing a different tab/page, not the task tab. " +
-                       "Activate the task tab or create a new one (open_url / key_press 'ctrl+t') before clicking or typing.";
-            }
-            return null;
+            return true;
         }
-
-        // A freshly created task tab is blank; a real page means the user switched tabs.
-        if (!string.IsNullOrWhiteSpace(address) && !LooksLikeNewTabAddress(address))
-        {
-            return "Refused: the task's browser tab is showing a page this task did not open. " +
-                   "Activate the task tab or create a new one (open_url / key_press 'ctrl+t') before clicking or typing.";
-        }
-        return null;
+        var tabs = await BrowserPageInfo.TryGetTabsAsync(
+            windowHandle, TimeSpan.FromSeconds(2), cancellationToken);
+        return BrowserTabGuard.SelectedTabMatches(tabs, _taskTabRuntimeId);
     }
 
     /// <summary>
@@ -502,35 +631,32 @@ public static partial class PcTools
             return;
         }
 
+        // Do not update the task URI from a different selected tab (even same host): check
+        // the selected tab runtime id when known before reading/adopting the address.
+        if (_taskTabRuntimeId is { Length: > 0 })
+        {
+            var taskTabs = await BrowserPageInfo.TryGetTabsAsync(
+                foregroundHandle, TimeSpan.FromSeconds(2), cancellationToken);
+            if (taskEpoch != _taskTabEpoch) return;
+            if (BrowserTabGuard.SelectedTabError(taskTabs, _taskTabRuntimeId) is not null) return;
+        }
+
         var address = await BrowserPageInfo.TryGetAddressBarAsync(
             foregroundHandle, TimeSpan.FromMilliseconds(1000), cancellationToken);
-        if (string.IsNullOrWhiteSpace(address)) return; // blank/unreadable: keep what we know
         if (taskEpoch != _taskTabEpoch) return;          // task ended/cleared meanwhile
 
-        // An ad-block/extension/net-error page is not a navigation of the task page. Keep the
-        // previous task URI so closing the popup (ctrl+w) returns ownership to the real tab.
-        // Use the ledger's narrow test here too: a legitimate URL containing "blocked" must
-        // not be mistaken for a block page.
         var title = WindowTools.TitleByHandle(foregroundHandle);
-        var pageUri = ParseAddressUri(address);
-        if (pageUri is null || IsBlockedTaskPageAttempt(pageUri, title)) return;
+        // Unknown/unreadable readback never mutates the task URI, and the requested URL is
+        // never substituted for an observed one. A blocked/extension page, a page on a host
+        // the task never loaded, or an unchanged address cannot update it either. Same-host
+        // redirects inside the (selected-tab-verified) task tab can update the observed URI.
+        var update = BrowserTaskAddressPolicy.Apply(
+            _taskTabUri, address, title, IsBlockedTaskPageAttempt, IsTaskPageAddress);
+        if (!update.AcceptedAsTaskPage || update.UpdatedUri is null) return;
 
-        // If the user switched this window to a page on a site the task never loaded while
-        // the click settled, that page is theirs: do not adopt it (the tab guard would then
-        // trust it) and do not write it into the model-facing page history.
-        if (!IsTaskPageAddress(pageUri)) return;
-
-        // Only a page CHANGE is a new attempt; re-reading the same address after a click that
-        // did not navigate must not inflate the history. The whole URI (including a fragment)
-        // is the identity: SPA/card navigation can change only the fragment.
-        var previousKey = _taskTabUri is null ? "" : TaskPageKey(_taskTabUri);
-        var currentKey = TaskPageKey(pageUri);
-        var changed = previousKey.Length == 0 ||
-                      !string.Equals(previousKey, currentKey, StringComparison.OrdinalIgnoreCase);
-        if (changed) RecordTaskPageAttempt(title, pageUri);
-
-        _taskTabUri = pageUri;
-        NoteVisitedHost(pageUri);
+        if (update.ShouldRecordPageAttempt) RecordTaskPageAttempt(title, update.UpdatedUri);
+        _taskTabUri = update.UpdatedUri;
+        NoteVisitedHost(update.UpdatedUri);
     }
 
     /// <summary>Whether a window process is one of the known browsers.</summary>
@@ -860,18 +986,21 @@ public static partial class PcTools
         {
             if (wanted.Length == 0 || wanted == "default")
             {
-                if (!newWindow)
-                {
-                    return OpenUrlCore(url);
-                }
-
-                // Default browser + new window: resolve the default browser's exe when
-                // it is a known one so --new-window actually takes effect.
+                // Resolve the default browser's exe when it is a known one so the initial
+                // task-tab creation uses an EXPLICIT new-tab/new-window flag rather than
+                // relying on shell defaults.
                 var exe = FindBrowserExe(BrowserFromProgId(EnvironmentProbe.DefaultBrowserProgId()));
                 if (exe is not null)
                 {
-                    return LaunchBrowserCore(exe, url, newWindow: true,
-                        $"Opened {uri} in a new {BrowserDisplayName(exe)} window (the default browser).");
+                    return LaunchBrowserCore(exe, url, newWindow,
+                        newWindow
+                            ? $"Opened {uri} in a new {BrowserDisplayName(exe)} window (the default browser)."
+                            : $"Opened {uri} in a new {BrowserDisplayName(exe)} tab (the default browser).");
+                }
+
+                if (!newWindow)
+                {
+                    return OpenUrlCore(url);
                 }
 
                 var opened = OpenUrlCore(url);
@@ -900,17 +1029,33 @@ public static partial class PcTools
         }
     }
 
+    /// <summary>
+    /// Explicit browser launch arguments: known Firefox-family browsers use single-dash
+    /// switches (-new-tab/-new-window), Chromium-family browsers use double-dash switches
+    /// (--new-tab/--new-window). Unknown executables get the quoted URL only.
+    /// </summary>
+    internal static string BuildBrowserLaunchArguments(string exePath, string url, bool newWindow)
+    {
+        var exeName = Path.GetFileNameWithoutExtension(exePath).ToLowerInvariant();
+        var quotedUrl = "\"" + url.Replace("\"", "%22") + "\"";
+        if (exeName is "firefox" or "waterfox" or "librewolf")
+        {
+            return (newWindow ? "-new-window " : "-new-tab ") + quotedUrl;
+        }
+        if (exeName is "chrome" or "msedge" or "brave" or "chromium" or "vivaldi" or "yandex" or "arc" or "opera")
+        {
+            return (newWindow ? "--new-window " : "--new-tab ") + quotedUrl;
+        }
+        return quotedUrl;
+    }
+
     private static (string Text, int? Pid, string? ProcessHint) LaunchBrowserCore(string exePath, string url, bool newWindow, string successMessage)
     {
-        // Firefox uses single-dash switches (-new-window/-new-tab); Chromium browsers use
-        // double-dash. A wrong flag would be treated as a URL and open a tab instead.
-        var exeName = Path.GetFileNameWithoutExtension(exePath).ToLowerInvariant();
-        var newWindowFlag = exeName == "firefox" ? "-new-window " : "--new-window ";
         var startInfo = new ProcessStartInfo
         {
             FileName = exePath,
             UseShellExecute = true,
-            Arguments = (newWindow ? newWindowFlag : "") + "\"" + url.Replace("\"", "%22") + "\""
+            Arguments = BuildBrowserLaunchArguments(exePath, url, newWindow)
         };
 
         var process = Process.Start(startInfo);
@@ -1109,12 +1254,14 @@ public static partial class PcTools
         }
 
         string? image = null;
+        string? viewId = null;
         string shotNote;
         try
         {
             var shot = await TakeScreenshotAsync(located.Region);
             image = shot.ImageDataUri;
-            shotNote = "A screenshot of that monitor is attached - verify the app/page from it before acting.";
+            viewId = shot.ViewId;
+            shotNote = $"A screenshot of that monitor is attached (view_id=\"{viewId}\" - pass it with click_at/scroll_at aimed from it) - verify the app/page from it before acting.";
         }
         catch (Exception ex)
         {
@@ -1125,7 +1272,7 @@ public static partial class PcTools
             ? $"Located new window \"{located.Title}\" ({located.ProcessName}) on {located.Monitor}."
             : $"No new window appeared within 4 seconds; located the existing \"{located.Title}\" ({located.ProcessName}) window on {located.Monitor}.";
         var text = $"{launchedText}\n{intro} {activation} {shotNote} Coordinates from that screenshot use region=\"{located.Region}\". This shows only that monitor.";
-        return (new ToolResult(text, image), located.Region);
+        return (new ToolResult(text, image, ViewId: viewId), located.Region);
     }
 
     /// <summary>
@@ -1189,17 +1336,29 @@ public static partial class PcTools
                   "but the window closed before the navigation could be verified (no navigation is reported; check a screenshot before retrying)."
                 : launchedText +
                   $"\nThe located window \"{located.Title}\" ({located.ProcessName}) closed before the page could be verified (no navigation is reported; check a screenshot before retrying).";
-            return (new ToolResult(goneText, null), located.Region);
+            return (new ToolResult(goneText, null, Dispatched: false, NavigationVerified: false), located.Region);
         }
 
-        var address = await BrowserPageInfo.TryGetAddressBarAsync(
-            located.Handle, TimeSpan.FromMilliseconds(1500), cancellationToken);
-        var match = BrowserPageInfo.AddressMatches(address, requestedUri);
-        // The located window's own title, not whatever is foreground now (another app may
-        // have taken focus while the page loaded); the foreground title is only a fallback,
-        // and only because the window itself was just confirmed to still exist.
+        var selectedTabStillCurrent = !reusedTab ||
+                                      await SelectedTaskTabStillMatchesAsync(located.Handle, cancellationToken);
+        var address = selectedTabStillCurrent
+            ? await BrowserPageInfo.TryGetAddressBarAsync(
+                located.Handle, TimeSpan.FromMilliseconds(1500), cancellationToken)
+            : null;
+        // The located window's own title, never the foreground window's: a foreground switch
+        // is not navigation and its title says nothing about this browser window.
         var titleAfter = WindowTools.TitleByHandle(located.Handle);
-        if (titleAfter.Length == 0) titleAfter = WindowTools.ForegroundTitle();
+        var titleBeforeForEval = reusedTab
+            ? (string.IsNullOrWhiteSpace(titleBefore) ? titleAtLocate : titleBefore)
+            : titleAtLocate;
+        var navigationOutcome = BrowserNavigationEvaluator.Evaluate(
+            addressBefore, address, requestedUri, titleBeforeForEval, titleAfter, sawChange);
+        var addressObservation = navigationOutcome.Address;
+        var addressClass = addressObservation.Class;
+        var addressVerified = addressObservation.Verified;
+        var exactRequested = navigationOutcome.ExactRequested;
+        var redirectAccepted = navigationOutcome.RedirectAccepted;
+        var observedFinalUri = navigationOutcome.ObservedFinalUri;
 
         var seconds = settleElapsed.TotalSeconds.ToString("0.#");
         var shownAddress = (address ?? "").Replace("\"", "'");
@@ -1217,20 +1376,13 @@ public static partial class PcTools
                     ? $"the screen stopped changing after {seconds}s"
                     : $"the screen was still changing after {seconds}s (it may still be loading - wait before reading results)";
 
-        // A readable address bar that clearly points elsewhere outranks a title change or a
-        // settle (a reused window keeps its old title, and a blank/new tab also settles):
-        // the report must not present that open as verified.
-        var addressOk = match != false;
-
-        // Remember the task tab only for a genuinely new window, or for the window the launch
-        // actually changed. A different page, a redirect to a login/consent host, or an
-        // unchanged/unreadable window is NOT adopted: it may be the user's own window, so
-        // later navigations must not steer into it.
-        var taskUri = ParseAddressUri(address) ?? requestedUri;
+        // Unknown/unreadable address is never optimistic, and the requested URL is never
+        // substituted for an unreadable observed URI. Redirects are only accepted from the
+        // actual observed final URI and are described as redirects, not exact matches.
         var processOk = IsBrowserProcess(located.ProcessName) ||
                         (!string.IsNullOrWhiteSpace(expectedProcess) &&
                          ProcessNameMatches(located.ProcessName, expectedProcess));
-        var exact = AddressLooksLikeRequested(address, requestedUri);
+        var taskUri = observedFinalUri; // null when unreadable; never requestedUri
 
         // Did the launch visibly change one of the windows we snapshotted before it ran?
         IntPtr sameBeforeHandle = IntPtr.Zero;
@@ -1251,19 +1403,21 @@ public static partial class PcTools
         if (sameBefore && !string.IsNullOrWhiteSpace(snapshotAddressBefore))
         {
             // The launch changed this window's address (new tab/page): adopt it even when the
-            // page redirected. An unchanged address means the launch did not add a tab here.
-            adoptsTab = !string.Equals(
-                (address ?? "").Trim(), snapshotAddressBefore.Trim(), StringComparison.OrdinalIgnoreCase);
+            // page redirected. An unreadable/unchanged address means the launch did not add
+            // a tab here (never adopt on unknown readback).
+            adoptsTab = addressVerified && observedFinalUri is not null &&
+                        !string.Equals(
+                            (address ?? "").Trim(), snapshotAddressBefore.Trim(), StringComparison.OrdinalIgnoreCase);
         }
         else if (sameBefore && snapshotAddressBefore is null)
         {
             // The before-address was unreadable/blank: only adopt on an exact requested-URL
             // match, so a failed launch cannot adopt the user's existing page.
-            adoptsTab = match == true && exact;
+            adoptsTab = exactRequested;
         }
         else
         {
-            adoptsTab = isNew || (match == true && exact);
+            adoptsTab = isNew || exactRequested;
         }
 
         var adoptedTaskTab = rememberAsTaskTab && processOk && adoptsTab;
@@ -1272,28 +1426,39 @@ public static partial class PcTools
             RememberTaskTab(located, taskUri, taskEpoch);
             await CaptureTaskTabBaselineAsync(located.Handle, cancellationToken);
         }
-        else if (reusedTab && addressOk && (taskEpoch < 0 || taskEpoch == _taskTabEpoch))
+        else if (reusedTab && observedFinalUri is not null && addressVerified &&
+                 (taskEpoch < 0 || taskEpoch == _taskTabEpoch))
         {
+            // Update only from the actual observed final URI within this verified task tab;
+            // an unknown readback never mutates the remembered task URI.
             _taskTabUri = taskUri;
-            NoteVisitedHost(taskUri);
+            if (taskUri is not null) NoteVisitedHost(taskUri);
         }
 
-        var verification = match switch
+        var verification = addressClass switch
         {
-            true => $"The address bar shows \"{shownAddress}\", matching the requested URL, and {settleClause}.",
-            false => $"WARNING: the address bar shows \"{shownAddress}\", which does NOT match the requested {requestedUri} - {settleClause}. " +
-                     "The page may not have loaded: do not treat this site as open - retry open_url once or check the screenshot.",
+            BrowserAddressClass.Exact =>
+                $"The address bar shows \"{shownAddress}\", exactly matching the requested URL, and {settleClause}.",
+            BrowserAddressClass.Redirect =>
+                $"The address bar shows the actual final URL \"{shownAddress}\", reached by redirect from the requested {requestedUri} " +
+                $"(a redirect, NOT an exact requested-URL match), and {settleClause}.",
+            BrowserAddressClass.WrongPage =>
+                $"WARNING: the address bar shows \"{shownAddress}\", which does NOT match the requested {requestedUri} - {settleClause}. " +
+                "The page may not have loaded: do not treat this site as open - retry open_url once or check the screenshot.",
             _ => $"The window title is \"{shownTitle}\" and {settleClause} " +
-                 "(the address bar could not be read, so confirm from the screenshot that this is the requested site)."
+                 "(the address bar could not be read, so the loaded URL is unknown - confirm from the screenshot; " +
+                 "do not treat this site as verified)."
         };
 
         string? image = null;
+        string? viewId = null;
         string shotNote;
         try
         {
             var shot = await TakeScreenshotAsync(located.Region);
             image = shot.ImageDataUri;
-            shotNote = "A screenshot of that monitor is attached - verify the app/page from it before acting.";
+            viewId = shot.ViewId;
+            shotNote = $"A screenshot of that monitor is attached (view_id=\"{viewId}\" - pass it with click_at/scroll_at aimed from it) - verify the app/page from it before acting.";
         }
         catch (Exception ex)
         {
@@ -1301,11 +1466,10 @@ public static partial class PcTools
         }
 
         // Preamble: a reused tab reports the in-place navigation only when the address bar
-        // confirmed it; an address bar that points elsewhere must not read as navigated, so
-        // that branch says the navigation was only tried. The launch path keeps its locate
-        // wording. The address/settle verification sentence is identical for both.
+        // confirmed it (exact or observed redirect); a wrong/unknown address says the
+        // navigation was only tried. The launch path keeps its locate wording.
         var preamble = reusedTab
-            ? addressOk
+            ? addressVerified
                 ? $"Navigated the task's {located.ProcessName} tab to {requestedUri} (reused the task tab; no new tab was opened)."
                 : $"Tried to navigate the task's {located.ProcessName} tab to {requestedUri} (no new tab was opened)."
             : launchedText;
@@ -1320,24 +1484,20 @@ public static partial class PcTools
                     : $"Opened the task's tab in the running \"{located.Title}\" ({located.ProcessName}) window on {located.Monitor} (the user's existing tab was not used).";
         var text = $"{preamble}{(intro.Length > 0 ? "\n" + intro : "")} {activation} {verification} {shotNote} Coordinates from that screenshot use region=\"{located.Region}\". This shows only that monitor.";
 
-        // Navigation is judged against the state BEFORE the open: the title changed, or the
-        // address bar clearly pointed elsewhere before and now names the requested host (a
-        // same-title page still navigated). The launch path has no pre-navigation address, so
-        // this is exactly the previous title comparison there.
-        var titleBase = reusedTab
-            ? (string.IsNullOrWhiteSpace(titleBefore) ? titleAtLocate : titleBefore)
-            : titleAtLocate;
-        var navigated = (!string.IsNullOrEmpty(titleBase) &&
-                         !string.Equals(titleBase, titleAfter, StringComparison.Ordinal)) ||
-                        (reusedTab &&
-                         BrowserPageInfo.AddressMatches(addressBefore, requestedUri) == false &&
-                         match == true);
+        // Navigation is verified from readable before/after FULL URIs in this tab (a
+        // same-host path/query change counts even when the title is unchanged). Title or
+        // pixel changes alone are hints only, never proof of navigation.
+        var navigatedHint = navigationOutcome.TitleChangedHint;
+        bool? navigationVerified = reusedTab
+            ? navigationOutcome.NavigationVerified
+            : (observedFinalUri is not null && addressVerified ? true : null);
 
         // Pages opened/navigated through open_url belong in the same attempted-page ledger
-        // as pages reached by clicking a card. Record only a verified adoption/reuse, never
-        // an unverified launch that may have landed on the user's existing page.
+        // as pages reached by clicking a card. Record only a verified observed URI, never
+        // an unreadable/unknown readback or the requested URL substituted for it.
         string pageHistory = "";
-        if ((adoptedTaskTab || (reusedTab && addressOk && (match == true || navigated))) &&
+        if (taskUri is not null &&
+            (adoptedTaskTab || (reusedTab && addressVerified)) &&
             (taskEpoch < 0 || taskEpoch == _taskTabEpoch))
         {
             RecordTaskPageAttempt(titleAfter, taskUri);
@@ -1347,10 +1507,17 @@ public static partial class PcTools
 
         return (new ToolResult(
             text + pageHistory, image,
-            ScreenChanged: addressOk == false ? false : sawChange,
-            Navigated: navigated && addressOk,
+            ScreenChanged: sawChange,
+            Navigated: navigatedHint,
             PageTitle: titleAfter,
-            Settled: settled), located.Region);
+            Settled: settled,
+            AddressMatch: addressObservation.Match,
+            AddressClass: addressObservation.ClassName,
+            ViewId: viewId,
+            NavigationVerified: navigationVerified,
+            Dispatched: true,
+            TargetHwnd: located.Handle.ToInt64()),
+            located.Region);
     }
 
     /// <summary>Process (window process name) to reuse for new_window=false, or null when the browser is unknown.</summary>
@@ -1415,6 +1582,8 @@ public static partial class PcTools
         _taskBrowserProcess = located.ProcessName;
         _taskTabOwned = true;
         _taskTabUri = taskUri;
+        _taskTabRuntimeId = null;
+        Views.Clear();
         NoteVisitedHost(taskUri);
     }
 
@@ -1572,11 +1741,20 @@ public static partial class PcTools
     private static async Task CaptureTaskTabBaselineAsync(
         IntPtr handle, CancellationToken cancellationToken = default)
     {
-        if (_taskTabBaselineCaptured || handle == IntPtr.Zero) return;
+        if (handle == IntPtr.Zero) return;
         var tabs = await BrowserPageInfo.TryGetTabsAsync(
             handle, TimeSpan.FromSeconds(2), cancellationToken);
         if (tabs is null) return; // unreadable: leave uncaptured and do not clean up later
 
+        // Store the selected tab's UIA runtime id at adoption; input/address validation
+        // compares against it so a different selected tab (even same host) is refused.
+        var selected = tabs.FirstOrDefault(t => t.Selected);
+        if (selected.RuntimeId is { Length: > 0 })
+        {
+            _taskTabRuntimeId = selected.RuntimeId;
+        }
+
+        if (_taskTabBaselineCaptured) return;
         foreach (var tab in tabs)
         {
             var key = TabIdentity(tab);
@@ -1637,57 +1815,67 @@ public static partial class PcTools
     }
 
     /// <summary>Result of checking where freshly typed browser text landed.</summary>
-    internal readonly record struct BrowserTypingCheck(bool BlockSubmit, string Note)
+    internal readonly record struct BrowserTypingCheck(
+        bool BlockSubmit, string Note,
+        BrowserPageInfo.BrowserFocusKind FocusKind = BrowserPageInfo.BrowserFocusKind.Unknown,
+        string? FieldValue = null,
+        bool ReadbackExact = false,
+        bool FieldReadable = false)
     {
         public static readonly BrowserTypingCheck None = new(false, "");
     }
 
     /// <summary>
-    /// Refuses typing that is certain to go to the wrong field: a full URL into the page/site
-    /// search box (which can never navigate there), or a plain search query into the browser
-    /// address bar (which runs a web search instead of the site's search). Best-effort: when
-    /// UIA cannot tell what is focused, the text is allowed unchanged. Call only with plain
-    /// text (not shortcut notation) in the task's browser tab.
+    /// Pre-typing guard for browser text: target="page_field" requires a readable focused
+    /// PageField before typing (AddressBar/Page/Unknown/unreadable is refused with recovery
+    /// guidance); target="address_bar" requires the address bar; target="any" preserves the
+    /// backward-compatible URL/address-bar conflict checks. Never fails open for page_field.
     /// </summary>
     public static async Task<string?> BrowserTextInputConflictAsync(
-        string? text, CancellationToken cancellationToken = default)
+        string? text, CancellationToken cancellationToken = default) =>
+        await BrowserTextInputConflictAsync(text, BrowserTypingTarget.Any, cancellationToken);
+
+    public static async Task<string?> BrowserTextInputConflictAsync(
+        string? text, BrowserTypingTarget target, CancellationToken cancellationToken = default)
     {
         if (IsShortcutNotation(text ?? "")) return null;
-        if (!_taskTabOwned || _taskBrowserHandle == IntPtr.Zero) return null;
 
-        var foreground = WindowTools.ForegroundHandle();
-        if (foreground != _taskBrowserHandle) return null;
-
-        var focus = await BrowserPageInfo.TryGetFocusAsync(
-            foreground, TimeSpan.FromMilliseconds(1500), cancellationToken);
-        if (focus is null) return null;
-
-        var isUrl = LooksLikeUrlText(text);
-        if (isUrl && focus.Value.Kind is BrowserPageInfo.BrowserFocusKind.PageField or BrowserPageInfo.BrowserFocusKind.Page)
+        if (target == BrowserTypingTarget.Any)
         {
-            return "Refused: the focused field is the page/site search box, not the browser address bar. " +
-                   "A URL typed there will not navigate (and a site search box will never find an http:// address). " +
-                   "Use open_url to load the URL in the task tab instead.";
+            if (!_taskTabOwned || _taskBrowserHandle == IntPtr.Zero) return null;
+            if (WindowTools.ForegroundHandle() != _taskBrowserHandle) return null;
+            var anyValidation = await BrowserTypingFlow.ValidateBeforeTypingAsync(
+                RealBrowserUiBackend.Instance, _taskBrowserHandle, text ?? "", target, cancellationToken);
+            return anyValidation.Allowed ? null : anyValidation.Error;
         }
 
-        if (!isUrl && focus.Value.Kind == BrowserPageInfo.BrowserFocusKind.AddressBar)
+        if (!_taskTabOwned || _taskBrowserHandle == IntPtr.Zero)
         {
-            return "Refused: the browser address bar is focused. Text typed there runs a WEB SEARCH, not this site's own " +
-                   "search box. Click the site's search field first (take a screenshot to find it) or use open_url with the " +
-                   "site's own search URL.";
+            return "Refused: this browser task has no dedicated task tab, so site-search/page-field typing is not allowed " +
+                   "in the user's browser tab. Create the task tab with open_url or key_press 'ctrl+t' first.";
         }
 
-        return null;
+        // Pre-confirmation check only when the task browser is actually foreground; when
+        // the chat/confirmation dialog owns focus, the post-confirmation restoration and
+        // the validation immediately before typing enforce the same rule.
+        if (WindowTools.ForegroundHandle() != _taskBrowserHandle) return null;
+
+        var validation = await BrowserTypingFlow.ValidateBeforeTypingAsync(
+            RealBrowserUiBackend.Instance, _taskBrowserHandle, text ?? "", target, cancellationToken);
+        return validation.Allowed ? null : validation.Error;
     }
 
     /// <summary>
     /// Reads the focused field after typing and reports where the text landed. Blocks the
-    /// Enter submit when the text went to the address bar (a web search) or the field value
-    /// does not contain the typed text (a real log showed "Konosuba" arriving as "uba"), so a
-    /// wrong query is not submitted and mistaken for "no results".
+    /// Enter submit for address-bar focus, wrong focus, empty/unreadable field state, or
+    /// text that does not match the typed query EXACTLY (truncated or stale-plus-new text).
     /// </summary>
     internal static async Task<BrowserTypingCheck> CheckBrowserTextAfterTypingAsync(
-        string? text, CancellationToken cancellationToken = default)
+        string? text, CancellationToken cancellationToken = default) =>
+        await CheckBrowserTextAfterTypingAsync(text, BrowserTypingTarget.Any, cancellationToken);
+
+    internal static async Task<BrowserTypingCheck> CheckBrowserTextAfterTypingAsync(
+        string? text, BrowserTypingTarget target, CancellationToken cancellationToken = default)
     {
         if (IsShortcutNotation(text ?? "")) return BrowserTypingCheck.None;
 
@@ -1702,61 +1890,14 @@ public static partial class PcTools
         // Give a JS-heavy search box a moment to process the injected keys before reading it.
         await Task.Delay(150, cancellationToken);
 
-        var focus = await BrowserPageInfo.TryGetFocusAsync(
-            foreground, TimeSpan.FromMilliseconds(1500), cancellationToken);
-        if (focus is null) return BrowserTypingCheck.None;
-
-        var isUrl = LooksLikeUrlText(wanted);
-        if (focus.Value.Kind == BrowserPageInfo.BrowserFocusKind.AddressBar)
-        {
-            if (!isUrl)
-            {
-                return new BrowserTypingCheck(true,
-                    "The text went into the browser ADDRESS BAR, which runs a web search - not the site's search box. " +
-                    "Enter was NOT pressed. Take a screenshot, click the site's own search field, then retype; " +
-                    "for a site search URL use open_url instead.");
-            }
-
-            return new BrowserTypingCheck(false,
-                "Note: the URL is only in the address bar; open_url is the reliable way to load a site. " +
-                "Check the address from the screenshot before Enter/changing anything.");
-        }
-
-        if (focus.Value.Kind == BrowserPageInfo.BrowserFocusKind.PageField &&
-            focus.Value.Value is { Length: > 0 } fieldValue)
-        {
-            var landed = fieldValue.Contains(wanted, StringComparison.OrdinalIgnoreCase) ||
-                         NormalizeFieldText(fieldValue).Contains(
-                             NormalizeFieldText(wanted), StringComparison.OrdinalIgnoreCase);
-            if (!landed)
-            {
-                return new BrowserTypingCheck(true,
-                    $"WARNING: the focused field shows \"{ShortenField(fieldValue)}\" instead of \"{ShortenField(wanted)}\" - " +
-                    "the first characters may have been dropped. Enter was NOT pressed. Select all (ctrl+a) and retype " +
-                    "once, or use open_url; do not submit this truncated text.");
-            }
-        }
-
-        return BrowserTypingCheck.None;
-    }
-
-    private static bool LooksLikeUrlText(string? text)
-    {
-        var value = (text ?? "").TrimStart();
-        return value.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-               value.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
-               value.StartsWith("www.", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string NormalizeFieldText(string? value) =>
-        string.Join(" ", (value ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
-            .Trim()
-            .ToLowerInvariant();
-
-    private static string ShortenField(string? value)
-    {
-        var text = (value ?? "").Replace("\"", "'").Trim();
-        return text.Length <= 80 ? text : text[..77] + "...";
+        var hwnd = target == BrowserTypingTarget.Any
+            ? foreground
+            : (_taskBrowserHandle != IntPtr.Zero ? _taskBrowserHandle : foreground);
+        var validation = await BrowserTypingFlow.CheckBeforeEnterAsync(
+            RealBrowserUiBackend.Instance, hwnd, wanted, target, cancellationToken);
+        return new BrowserTypingCheck(
+            !validation.Allowed, validation.Allowed ? "" : validation.Error,
+            validation.FocusKind, validation.FieldValue, validation.ExactReadback, validation.FieldReadable);
     }
 
     /// <summary>
@@ -1781,7 +1922,8 @@ public static partial class PcTools
         ToolResult CannotFocus(string problem) => new(
             $"The task's browser tab is in the \"{target.Title}\" ({target.ProcessName}) window, but {problem}. " +
             "No new tab was opened and the user's active tab was not touched. " +
-            "Activate that window (activate_window) and retry open_url.");
+            "Activate that window (activate_window) and retry open_url.",
+            Dispatched: false, NavigationVerified: false);
 
         // Focus the task browser first. Nothing is modified yet.
         var activation = WindowTools.ActivateWindowByHandle(hwnd);
@@ -1797,6 +1939,14 @@ public static partial class PcTools
             return Done(CannotFocus("it lost the foreground before the address bar could be used"));
         }
 
+        // The selected tab must still be the task's own tab (UIA runtime id captured at
+        // adoption): do not navigate/re-adopt a different selected tab, even on a visited host.
+        var selectedTabError = await SelectedTabIdentityConflictAsync(hwnd, cancellationToken);
+        if (selectedTabError is not null)
+        {
+            return Done(new ToolResult(selectedTabError, Dispatched: false));
+        }
+
         // Pre-navigation state, used by the verification to judge the navigation honestly.
         var titleBefore = WindowTools.TitleByHandle(hwnd);
         var addressBefore = await BrowserPageInfo.TryGetAddressBarAsync(
@@ -1805,7 +1955,10 @@ public static partial class PcTools
         // The window may still exist while the user (or a popup) switched to a different tab
         // in it. Never type into a tab that is not the task's: forget it and let the caller
         // open a fresh task tab instead.
-        if (_taskTabUri is not null && !AddressEquals(addressBefore, _taskTabUri) &&
+        // An unreadable/blank address readback is unknown, not proof of a different tab:
+        // keep the remembered task URI and proceed (selected-tab identity was validated).
+        if (_taskTabUri is not null && !string.IsNullOrWhiteSpace(addressBefore) &&
+            !AddressEquals(addressBefore, _taskTabUri) &&
             !LooksLikeBlockedPage(addressBefore, titleBefore))
         {
             // An in-site redirect (search/filter page) is still the task tab; only a page on
@@ -1901,15 +2054,18 @@ public static partial class PcTools
                 catch (OperationCanceledException) { throw; }
                 catch { /* keep the earlier baseline */ }
 
-                // Read the bar back before Enter: a stale value or a search term means Enter
-                // would submit something else. An unreadable bar (null) is the documented
-                // limitation and still presses Enter.
+                // Read the bar back before Enter: a stale same-host path/query or a search
+                // term means Enter would submit something else. The readback must match the
+                // requested FULL normalized URI exactly; an unreadable bar never gets Enter.
                 var landed = await BrowserPageInfo.TryGetAddressBarAsync(
                     hwnd, TimeSpan.FromMilliseconds(800), cancellationToken);
-                if (BrowserPageInfo.AddressMatches(landed, requestedUri) == false)
+                var readback = BrowserUrlVerifier.Observe(landed, requestedUri);
+                if (!readback.IsExact)
                 {
-                    return Done(UnverifiedReuseResult(target, url, activation,
-                        $"the URL did not land in the address bar (it shows \"{(landed ?? "").Replace("\"", "'")}\"), so Enter was not pressed"));
+                    var reason = readback.Class == BrowserAddressClass.Unknown
+                        ? "the address bar could not be read back, so Enter was not pressed"
+                        : $"the address bar shows \"{(landed ?? "").Replace("\"", "'")}\" instead of the exact requested URL {requestedUri}, so Enter was not pressed";
+                    return Done(UnverifiedReuseResult(target, url, activation, reason));
                 }
             }
             else
@@ -1929,6 +2085,29 @@ public static partial class PcTools
                 }
                 catch (OperationCanceledException) { throw; }
                 catch { /* keep the earlier baseline */ }
+            }
+
+            // Revalidate the selected task tab immediately before Enter: do not submit in a
+            // different tab the user may have switched to meanwhile.
+            var preEnterTabError = await SelectedTabIdentityConflictAsync(hwnd, cancellationToken);
+            if (preEnterTabError is not null)
+            {
+                return Done(UnverifiedReuseResult(target, url, activation,
+                    "the selected browser tab changed before Enter, so Enter was not pressed"));
+            }
+
+            // Final readback immediately before Enter (also covers the UIA Set path): the
+            // normalized FULL URI must read back exactly; unknown/unreadable is not
+            // optimistic and never gets Enter pressed.
+            var preEnterReadback = await BrowserPageInfo.TryGetAddressBarAsync(
+                hwnd, TimeSpan.FromMilliseconds(800), cancellationToken);
+            var preEnterObservation = BrowserUrlVerifier.Observe(preEnterReadback, requestedUri);
+            if (!preEnterObservation.IsExact)
+            {
+                var reason = preEnterObservation.Class == BrowserAddressClass.Unknown
+                    ? "the address bar could not be read back immediately before Enter, so Enter was not pressed"
+                    : $"the address bar showed \"{(preEnterReadback ?? "").Replace("\"", "'")}\" instead of the exact requested URL {requestedUri} immediately before Enter, so Enter was not pressed";
+                return Done(UnverifiedReuseResult(target, url, activation, reason));
             }
 
             // Enter is its own input-lock burst (never held across the UIA call above), and it
@@ -1958,21 +2137,23 @@ public static partial class PcTools
         {
             return Done(new ToolResult(
                 $"{activation}\nTried to navigate the task's {target.ProcessName} tab to {url}, " +
-                $"but it failed ({ex.Message}). No new tab was opened; check a screenshot before retrying."));
+                $"but it failed ({ex.Message}). No new tab was opened; check a screenshot before retrying.",
+                Dispatched: false, NavigationVerified: false));
         }
     }
 
     /// <summary>
-    /// Honest result for a task-tab navigation that modified the browser but could not be
-    /// confirmed: no screen/address evidence is claimed, and the model is told no new tab was
-    /// opened.
+    /// Honest result for a task-tab navigation that could not be confirmed: no
+    /// screen/address evidence is claimed, no new tab was opened, and the unverified result
+    /// is not counted as a dispatched attempt in duplicate/retry budgets.
     /// </summary>
     private static ToolResult UnverifiedReuseResult(
         WindowTools.LocatedWindow target, string url, string activation, string problem)
     {
         return new ToolResult(
             $"{activation}\nTried to navigate the task's {target.ProcessName} tab to {url}, but {problem}. " +
-            "No new tab was opened; check the page/a screenshot before retrying (a retry reuses the same tab instead of adding one).");
+            "No new tab was opened; check the page/a screenshot before retrying (a retry reuses the same tab instead of adding one).",
+            Dispatched: false, NavigationVerified: false);
     }
 
     /// <summary>
@@ -2210,22 +2391,6 @@ public static partial class PcTools
         var actualKey = actual.GetLeftPart(UriPartial.Query).TrimEnd('/');
         var expectedKey = expected.GetLeftPart(UriPartial.Query).TrimEnd('/');
         return string.Equals(actualKey, expectedKey, StringComparison.OrdinalIgnoreCase);
-    }
-
-    /// <summary>
-    /// Whether the readable address bar shows the same host AND path as the requested URL.
-    /// Query strings are ignored (tracking/playlist parameters are added by sites), while a
-    /// redirect to another host or a different page (login/consent) does not match.
-    /// </summary>
-    private static bool AddressLooksLikeRequested(string? address, Uri requested)
-    {
-        if (string.IsNullOrWhiteSpace(address)) return false;
-        var text = address.Trim();
-        if (!text.Contains("://", StringComparison.Ordinal)) text = "https://" + text;
-        if (!Uri.TryCreate(text, UriKind.Absolute, out var actual) || actual.Host.Length == 0) return false;
-        var actualPath = actual.GetLeftPart(UriPartial.Path).TrimEnd('/');
-        var requestedPath = requested.GetLeftPart(UriPartial.Path).TrimEnd('/');
-        return string.Equals(actualPath, requestedPath, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>A block page, extension interstitial or network error is not a task page.</summary>

@@ -265,7 +265,7 @@ public sealed class StatusWindow : Window
         {
             Title = "Export server log",
             Filter = "Log files|*.log|Text files|*.txt|All files|*.*",
-            FileName = "LocalAiServer.log",
+            FileName = AppInfo.SystemLogExportFileName,
             InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
         };
         if (dialog.ShowDialog(this) != true) return;

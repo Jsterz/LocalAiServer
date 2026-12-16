@@ -553,8 +553,8 @@ public partial class StatusView : UserControl
         right.AppendLine($"Resources loaded: {_resources.Documents.Count} file(s)");
         try
         {
-            var logPath = System.IO.Path.Combine(SettingsService.SettingsDirectory, "LocalAiServer.log");
-            if (File.Exists(logPath)) right.AppendLine($"Log file (LocalAiServer.log): {FormatSize(new FileInfo(logPath).Length)}");
+            var logPath = System.IO.Path.Combine(SettingsService.SettingsDirectory, AppInfo.SystemLogExportFileName);
+            if (File.Exists(logPath)) right.AppendLine($"Log file ({AppInfo.SystemLogExportFileName}): {FormatSize(new FileInfo(logPath).Length)}");
         }
         catch { /* best effort */ }
 

@@ -386,7 +386,7 @@ public partial class ChatView : UserControl
         {
             Title = "Export conversation",
             Filter = "Text files|*.txt|All files|*.*",
-            FileName = "LocalAiServer-chat.txt",
+            FileName = AppInfo.ChatExportFileName,
             InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
         };
 

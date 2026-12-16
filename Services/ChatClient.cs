@@ -28,7 +28,17 @@ public sealed record ToolCall(string Id, string Name, string Arguments);
 public sealed record ToolResult(
     string Text, string? ImageDataUri = null,
     bool? ScreenChanged = null, bool? Navigated = null, string? PageTitle = null,
-    bool? Settled = null)
+    bool? Settled = null,
+    bool? InputApplied = null,
+    bool? SubmitAttempted = null,
+    bool? SubmitBlocked = null,
+    bool? AddressMatch = null,
+    string? AddressClass = null,
+    string? FocusKind = null,
+    string? ViewId = null,
+    bool? NavigationVerified = null,
+    bool? Dispatched = null,
+    long? TargetHwnd = null)
 {
     public static implicit operator ToolResult(string text) => new(text);
 }
@@ -176,7 +186,7 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "list_bookmarks",
-                description = "List the user's bookmarks (folder / title / URL) from Firefox, Chrome, Edge, Brave or Vivaldi bookmark backups, optionally filtered by a search term. READ-ONLY and the reliable way to handle 'from my bookmarks' requests: use the returned URLs with open_url in the task tab. Do NOT open the browser's bookmarks sidebar/toolbar or click bookmarks in the browser chrome (that changes the user's layout and causes tab churn).",
+                description = "List the user's bookmarks (folder / title / URL) from Firefox, Chrome, Edge, Brave or Vivaldi bookmark backups, optionally filtered by a search term. READ-ONLY and the canonical first step for \"from my bookmarks\" requests: call list_bookmarks with the title/name query, then open the chosen bookmark's URL with open_url in the task tab, take a fresh screenshot (view_id), click the site's visible page search field using that view_id, verify type_text target=\"page_field\" exact readback, replace any stale text with the exact query, submit ONCE, and verify the site's results state. Do NOT use the browser's bookmarks sidebar/toolbar/manager or click bookmarks in browser chrome; never invent /filter?keyword=... routes - use the site's visible search UI and only follow a URL pattern actually observed on that site.",
                 parameters = new
                 {
                     type = "object",
@@ -286,7 +296,7 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "open_url",
-                description = "Open or navigate to a URL in a browser. Each browser task gets its OWN tab: the first call without new_window launches the URL, which a running browser opens as a NEW TAB (it starts a new window only when the browser is not running), and later calls in the same task navigate that SAME task tab in place, so retries do not pile up tabs. It NEVER navigates or reuses a tab the user already had open. The result includes a screenshot of the loaded page; it waits for the page to settle, checks the window title, and (when readable) the browser address bar, and warns when the page did not match the requested URL or did not load - when it warns, do not treat that site as open. To browse the browser's own UI (bookmarks, history, a new-tab search), first create the task tab with open_url or key_press 'ctrl+t', then work only in that tab. Set new_window=true only when the task truly needs a separate browser window (e.g. a video on its own screen), and browser to 'chrome', 'edge' or 'firefox' to pick a specific browser. The user is asked to confirm before opening.",
+                description = "Open or navigate to a URL in a browser. Each browser task gets its OWN tab: the first call without new_window launches the URL with explicit new-tab flags for known browsers (a running browser opens a NEW TAB; it starts a new window only when the browser is not running), and later calls in the same task navigate that SAME task tab in place, so retries do not pile up tabs. It NEVER navigates or reuses a tab the user already had open. Verification compares the normalized FULL URI (host+path+query) read from the target tab: exact requested URL, observed redirect final URL (described as a redirect, NOT an exact match), wrong page, and unreadable/unknown address are separate states; unknown readback is never optimistic and never becomes the task URI. The result includes a screenshot with a new view_id; title changes are hints only and title stability does not prove no navigation. To browse the browser's own UI (history, a new-tab search), first create the task tab with open_url or key_press 'ctrl+t', then work only in that tab. Set new_window=true only when the task truly needs a separate browser window (e.g. a video on its own screen), and browser to 'chrome', 'edge' or 'firefox' to pick a specific browser. The user is asked to confirm before opening.",
                 parameters = new
                 {
                     type = "object",
@@ -340,7 +350,7 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "screenshot",
-                description = "Take a screenshot and look at it (the image is returned to you to see). Call this before clicking anything and after actions that change the screen, to verify the result. Coordinates for click_at/scroll_at are normalized 0-1000 across the returned image. Use monitor to target one physical display ('primary', '1', '2', … for the 2nd monitor, etc., see display_info for the layout) or region 'virtual' for all monitors at once. The default is the PRIMARY monitor only: if the app/window you need is not visible there, it is most likely on another monitor (or behind this app), NOT failed to open - check list_windows (each window is labelled with its monitor) and display_info, activate the window, and screenshot its monitor. To read a small control (a dropdown label, a bookmark name), pass crop_x/crop_y/crop_width/crop_height (normalized 0-1000 over the chosen monitor) to get a zoomed view of just that rectangle - clicks aimed from a zoomed image map inside the crop (pass the same crop_* values, or omit them to reuse the zoom).",
+                description = "Take a screenshot and look at it (the image is returned to you to see). Every screenshot and action result returns a view_id bound to its region, crop, physical bounds, target window, task epoch and selected-tab identity. Call this before clicking anything and after actions that change the screen, to verify the result. Coordinates for click_at/scroll_at are normalized 0-1000 across the returned image and MUST be passed with that image's view_id: a newer screenshot/action image makes older view_ids stale and they are rejected (an older crop/view is never silently reused). Use monitor to target one physical display ('primary', '1', '2', ... for the 2nd monitor, etc., see display_info for the layout) or region 'virtual' for all monitors at once. The default is the PRIMARY monitor only: if the app/window you need is not visible there, it is most likely on another monitor (or behind this app), NOT failed to open - check list_windows (each window is labelled with its monitor) and display_info, activate the window, and screenshot its monitor. To read a small control (a dropdown label, a bookmark name), pass crop_x/crop_y/crop_width/crop_height (normalized 0-1000 over the chosen monitor) to get a zoomed view; the zoom/crop belongs to that returned view_id, so pass the view_id with click_at/scroll_at and omit crop_* (conflicting crop_* values are rejected).",
                 parameters = new
                 {
                     type = "object",
@@ -362,7 +372,7 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "click_at",
-                description = "Click the mouse at normalized coordinates (0-1000 across the width/height of the last screenshot; 0,0 is top-left). The result includes a screenshot taken after the click's effect settles (with a note whether the screen changed and whether the window title changed, i.e. a navigation), so you can verify it from the result instead of a separate wait/screenshot round. The result also begins with the task's page history (the pages/cards already opened, with repeats) so a retry picks a different card instead of cycling back to one already tried. A click that would land on the browser's own chrome (tab strip, bookmarks toolbar or address bar) is refused - aim at page content; if the coordinates came from an earlier zoomed crop, that zoom is no longer active, so pass the same crop_* values again or take a fresh screenshot. Region must match the screenshot you are aiming from ('primary', '1', '2', 'virtual'); omit region to reuse your last screenshot's region - never aim a click from a monitor-2/virtual screenshot while leaving region at primary. If you are aiming from a zoomed (cropped) screenshot, pass the same crop_* values, or omit them to aim inside that zoom. The first action of a task asks the user to confirm (with the target position shown); after approval, actions in the same task run without asking again. Always take a screenshot first and click only what you can see in it; never click blind at guessed coordinates.",
+                description = "Click the mouse at normalized coordinates (0-1000 across the screenshot identified by view_id; 0,0 is top-left). REQUIRED view_id: pass the exact view_id returned with the screenshot/action image you are aiming from; an older/stale/unknown view_id or conflicting region/crop_* values are rejected instead of silently reusing the latest mutable crop. A click that would land on the browser's own chrome (tab strip, bookmarks toolbar or address bar) is refused using UIA point/ancestor classification (unknown targets in the top chrome band are treated conservatively), while page document/content controls remain clickable. The cursor is placed and read back before dispatch; if placement fails no click is sent and the actual error is returned. A selected-tab mismatch (even on the same host) is refused. The result includes a screenshot with a NEW view_id after the click settles, the task's page history, and structured outcome fields: verified navigation comes from before/after full URIs in the verified selected tab; changed=false is only a hint and not proof of failure, and title stability is not proof of no navigation. The first action of a task asks the user to confirm; after approval the target is reactivated/revalidated. Always take a screenshot first and click only what you can see in it; never click blind at guessed coordinates.",
                 parameters = new
                 {
                     type = "object",
@@ -372,13 +382,14 @@ public sealed class ChatClient : IDisposable
                         y = new { type = "number", description = "Vertical position, 0-1000 across the screenshot height" },
                         button = new { type = "string", description = "Mouse button: 'left' (default), 'right' or 'middle'" },
                         double_click = new { type = "boolean", description = "True for a double-click" },
-                        region = new { type = "string", description = "Screen region the coordinates refer to: 'primary' (default) or 'virtual' (all monitors), must match the screenshot you are aiming from" },
-                        crop_x = new { type = "number", description = "Optional zoom crop left edge (0-1000 over the monitor) when aiming from a cropped screenshot; omit to reuse the last zoom" },
-                        crop_y = new { type = "number", description = "Optional zoom crop top edge (0-1000 over the monitor)" },
-                        crop_width = new { type = "number", description = "Optional zoom crop width in normalized units" },
-                        crop_height = new { type = "number", description = "Optional zoom crop height in normalized units" }
+                        view_id = new { type = "string", description = "Required view_id returned with the screenshot/action image you are aiming from (e.g. v3). The view carries its region and crop; an older/stale view_id or conflicting crop_* values are rejected." },
+                        region = new { type = "string", description = "Optional screen region; when given it must match the view_id's region ('primary', '1', '2', 'virtual')" },
+                        crop_x = new { type = "number", description = "Optional legacy crop left edge; when given it must match the view_id's crop, otherwise omit it and let view_id carry the crop" },
+                        crop_y = new { type = "number", description = "Optional legacy crop top edge; must match view_id when given" },
+                        crop_width = new { type = "number", description = "Optional legacy crop width; must match view_id when given" },
+                        crop_height = new { type = "number", description = "Optional legacy crop height; must match view_id when given" }
                     },
-                    required = new[] { "x", "y" }
+                    required = new[] { "x", "y", "view_id" }
                 }
             }
         },
@@ -388,7 +399,7 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "type_text",
-                description = "Type text at the current cursor position (the focused field or app). The user confirms the exact text first. Take a screenshot first to confirm the right field is focused. Use submit=true when filling a search box: the text is typed and Enter is pressed in the same round, and the result then reports whether the page navigated/settled, so the submit is verified from that result instead of a separate key_press 'enter'. The app checks what actually has focus: a full http(s):// URL into a page/site search box is refused (it can never work - use open_url), and a plain query into the browser address bar is refused (that runs a web search, not the site's search). Before Enter is pressed the focused field is read back: if it shows truncated text (e.g. 'uba' instead of 'Konosuba'), Enter is skipped and the result says so - select all and retype once, then submit. Shortcut notation such as 'ctrl+a', 'ctrl+l' or 'alt+tab' is sent as a key press instead of being typed (use key_press for deliberate shortcuts). The result includes a screenshot of the last-seen monitor after typing, so you can verify the text landed in the right field. To navigate a browser to a URL, use open_url rather than typing into the address bar.",
+                description = "Type text at the current cursor position (the focused field or app). The user confirms the exact text first. Take a screenshot first to confirm the right field is focused and use its view_id for the click. target=\"page_field\" is required for a site's visible search field: the guard requires a readable focused PageField immediately before typing AND again immediately before Enter; AddressBar, Page, Unknown, and empty/unreadable field state return a recovery result instead of blindly typing/submitting. target=\"address_bar\" is only for a deliberate browser web search/URL after key_press 'ctrl+l' (requires AddressBar focus). target=\"any\" is the backward-compatible default. The flow prefers UIA ValuePattern.SetValue plus exact readback, otherwise deliberately selects existing content (ctrl+a), types in bounded chunks, verifies EXACT field equality (not Contains - stale-plus-new text is rejected), stops after one bounded correction attempt, and reports partial SendInput insertion counts without blind retry. Before Enter the field is read again and matched exactly; if blocked, Enter is not pressed and the result says SubmitBlocked. The result includes a screenshot with a new view_id after typing. Shortcut notation such as 'ctrl+a', 'ctrl+l' or 'alt+tab' is sent as a key press instead of being typed (use key_press for deliberate shortcuts). To navigate a browser to a URL, use open_url rather than typing into the address bar.",
                 parameters = new
                 {
                     type = "object",
@@ -396,6 +407,7 @@ public sealed class ChatClient : IDisposable
                     {
                         text = new { type = "string", description = "Text to type" },
                         submit = new { type = "boolean", description = "True to press Enter right after typing, to submit a search box / address bar in the same round" },
+                        target = new { type = "string", description = "Typing intent: 'page_field' for a site's visible page search field (requires readable PageField focus immediately before typing and before Enter; AddressBar/Page/Unknown/empty/truncated refuses), 'address_bar' for a deliberate browser web search/URL after Ctrl+L (requires AddressBar focus), 'any' (default, backward compatible) for other apps/fields." },
                         region = new { type = "string", description = "Monitor to screenshot after typing: 'primary', '1', '2', … (default: your last screenshot's monitor)" }
                     },
                     required = new[] { "text" }
@@ -408,7 +420,7 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "key_press",
-                description = "Press a key or combination such as 'enter', 'escape', 'tab', 'space', 'ctrl+l', 'alt+Tab' or 'F5'. The user confirms first. 'ctrl+l' focuses the browser address bar - the screen may barely change, so type the query/URL next and press Enter once (or just use open_url for a URL). In a browser, 'ctrl+t' creates the task's dedicated tab when you only need the browser's own UI (bookmarks, history), and 'ctrl+w' closes the task's tab when it is no longer needed - never use either in a tab the user already had open. For 'enter', 'F5', 'ctrl+r', 'alt+left', 'alt+right', 'ctrl+l', 'ctrl+t', 'ctrl+w', 'ctrl+shift+t' and 'ctrl+tab' the result includes a settled screenshot (with a note if the window title changed, i.e. a navigation), so a submit, reload or tab switch can be verified from the result.",
+                description = "Press a key or combination such as 'enter', 'escape', 'tab', 'space', 'ctrl+l', 'alt+Tab' or 'F5'. The user confirms first. 'ctrl+l' only focuses the browser address bar - the screen may barely change (changed=false is expected, not a failure); for a deliberate browser web search/URL follow it with type_text target=\"address_bar\" then Enter once, or use open_url for a URL. Site searches must NOT use the address bar: use the site's visible search field with type_text target=\"page_field\". In a browser, 'ctrl+t' creates the task's dedicated tab when you only need the browser's own UI (history, new tab), and 'ctrl+w' closes the task's tab - never use either in a tab the user already had open; bookmarks sidebar/toolbar shortcuts are refused. For navigation keys the result includes a settled screenshot with a new view_id and structured evidence: navigation is verified only from the selected task tab's before/after full URIs; title changes are hints only and title stability does not prove no navigation.",
                 parameters = new
                 {
                     type = "object",
@@ -427,7 +439,7 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "scroll_at",
-                description = "Scroll the mouse wheel at normalized coordinates (0-1000 across the last screenshot). delta_y positive scrolls the page down, negative up; magnitude is wheel clicks (typically 3-10). Region must match the screenshot you are aiming from; omit it to reuse your last screenshot's region. If you are aiming from a zoomed (cropped) screenshot, pass the same crop_* values, or omit them to aim inside that zoom. The result includes a screenshot after the scroll settles. The user confirms first.",
+                description = "Scroll the mouse wheel at normalized coordinates (0-1000 across the screenshot identified by view_id). REQUIRED view_id: pass the view_id returned with the screenshot/action image you are aiming from (stale/older views and conflicting region/crop_* values are rejected). delta_y positive scrolls the page down, negative up; magnitude is wheel clicks (typically 3-10). The cursor is placed and read back before dispatch; if placement fails no scroll input is sent and the actual error is returned. The result includes a screenshot with a new view_id after the scroll settles. The user confirms first.",
                 parameters = new
                 {
                     type = "object",
@@ -436,13 +448,14 @@ public sealed class ChatClient : IDisposable
                         x = new { type = "number", description = "Horizontal position, 0-1000 across the screenshot width" },
                         y = new { type = "number", description = "Vertical position, 0-1000 across the screenshot height" },
                         delta_y = new { type = "number", description = "Wheel clicks: positive = scroll down, negative = scroll up" },
-                        region = new { type = "string", description = "Screen region the coordinates refer to: 'primary' (default) or 'virtual' (all monitors)" },
-                        crop_x = new { type = "number", description = "Optional zoom crop left edge (0-1000 over the monitor) when aiming from a cropped screenshot; omit to reuse the last zoom" },
-                        crop_y = new { type = "number", description = "Optional zoom crop top edge (0-1000 over the monitor)" },
-                        crop_width = new { type = "number", description = "Optional zoom crop width in normalized units" },
-                        crop_height = new { type = "number", description = "Optional zoom crop height in normalized units" }
+                        view_id = new { type = "string", description = "Required view_id returned with the screenshot/action image you are aiming from; the view carries its region and crop and stale/conflicting views are rejected" },
+                        region = new { type = "string", description = "Optional screen region; when given it must match the view_id's region" },
+                        crop_x = new { type = "number", description = "Optional legacy crop left edge; must match the view_id's crop when given" },
+                        crop_y = new { type = "number", description = "Optional legacy crop top edge; must match view_id when given" },
+                        crop_width = new { type = "number", description = "Optional legacy crop width; must match view_id when given" },
+                        crop_height = new { type = "number", description = "Optional legacy crop height; must match view_id when given" }
                     },
-                    required = new[] { "x", "y", "delta_y" }
+                    required = new[] { "x", "y", "delta_y", "view_id" }
                 }
             }
         },
@@ -1416,28 +1429,28 @@ public sealed class ChatClient : IDisposable
                     break;
                 }
 
-                // Loop guard: the same tool with identical arguments 3+ times in one
-                // reply means the model is stuck, feed back a "change approach"
-                // error instead of executing it again.
+                // Loop guard: the same tool with identical arguments 3+ DISPATCHED attempts in
+                // one reply means the model is stuck. Refused/denied actions (browser chrome,
+                // stale view, confirmation denial, validation refusal) are not dispatched and
+                // do not consume this retry budget, so the model can fix focus and retry.
                 var signature = call.Name + "\n" + (call.Arguments ?? "").Trim();
-                var signatureCount = callCounts.TryGetValue(signature, out var seen) ? seen + 1 : 1;
-                callCounts[signature] = signatureCount;
+                var priorSignatureCount = callCounts.TryGetValue(signature, out var seen) ? seen : 0;
                 // Read-only observation tools are exempt: screenshot/display/list/get calls
                 // legitimately repeat with identical arguments after every action step.
-                if (signatureCount > 2 && !IsDuplicateGuardExempt(call.Name))
+                if (priorSignatureCount >= 2 && !IsDuplicateGuardExempt(call.Name))
                 {
                     var blocked = new ToolResult(
-                        $"Error: duplicate identical tool call \"{call.Name}\" with the same arguments was already tried {signatureCount - 1} times in this reply. " +
+                        $"Error: duplicate identical tool call \"{call.Name}\" with the same arguments was already dispatched {priorSignatureCount} times in this reply. " +
                         "Stop repeating it: change approach (take a fresh screenshot / re-read the result), or explain to the user what is blocking you.");
                     AddToolReply(call, blocked.Text, isPlan: false);
                     continue;
                 }
 
                 // Blind-hop guard: opening a different site while the last action on the
-                // previous site was never verified (no navigation, no settled screen change)
-                // hides the failure - the model reports the new site's page as the answer.
-                // Blocked here, before execution, so it also cannot reset the deadline
-                // (the call still counts in callCounts above, so it cannot be retried forever).
+                // previous site was never verified hides the failure - the model reports the
+                // new site's page as the answer. Blocked here before execution; refused calls
+                // do not consume the dispatched-attempt retry budget, but the request still
+                // gets a reply telling the model to verify or observe first.
                 if (call.Name == "open_url" && lastActionUnverified && lastOpenHost is not null)
                 {
                     var requestedHost = NormalizeUrlHost(GetStringArg(call.Arguments ?? "", "url"));
@@ -1494,17 +1507,24 @@ public sealed class ChatClient : IDisposable
                 // The 2nd such click runs with a warning appended; the 3rd is blocked until
                 // the model re-observes (a screenshot / plan change clears the attempts).
                 string? nearClickHint = null;
-                if (call.Name == "click_at" && TryGetClickPoint(call, out var clickRegion, out var clickX, out var clickY))
+                var hasClickPoint = false;
+                var clickRegion = "";
+                var clickX = 0.0;
+                var clickY = 0.0;
+                if (call.Name == "click_at" && TryGetClickPoint(call, out var parsedRegion, out var parsedX, out var parsedY))
                 {
+                    hasClickPoint = true;
+                    clickRegion = parsedRegion;
+                    clickX = parsedX;
+                    clickY = parsedY;
                     var priorNear = clickAttempts.Count(a =>
                         (a.Region.Length == 0 || clickRegion.Length == 0 ||
                          string.Equals(a.Region, clickRegion, StringComparison.OrdinalIgnoreCase)) &&
                         Math.Abs(a.X - clickX) <= 10 && Math.Abs(a.Y - clickY) <= 10);
-                    clickAttempts.Add((clickRegion, clickX, clickY));
                     if (priorNear >= 2)
                     {
                         var blockedNear = new ToolResult(
-                            $"Error: near-duplicate click_at at (nearly) the same position ({clickX:0},{clickY:0}) was already tried {priorNear} times in this reply. " +
+                            $"Error: near-duplicate click_at at (nearly) the same position ({clickX:0},{clickY:0}) was already dispatched {priorNear} times in this reply. " +
                             "Stop repeating it: take a fresh screenshot (zoom in with crop_* if the target is small), re-plan, or explain to the user what is blocking you.");
                         AddToolReply(call, blockedNear.Text, isPlan: false);
                         continue;
@@ -1512,7 +1532,7 @@ public sealed class ChatClient : IDisposable
                     if (priorNear == 1)
                     {
                         nearClickHint = "\nNote: this is the 2nd click_at at (nearly) the same position in this reply. " +
-                                        "If the attached screenshot shows the screen did not change, do not repeat it - re-screenshot (zoom if needed) and re-plan, or ask the user.";
+                                        "changed=false alone is only a hint, not proof of failure; verify the target state from a fresh screenshot/view and do not repeat blindly.";
                     }
                 }
 
@@ -1537,6 +1557,14 @@ public sealed class ChatClient : IDisposable
                     result = "Tool execution failed: " + ex.Message;
                 }
 
+                // Count only actually dispatched attempts in the duplicate/near-duplicate
+                // retry budgets: refused/denied/validated-out actions consume nothing.
+                if (toolSucceeded && CountsAsDispatchedAttempt(call, result))
+                {
+                    callCounts[signature] = priorSignatureCount + 1;
+                    if (hasClickPoint) clickAttempts.Add((clickRegion, clickX, clickY));
+                }
+
                 // Progress for the no-progress deadline: a plan step advancing
                 // (set_plan / status-changing update_plan) or a successful
                 // action/wait tool resets the countdown shown in chat.
@@ -1550,20 +1578,20 @@ public sealed class ChatClient : IDisposable
                     result = result with { Text = result.Text + nearClickHint };
                 }
 
-                // Track verification state for the blind-hop guard: only a navigation or a
-                // settled screen change counts as a verified action; observations, waits,
-                // launches and plan/recovery calls clear the flag (they establish where
-                // things stand). Errored/denied calls never move the guard - their result
-                // says nothing about the page.
+                // Track verification state for the blind-hop guard using the structured
+                // action outcome, never pixel/title hints. Observations (screenshot, wait,
+                // window listing, plan updates) are allowed for recovery but they do NOT
+                // prove the preceding search/action: its unverified state is retained until
+                // target-specific semantic evidence exists. Errored/denied/refused calls
+                // never move the guard - their result says nothing about the page.
                 if (toolSucceeded && !IsErrorText(result.Text))
                 {
                     switch (call.Name)
                     {
                         case "screenshot" or "list_windows" or "activate_window" or "display_info" or
                              "get_volume" or "wait" or "set_plan" or "update_plan":
-                            lastActionUnverified = false;
-                            lastActionWasNavigation = false;
-                            consecutiveUnverifiedNavigation = 0;
+                            // Observation/recovery only: retain lastActionUnverified,
+                            // lastActionWasNavigation and consecutiveUnverifiedNavigation.
                             break;
                         case "open_application" or "run_command":
                             // A new app/command changes what is on screen (and may change
@@ -1579,50 +1607,12 @@ public sealed class ChatClient : IDisposable
                             var openedHost = NormalizeUrlHost(GetStringArg(call.Arguments ?? "", "url"));
                             if (openedHost.Length > 0)
                             {
-                                // Whether the retry counter was already advanced below (so it
-                                // is not counted twice by the shared navigation tracking).
-                                var navigationRetryCounted = false;
-                                if (result.ScreenChanged.HasValue || result.Navigated.HasValue)
-                                {
-                                    // The open produced evidence (settle poll / address bar):
-                                    // this is now the site the guard watches, and its verdict
-                                    // decides whether a hop to another site is allowed.
-                                    lastOpenHost = openedHost;
-                                    lastActionUnverified = !(result.Navigated == true ||
-                                                             (result.ScreenChanged == true && result.Settled == true));
-                                }
-                                else
-                                {
-                                    // No evidence at all ("no new window appeared"): the open
-                                    // cannot be confirmed, so it always counts as an unverified
-                                    // navigation (also the very first one). When a site was
-                                    // already being watched, adopt the requested host so the
-                                    // blind-hop guard cites the site that actually failed;
-                                    // with nothing watched, lastOpenHost stays null so the
-                                    // first hop to another site is still allowed.
-                                    if (lastOpenHost is not null)
-                                    {
-                                        lastOpenHost = openedHost;
-                                    }
-                                    lastActionUnverified = true;
-                                    lastActionWasNavigation = true;
-                                    consecutiveUnverifiedNavigation++;
-                                    navigationRetryCounted = true;
-                                }
-
-                                // Track navigation retries for the bounded-retry guard.
-                                if (!navigationRetryCounted)
-                                {
-                                    lastActionWasNavigation = NavigationCapableResult(call, result);
-                                    if (lastActionUnverified)
-                                    {
-                                        if (lastActionWasNavigation) consecutiveUnverifiedNavigation++;
-                                    }
-                                    else
-                                    {
-                                        consecutiveUnverifiedNavigation = 0;
-                                    }
-                                }
+                                var verified = IsActionSemanticallyVerified(call, result);
+                                lastOpenHost = openedHost;
+                                lastActionUnverified = !verified;
+                                lastActionWasNavigation = true;
+                                if (verified) consecutiveUnverifiedNavigation = 0;
+                                else consecutiveUnverifiedNavigation++;
                             }
                             break;
                         }
@@ -1636,14 +1626,23 @@ public sealed class ChatClient : IDisposable
                                 // stays the same - the follow-up open_url must not be blocked.
                                 break;
                             }
-                            lastActionUnverified = !(result.Navigated == true ||
-                                                     (result.ScreenChanged == true && result.Settled == true));
-                            lastActionWasNavigation = NavigationCapableResult(call, result);
-                            if (result.Navigated == true)
+                            if (result.SubmitBlocked == true)
                             {
-                                // The page navigated: the watched site is no longer the
-                                // current one, so a later open_url to the new site must not
-                                // be blocked under the old host's name.
+                                // A blocked Enter/refused input must never reset the
+                                // progress/retry guards, even when typing changed pixels.
+                                lastActionUnverified = true;
+                                lastActionWasNavigation = true;
+                                break;
+                            }
+                            var actionVerified = IsActionSemanticallyVerified(call, result);
+                            lastActionUnverified = !actionVerified;
+                            lastActionWasNavigation = NavigationCapableResult(call, result);
+                            if (actionVerified && (result.NavigationVerified == true ||
+                                                   result.AddressClass is "Exact" or "Redirect"))
+                            {
+                                // The page navigated/verified: the watched site is no longer
+                                // the current one, so a later open_url to the new site must
+                                // not be blocked under the old host's name.
                                 lastOpenHost = null;
                             }
                             if (lastActionUnverified)
@@ -1741,7 +1740,7 @@ public sealed class ChatClient : IDisposable
     /// model-requested pause (60s cap, budget clamp, duplicate guard) that a loading
     /// page legitimately needs, and its screenshot may be the step's verification.
     /// </summary>
-    private static bool IsProgressCall(ToolCall call, ToolResult result, Dictionary<int, string> planStatuses)
+    internal static bool IsProgressCall(ToolCall call, ToolResult result, Dictionary<int, string> planStatuses)
     {
         if (string.IsNullOrWhiteSpace(result.Text) || IsErrorText(result.Text))
         {
@@ -1784,11 +1783,83 @@ public sealed class ChatClient : IDisposable
                 // the screenshot it returns may be the verification the step needed.
                 return true;
             case "open_url" or "click_at" or "type_text" or "key_press" or "scroll_at" or "video_fullscreen":
-                // Require evidence from the settle result: a navigation (title change)
-                // or a visible screen change. "changed=false" actions are unverified.
-                return result.ScreenChanged == true || result.Navigated == true;
+                // Pixel/title hints (changed/navigated/settled) never count as progress:
+                // only the structured outcome of the action does.
+                return IsActionSemanticallyVerified(call, result);
             default:
                 return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether a completed call counts as an actually dispatched attempt for duplicate /
+    /// near-duplicate retry budgets. Refused, declined, validation-blocked and errored actions
+    /// do not consume budget; an action tool with Dispatched=false (for example a failed
+    /// cursor placement or a stale-view refusal) also does not count.
+    /// </summary>
+    internal static bool CountsAsDispatchedAttempt(ToolCall call, ToolResult result, bool toolSucceeded = true)
+    {
+        if (!toolSucceeded || IsErrorText(result.Text)) return false;
+        if (IsDuplicateGuardExempt(call.Name)) return false;
+        if (IsActionTool(call.Name))
+        {
+            if (result.Dispatched == false) return false;
+            // Partial/unapplied input or a blocked submit is unverified and must not consume
+            // the retry budget (Dispatched may still be true because some events were sent).
+            if (result.SubmitBlocked == true) return false;
+            if (result.InputApplied == false && call.Name is "type_text" or "key_press" or "click_at" or "scroll_at" or "video_fullscreen")
+            {
+                return false;
+            }
+            return true;
+        }
+        return true;
+    }
+
+    private static bool IsActionTool(string name) => name is
+        "open_url" or "click_at" or "type_text" or "key_press" or "scroll_at" or "video_fullscreen" or
+        "write_text_file" or "edit_text_file" or "delete_file" or "download_file" or
+        "open_application" or "run_command" or "activate_window" or "move_window" or
+        "set_window_state" or "set_volume" or "set_mute" or "media_control";
+
+    /// <summary>
+    /// Structured verification of an action result (consumed by progress and retry guards):
+    /// open_url requires an exact or observed-redirect address; navigation keys/clicks
+    /// require a verified before/after URI change; type_text requires verified field input
+    /// and, when submit=true, a dispatched (not blocked) Enter. Screen/title hints are never
+    /// evidence on their own.
+    /// </summary>
+    internal static bool IsActionSemanticallyVerified(ToolCall call, ToolResult result)
+    {
+        switch (call.Name)
+        {
+            case "open_url":
+                // NavigationVerified alone is only "the URI changed" and can be true for a
+                // wrong page; open_url requires the address classification to be Exact or an
+                // accepted observed Redirect (matching final URI), never WrongPage/Unknown.
+                return result.AddressClass is "Exact" or "Redirect";
+            case "click_at":
+                return result.NavigationVerified == true;
+            case "type_text":
+                if (result.SubmitBlocked == true) return false;
+                if (GetBoolArg(call.Arguments ?? "", "submit"))
+                {
+                    return result.InputApplied == true &&
+                           result.SubmitAttempted == true &&
+                           result.SubmitBlocked != true;
+                }
+                return result.InputApplied == true;
+            case "key_press":
+                if (IsNavigationKeyArg(GetStringArg(call.Arguments ?? "", "keys")))
+                {
+                    return result.NavigationVerified == true;
+                }
+                return result.InputApplied == true;
+            case "scroll_at":
+            case "video_fullscreen":
+                return result.InputApplied == true;
+            default:
+                return result.NavigationVerified == true;
         }
     }
 
@@ -1840,22 +1911,24 @@ public sealed class ChatClient : IDisposable
     /// open_url always, click_at only when the result reported navigation, a navigation
     /// key press, and type_text with submit=true.
     /// </summary>
-    private static bool NavigationCapableResult(ToolCall call, ToolResult result) => call.Name switch
+    internal static bool NavigationCapableResult(ToolCall call, ToolResult result) => call.Name switch
     {
         "open_url" => true,
-        "click_at" => result.Navigated == true,
+        "click_at" => result.NavigationVerified == true || result.Navigated == true,
         "key_press" => IsNavigationKeyArg(GetStringArg(call.Arguments ?? "", "keys")),
-        "type_text" => GetBoolArg(call.Arguments ?? "", "submit"),
+        "type_text" => GetBoolArg(call.Arguments ?? "", "submit") && result.SubmitAttempted == true,
         _ => false
     };
 
     /// <summary>
-    /// Whether a tool result text reports a failure. Several real failures start with
-    /// "Error " without a colon ("Error starting ...", "Error activating window: ..."),
-    /// so the check must only look at the "Error" prefix.
+    /// Whether a tool result text reports a failure/refusal. Several real failures start
+    /// with "Error " without a colon ("Error starting ...", "Error activating window: ..."),
+    /// so the check looks at the "Error" prefix; browser guards return "Refused:".
     /// </summary>
-    private static bool IsErrorText(string? text) =>
-        !string.IsNullOrEmpty(text) && text.StartsWith("Error", StringComparison.Ordinal);
+    internal static bool IsErrorText(string? text) =>
+        !string.IsNullOrEmpty(text) &&
+        (text.StartsWith("Error", StringComparison.Ordinal) ||
+         text.StartsWith("Refused", StringComparison.Ordinal));
 
     /// <summary>
     /// Whether a call only focuses the browser address bar (Ctrl+L, via key_press or as
@@ -2252,6 +2325,36 @@ public sealed class ChatClient : IDisposable
         public bool IsCompacted { get; set; }
     }
 
+    /// <summary>Serialized tool definitions for prompt/contract tests.</summary>
+    internal static string ToolContractsJsonForTests() => JsonSerializer.Serialize(PcToolDefinitions);
+
+    /// <summary>System tool hint (also used by prompt contract tests).</summary>
+    internal static string BuildToolHint(AppSettings settings, bool hasResources)
+    {
+        return (settings.OnlineMode
+                       ? "You have tools available for reading/writing files on this PC, running PowerShell commands, opening apps/URLs, web search and page fetching. "
+                       : "You have tools available for reading/writing files on this PC, running PowerShell commands, opening apps/URLs. Web search is unavailable (Online mode is off). ") +
+                       "When the user asks you to create, edit, delete, download, open or run anything, you MUST call the appropriate tool and only report success after its result confirms the action. " +
+                       "Never claim an action was performed without a tool result. " +
+                       "The first write/edit/delete/download/open/run/click/type operation of a reply asks the user to confirm; if they approve, the rest of that reply's operations run without asking again until the reply finishes or the agent inactivity timeout stops it (the limit in Settings is time without completing a plan step or a successful action; each such progress resets the countdown shown in chat), only start a task you intend to let run to completion, and treat the user's Stop button as the abort. If declined, explain what you wanted to do. " +
+                        (settings.BypassToolConfirmations
+                            ? "IMPORTANT: the user has turned OFF tool confirmations in Settings, so action tools run immediately without asking - do not ask for permission in your text, just proceed (carefully). "
+                            : "") +
+                        "For multi-step tasks, work like an agent: (1) restate the goal and call set_plan with the ordered steps BEFORE the first action, (2) execute ONE step at a time, calling update_plan(step, 'in_progress') then 'done'/'failed'/'blocked' as you verify it, (3) verify each step's effect (screenshot, re-list, get_volume) before moving on, and (4) only claim success after verification. If a step is blocked (login wall, CAPTCHA, ambiguous choice such as several playlists) stop and ask the user with a short question instead of guessing. " +
+                        "Prefer the dedicated tools over raw clicking when they fit: display_info/list_windows for placement, move_window/set_window_state for monitor and app/browser-window placement, video_fullscreen for fullscreening a playing video (the player's own fullscreen - set_window_state('fullscreen') only makes the browser window borderless and leaves the video as it is), set_volume/media_control for audio, open_url for navigating the running browser (it returns a screenshot of the loaded page) or opening a fresh window, open_application for apps. " +
+                       "For multi-step tasks, chain tool calls step by step (open an app/URL - open_application/open_url locate and activate the new window and return a screenshot of its monitor when one appears; otherwise use list_windows - which labels each window's monitor - and activate_window it, since it may open on another monitor - then wait for it to load with the wait tool on that monitor - it polls the screen, returns early once settled and includes a screenshot, so give it the full allowance it might need and check from its result) and report progress between steps. ONLY make changes the user explicitly asked for: never add fullscreen, volume/mute, window resize/move/minimize, theme, sidebar/bookmarks-toolbar or other layout changes as an unrequested finishing step. If a change would help but was not requested, ask first. " +
+                       "Prefer a direct link over clicking when a page provides one that starts the action (for example a YouTube watch URL inside a playlist, watch?v=<video>&list=<playlist>&index=1, which starts playlist playback); say plainly when a manual click is still needed. " +
+                        "For requests like 'play one of my playlists', drive the browser that is already signed in to YouTube: FIRST call display_info and list_windows to find the browser window and which monitor it is on (list_windows labels each window's monitor), activate_window it (a minimized browser gets a dedicated task tab automatically; if the result says the existing tab is protected, create the task tab with open_url or key_press 'ctrl+t' before clicking), then screenshot THAT monitor (screenshot defaults to primary, so a primary screenshot showing other apps does NOT mean YouTube opened behind them or failed - look on the browser's monitor); check the state (Library/Playlists), open a playlist, start playback, and verify from a screenshot that the video is actually playing. Do NOT call video_fullscreen, set_volume, set_mute, move_window or set_window_state unless the user explicitly asked for that in THIS request - \"play my playlist\" means just start playback; an unrequested fullscreen or volume change is a failed task. If (and only if) the user asked for fullscreen, call video_fullscreen (pass the browser window's title from list_windows - the player's own fullscreen, NOT set_window_state, which only makes the browser borderless) and verify from a screenshot that the VIDEO itself fills the monitor; if the user asked for a volume, use set_volume. If the user is not signed in or no playlist exists, say so and ask. YouTube keeps a playing video in a small 'miniplayer' docked in a corner when you navigate away from its watch page: that is not fullscreen, so open that video's watch page again (open_url with the watch URL, or click the miniplayer's title) and fullscreen the video from there; a popped-out 'Picture-in-Picture' browser window is the same thing - return to the watch page instead of fullscreening the browser around it. " +
+                        "For tasks that need operating apps or pages, use computer-use tools in a loop: screenshot to look (note the default screenshot is the primary monitor - if the app is not there, use display_info/list_windows to find its monitor, activate its window, and screenshot that monitor before assuming anything), then ONE action (click_at/type_text/key_press/scroll_at - click/scroll/type/key results include a settled screenshot with a NEW view_id; pixel/window-title changes are hints only, not proof of navigation, so wait for the settled screenshot and check full-URL/field evidence before acting; every click_at/scroll_at MUST pass the view_id returned with the exact screenshot/action image you are aiming from - a newer screenshot/action image makes older view_ids stale and they are rejected, and region alone is not sufficient), wait with the wait tool if still loading (it polls and returns a screenshot; for video or other always-moving screens request only 1-2 seconds since those never settle early), then verify, only claim success after a screenshot confirms it. Only describe what the LATEST screenshot (or the screenshot attached to the last action result) actually shows; if two observations disagree, take a fresh screenshot (zoomed with crop_* for small targets, whose crop belongs to that new view_id) instead of trusting memory. Keep narration to ONE short sentence per action. Coordinates are normalized 0-1000 (0,0 top-left) across the view identified by view_id, not an older/arbitrary screenshot. If the user declines an action, or a login/CAPTCHA/blocker you cannot pass appears, or you are unsure where to click, stop and explain instead of guessing. " +
+                        "Minimized windows: activate_window restores one on the monitor list_windows reports. If this Local AI Server chat window covers the target, minimize it by title with set_window_state (never the browser you need), then activate and screenshot the target's monitor. " +
+                        "Browser tabs and evidence rules: EVERY browser BROWSING/NAVIGATION task works in its own tab - NEVER use, click in, type in or navigate a tab the user already had open (their work page must stay as it is). The first open_url creates the task tab (a new tab in the running browser, or a new window when the browser is not running); when you only need the browser's own UI (bookmarks, history, a blank search), call key_press 'ctrl+t' first. Do not open URLs with run_command/Start-Process - use open_url so the task tab is tracked and no extra tab/window is spawned. After that one tab, reuse it for the whole task: retries, another site and searching through bookmarks all stay in the SAME tab - do not open a new window or tab per step. Only open a separate window when the task really needs one (e.g. a video on another monitor), and when you replace a task tab/window that is no longer used, close the old one (key_press 'ctrl+w' only while it is the active task window) instead of leaving extras behind. Media control is the exception: to pause/mute/adjust volume/fullscreen something already playing, use media_control, set_volume or video_fullscreen on the existing playing window - do not open a new tab for that. Browser input is guarded: a click/type/key/scroll in a browser window that is not the task tab (or before the task tab exists) is refused - do not retry blindly; create the task tab with open_url/ctrl+t when none exists, or activate the task window, then act there. A click that would land on the browser's own chrome (tab strip, bookmarks toolbar or address bar) is refused too - never click browser controls to navigate; take a fresh screenshot and aim at page content using that screenshot's view_id. A click that would land on this Local AI Server chat window is also refused - activate the task browser (activate_window) and aim at its page instead. " +
+                       "CANONICAL BOOKMARK-SEARCH WORKFLOW: (1) call list_bookmarks FIRST (with the title/name as query; if needed adjust the query and call list_bookmarks again) - never use the browser's bookmarks sidebar, toolbar or manager and never click bookmarks in browser chrome (ctrl+b/ctrl+shift+b are refused; do not read places.sqlite yourself); (2) open the chosen bookmark's URL with open_url in the SAME task tab; (3) take a fresh screenshot to get a fresh view_id; (4) click the site's VISIBLE page search field using that view_id; (5) verify the type_text result reports the page field is focused (use type_text with target=\"page_field\"); (6) replace any existing text with the exact query (select-all/replace once) and submit ONCE with type_text submit=true (or Enter once after verified exact field readback); (7) verify the site's results state from a fresh screenshot and address/URL evidence. Do NOT invent /filter?keyword=... or other guessed search routes: use the site's visible search UI, and only follow a URL pattern you actually observed on that site. If the site's own search really ran and shows no results, that is VERIFIED NO RESULTS; if focus/input/submit failed, that is an AUTOMATION/FOCUS FAILURE (the search was NOT performed - never call it no results); a site error page/outage and a security/Cloudflare block are separate SITE ERROR and SECURITY BLOCK conditions. Never conclude a title is unavailable when its site search was not successfully performed. For bookmark candidates work through them ONE AT A TIME with one search per site; never search the same site twice or cycle tabs. A login/CAPTCHA/blocker on one site is a SECURITY BLOCK: report it accurately, mark that candidate blocked/failed honestly, and move to the next candidate only as the user's workflow allows. Keep playback plan steps in_progress/incomplete until the intended episode is visibly playing in a fresh screenshot. Browser noise: a new blank tab/window, ad or uBlock-blocked page opened by a click is not the site - go back to the site window with list_windows + activate_window and ignore or close the popup (ctrl+w only when it is the active window). Do not change browser layout to find things: never toggle the bookmarks sidebar/toolbar (ctrl+b / ctrl+shift+b) or other chrome as a browsing step; read the bookmarks data instead. " +
+                       "EVIDENCE RULES: changed=false is only an observational hint and is NOT proof of failure; title stability is NOT proof that no navigation happened (same-title searches and SPA route changes navigate while the title stays the same). Pixel changes or title changes alone never prove typing, submission, navigation, or task progress: require target-specific evidence (exact page-field value readback, submit status, full-URL/address classification, or a fresh screenshot of the target results/state) before declaring a field focused, a query submitted, results found, or a step done. Screenshot, wait, list_windows, activate_window and plan updates are observations for recovery only - they do NOT prove the preceding search; its unverified state is retained until target-specific evidence exists. Bound repeated focus/click correction: if it still fails, take a fresh screenshot, restore the last known-good page, or report blocked instead of wandering through tabs. " +                       "Search boxes and address bar: type into a site's own visible search field with target=\"page_field\" (the guard requires a readable focused PageField immediately before typing and again before Enter; AddressBar, Page, Unknown, empty or unreadable field state refuses with recovery guidance instead of blindly typing/submitting). The flow prefers UIA ValuePattern.SetValue+exact readback, otherwise selects existing content (ctrl+a), types in bounded chunks, verifies EXACT field equality (not Contains - stale-plus-new text is rejected), stops after one bounded correction attempt, and reports partial SendInput insertion counts without blind retry. Never type a full http(s):// URL into a site search box - use open_url. A plain query into the browser address bar is refused unless you explicitly intend a deliberate browser web search: first key_press 'ctrl+l', then type_text with target=\"address_bar\" and submit once. Do not use the address bar as a fallback for a site search. Use the site's visible search UI rather than inventing /filter?keyword=... routes; only follow a URL pattern actually observed from that site. " +                       (hasResources
+                           ? " For questions about products, devices, manuals or any topic the reference material may cover, ALWAYS check the Resources folder first with search_resources (and read_resource for the full file) before web search or general knowledge, and base your answer on what you find there."
+                           : " No reference material is currently loaded; use general knowledge and web tools (when available) as appropriate.");
+
+    }
+
     private static List<object> BuildMessages(
         IReadOnlyList<ChatTurn> turns,
         AppSettings settings,
@@ -2266,28 +2369,7 @@ public sealed class ChatClient : IDisposable
         var systemPrompt = settings.SystemPrompt;
         if (toolHint)
         {
-            var hint = (settings.OnlineMode
-                       ? "You have tools available for reading/writing files on this PC, running PowerShell commands, opening apps/URLs, web search and page fetching. "
-                       : "You have tools available for reading/writing files on this PC, running PowerShell commands, opening apps/URLs. Web search is unavailable (Online mode is off). ") +
-                       "When the user asks you to create, edit, delete, download, open or run anything, you MUST call the appropriate tool and only report success after its result confirms the action. " +
-                       "Never claim an action was performed without a tool result. " +
-                       "The first write/edit/delete/download/open/run/click/type operation of a reply asks the user to confirm; if they approve, the rest of that reply's operations run without asking again until the reply finishes or the agent inactivity timeout stops it (the limit in Settings is time without completing a plan step or a successful action; each such progress resets the countdown shown in chat), only start a task you intend to let run to completion, and treat the user's Stop button as the abort. If declined, explain what you wanted to do. " +
-                        (settings.BypassToolConfirmations
-                            ? "IMPORTANT: the user has turned OFF tool confirmations in Settings, so action tools run immediately without asking - do not ask for permission in your text, just proceed (carefully). "
-                            : "") +
-                        "For multi-step tasks, work like an agent: (1) restate the goal and call set_plan with the ordered steps BEFORE the first action, (2) execute ONE step at a time, calling update_plan(step, 'in_progress') then 'done'/'failed'/'blocked' as you verify it, (3) verify each step's effect (screenshot, re-list, get_volume) before moving on, and (4) only claim success after verification. If a step is blocked (login wall, CAPTCHA, ambiguous choice such as several playlists) stop and ask the user with a short question instead of guessing. " +
-                        "Prefer the dedicated tools over raw clicking when they fit: display_info/list_windows for placement, move_window/set_window_state for monitor and app/browser-window placement, video_fullscreen for fullscreening a playing video (the player's own fullscreen - set_window_state('fullscreen') only makes the browser window borderless and leaves the video as it is), set_volume/media_control for audio, open_url for navigating the running browser (it returns a screenshot of the loaded page) or opening a fresh window, open_application for apps. " +
-                       "For multi-step tasks, chain tool calls step by step (open an app/URL - open_application/open_url locate and activate the new window and return a screenshot of its monitor when one appears; otherwise use list_windows - which labels each window's monitor - and activate_window it, since it may open on another monitor - then wait for it to load with the wait tool on that monitor - it polls the screen, returns early once settled and includes a screenshot, so give it the full allowance it might need and check from its result) and report progress between steps. ONLY make changes the user explicitly asked for: never add fullscreen, volume/mute, window resize/move/minimize, theme, sidebar/bookmarks-toolbar or other layout changes as an unrequested finishing step. If a change would help but was not requested, ask first. " +
-                       "Prefer a direct link over clicking when a page provides one that starts the action (for example a YouTube watch URL inside a playlist, watch?v=<video>&list=<playlist>&index=1, which starts playlist playback); say plainly when a manual click is still needed. " +
-                        "For requests like 'play one of my playlists', drive the browser that is already signed in to YouTube: FIRST call display_info and list_windows to find the browser window and which monitor it is on (list_windows labels each window's monitor), activate_window it (a minimized browser gets a dedicated task tab automatically; if the result says the existing tab is protected, create the task tab with open_url or key_press 'ctrl+t' before clicking), then screenshot THAT monitor (screenshot defaults to primary, so a primary screenshot showing other apps does NOT mean YouTube opened behind them or failed - look on the browser's monitor); check the state (Library/Playlists), open a playlist, start playback, and verify from a screenshot that the video is actually playing. Do NOT call video_fullscreen, set_volume, set_mute, move_window or set_window_state unless the user explicitly asked for that in THIS request - \"play my playlist\" means just start playback; an unrequested fullscreen or volume change is a failed task. If (and only if) the user asked for fullscreen, call video_fullscreen (pass the browser window's title from list_windows - the player's own fullscreen, NOT set_window_state, which only makes the browser borderless) and verify from a screenshot that the VIDEO itself fills the monitor; if the user asked for a volume, use set_volume. If the user is not signed in or no playlist exists, say so and ask. YouTube keeps a playing video in a small 'miniplayer' docked in a corner when you navigate away from its watch page: that is not fullscreen, so open that video's watch page again (open_url with the watch URL, or click the miniplayer's title) and fullscreen the video from there; a popped-out 'Picture-in-Picture' browser window is the same thing - return to the watch page instead of fullscreening the browser around it. " +
-                       "For tasks that need operating apps or pages, use computer-use tools in a loop: screenshot to look (note the default screenshot is the primary monitor - if the app is not there, use display_info/list_windows to find its monitor, activate its window, and screenshot that monitor before assuming anything), then ONE action (click_at/type_text/key_press/scroll_at - click/scroll/type/key results already include a settled screenshot that says whether the screen changed and, for clicks and Enter/F5, whether the window title changed (a navigation, so the page may still be loading - wait for the settled screenshot before acting on it); clicks aimed from a screenshot default to that screenshot's monitor when region is omitted - still pass region explicitly whenever you aim from an older or virtual screenshot), wait with the wait tool if still loading (it polls and returns a screenshot; for video or other always-moving screens request only 1-2 seconds since those never settle early), then verify, only claim success after a screenshot confirms it. Only describe what the LATEST screenshot (or the screenshot attached to the last action result) actually shows; if two observations disagree, take a fresh screenshot (zoomed with crop_* for small targets) instead of trusting memory. Keep narration to ONE short sentence per action. Coordinates are normalized 0-1000 over the last screenshot. If the user declines an action, or a login/CAPTCHA/blocker you cannot pass appears, or you are unsure where to click, stop and explain instead of guessing. " +
-                        "Minimized windows: activate_window restores one on the monitor list_windows reports. If this Local AI Server chat window covers the target, minimize it by title with set_window_state (never the browser you need), then activate and screenshot the target's monitor. " +
-                        "Browser tabs: EVERY browser BROWSING/NAVIGATION task works in its own tab - NEVER use, click in, type in or navigate a tab the user already had open (their work page must stay as it is). The first open_url creates the task tab (a new tab in the running browser, or a new window when the browser is not running); when you only need the browser's own UI (bookmarks, history, a blank search), call key_press 'ctrl+t' first. Do not open URLs with run_command/Start-Process - use open_url so the task tab is tracked and no extra tab/window is spawned. After that one tab, reuse it for the whole task: retries, another site and searching through bookmarks all stay in the SAME tab - do not open a new window or tab per step. Only open a separate window when the task really needs one (e.g. a video on another monitor), and when you replace a task tab/window that is no longer used, close the old one (key_press 'ctrl+w' only while it is the active task window) instead of leaving extras behind. Media control is the exception: to pause/mute/adjust volume/fullscreen something already playing, use media_control, set_volume or video_fullscreen on the existing playing window - do not open a new tab for that. Browser input is guarded: a click/type/key/scroll in a browser window that is not the task tab (or before the task tab exists) is refused - do not retry blindly; create the task tab with open_url/ctrl+t when none exists, or activate the task window, then act there. A click that would land on the browser's own chrome (tab strip, bookmarks toolbar or address bar) is refused too - never click browser controls to navigate; take a fresh screenshot and aim at page content, and if the coordinates came from an earlier zoomed crop (that zoom is no longer active) pass the same crop_* values again. A click that would land on this Local AI Server chat window is also refused - activate the task browser (activate_window) and aim at its page instead. For 'from my bookmarks' requests, call list_bookmarks FIRST (query=...) and use its URLs with open_url in the SAME task tab; if no exact bookmark matches, use the relevant folder's site bookmarks (e.g. Entertainment) as candidates and search each site; try each candidate in that tab, close any ad/pop-up tab with ctrl+w before trying the next candidate, and NEVER open the bookmarks sidebar/toolbar (ctrl+b/ctrl+shift+b) or click bookmarks in the browser chrome - that changes the user's layout and causes tab churn. Do not shell out to read places.sqlite or bookmark files; list_bookmarks is the supported read-only way. Browser noise: a new blank tab/window, ad or uBlock-blocked page opened by a click is not the site - go back to the site window with list_windows + activate_window and ignore or close the popup (ctrl+w only when it is the active window). A \"Page blocked\"/ad-block interstitial is not the task page: close it with ctrl+w (the task tab and any video underneath keep playing), do NOT reopen the URL or open a replacement tab because of it, and if the video was already playing, verify the task tab still plays instead of chasing the ad. Do not change browser layout to find things: never toggle the bookmarks sidebar/toolbar (ctrl+b / ctrl+shift+b) or other chrome as a browsing step; read the bookmarks data instead, and if you did toggle layout, it is restored automatically. After typing into a search box, check the screenshot attached to the type_text result: if the text is visibly wrong in the still-unsubmitted box, ctrl+a and retype once, then press Enter ONCE (one submit per query - do not click the search button repeatedly). To take the browser to a site (or to that site's own search URL), call open_url (new_window=false) instead of clicking the address bar and typing: open_url loads the URL in the running browser and returns a screenshot of the loaded page, while an address-bar click can miss (the URL then gets typed into the page or nowhere) and the failed navigation looks like 'no results'. A type_text/key_press result that says the screen did not change or that the page is still loading has NOT been verified (except a ctrl+l address-bar focus, where a near-unchanged screen is expected - type the query then press Enter or use open_url): re-screenshot before retrying, submit a search with type_text submit=true (or key_press 'enter') in the same round, and do not switch to another site or report 'no results' until the settled results page shows it. Typing into a ctrl+l address bar and pressing Enter is not a substitute for open_url's verification - when the goal is to load a site, use open_url. If the result says the address bar did not match the requested URL, retry open_url once rather than assuming the site opened (it reuses the same tab, so retries do not pile up tabs). Never report a site's results or 'no results' unless the screenshot/title shows that site's own results page. The chatbox status line under your reply is generated automatically from tool results; never contradict it or claim a page loaded/search found results when it says the page is still loading or did not change. For bookmark-driven tasks ('search/play X from my bookmarks'): FIRST read the whole bookmarks list (open the bookmarks menu/folder; zoom with screenshot crop_* if the labels are small) and note every anime-site bookmark in order, with one set_plan step per candidate site. Then work through the candidates ONE AT A TIME: open_url that bookmark's URL, confirm from the returned screenshot/title that the loaded page is that site (not the previous page), search ONCE (a single submitted query; wait for the settled results page and read it - if the results page title or search box already shows your query, a no-results page means this site has no match, so do not retype the same query). If that one search shows no results, the site has FAILED for this title and you move on immediately: mark its step done with a note like 'searched once, no results - moving on' (never failed/blocked) and open + search the NEXT bookmarked candidate. Never search the same site twice: no alternate/romaji spelling retries, no A-Z or filter page, no same-site retry through run_command/Start-Process (one navigation to the site's own search URL via open_url is fine), and no switching to an earlier tab to resurrect old results - a failed site is done. Search each candidate at most once, and only when EVERY bookmarked candidate has come up empty may you tell the user and ask how to proceed (an alternate-title retry is a last resort after all sites failed, never a same-site loop). A login/CAPTCHA/blocker on one site is handled the same way: note it, mark the step done, and move to the next candidate. When the site has an audio/language selector (a Sub/Dub dropdown or SUB/DUB tabs) and the user asked for a specific language, switch it FIRST, verify the selected label in the same settled screenshot (use screenshot crop_* zoom if the label is small), and only then open/play the episode; if the label did not change after two attempts, press F5, wait for the page to settle, and re-check instead of clicking the same control again. " +
-                        "Search results and season lists are often NOT chronological: the first card can be the latest season (a real task kept clicking the first item, which was Season 3, when the user wanted Season 1). Before clicking a result/card, read its FULL label and URL (zoom with screenshot crop_* when the text is small) and prefer an entry that explicitly says Season 1 / the original series / episode 1 (for example '...season-1', '...episode-1'); never assume position implies order. After opening it, verify the page title/URL names Season 1 Episode 1 before pressing play; if it opened a later season, go back and pick by label/URL instead of position. Every click result begins with a 'Task page history' list of the pages this task already opened, oldest first with stable ids and '(opened Nx)' for repeats: before retrying, read it - a card whose page is already listed was ALREADY tried, so pick a different card instead of cycling back to the first one (a real task said '1st', then '2nd', then clicked '1st' again). " +
-                        "Search boxes: type only into the site's own search box with the cursor visibly in it (the type_text result says if the text landed in the address bar or the field shows truncated text - if so, do not click/search around: select all and retype once, or use open_url with the site's search URL). Never type a full http(s):// URL into a site search box: it can never find it - use open_url. If a search box drops characters (for example 'uba' instead of 'Konosuba'), fix the text before submitting; Enter is not pressed for a truncated field. " +
-                       (hasResources
-                           ? " For questions about products, devices, manuals or any topic the reference material may cover, ALWAYS check the Resources folder first with search_resources (and read_resource for the full file) before web search or general knowledge, and base your answer on what you find there."
-                           : " No reference material is currently loaded; use general knowledge and web tools (when available) as appropriate.");
+            var hint = BuildToolHint(settings, hasResources);
             systemPrompt = string.IsNullOrWhiteSpace(systemPrompt) ? hint : systemPrompt + "\n\n" + hint;
         }
 

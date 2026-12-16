@@ -1998,7 +1998,7 @@ public partial class MainWindow : Window
         QuickChatHotkeyBtn.Content = BuildHotkeyKeycaps(HotkeyGesture.DisplayFor(_currentHotkey));
     }
 
-    /// <summary>Renders a gesture like Ctrl+Win+Tab as separate key caps.</summary>
+    /// <summary>Renders a gesture like Ctrl+Shift+OemTilde (displayed backtick) as separate key caps.</summary>
     private UIElement BuildHotkeyKeycaps(string gesture)
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal };
@@ -2655,7 +2655,7 @@ public partial class MainWindow : Window
                 "Reset every setting in this panel to its default?\n\n" +
                 "This includes the engine, models folder, the auto-detected port for the engine, context, temperature, max tokens, " +
                 "the AI source (back to Local engine; the remote API key/model are cleared), " +
-                "system prompt, behavior checkboxes and the quick chat hotkey (Ctrl+Win+Tab).\n\n" +
+                "system prompt, behavior checkboxes and the quick chat hotkey (Ctrl+Shift+`).\n\n" +
                 "It also clears the permissions Windows has given this app: the Windows startup entry and every " +
                 "Windows Firewall rule for LocalAiServer (an admin prompt will appear for the firewall part). " +
                 "Tool actions will ask for confirmation again."))
@@ -2924,7 +2924,7 @@ public partial class MainWindow : Window
         {
             Title = "Export server log",
             Filter = "Log files|*.log|Text files|*.txt|All files|*.*",
-            FileName = "LocalAiServer.log",
+            FileName = AppInfo.SystemLogExportFileName,
             InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
         };
 

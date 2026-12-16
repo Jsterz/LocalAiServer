@@ -1,3 +1,4 @@
+using System;
 using System.Windows;
 using System.Windows.Input;
 using LocalAiServer.Services;
@@ -19,8 +20,17 @@ public partial class ConfirmDialog : Window
 
     public static bool Ask(Window owner, string title, string detail)
     {
+        // Capture the window that owned focus before the modal dialog: closing the dialog
+        // must not leave focus on this app's chat/owner window for the caller's next input.
+        var foregroundBefore = WindowTools.ForegroundHandle();
         var dialog = new ConfirmDialog(title, detail) { Owner = owner };
         dialog.ShowDialog();
+        if (foregroundBefore != IntPtr.Zero &&
+            WindowTools.ForegroundHandle() != foregroundBefore &&
+            WindowTools.FindWindowByHandle(foregroundBefore) is not null)
+        {
+            WindowTools.ActivateWindowByHandle(foregroundBefore);
+        }
         return dialog._allowed;
     }
 
