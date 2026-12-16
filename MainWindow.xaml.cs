@@ -106,6 +106,22 @@ public partial class MainWindow : Window
 
     private MenuPage _activeMenuPage = MenuPage.None;
 
+    /// <summary>True while the menu panel's open/close width animation is running.</summary>
+    private bool _menuAnimating;
+
+    /// <summary>True when the current menu animation is closing the panel.</summary>
+    private bool _menuClosing;
+
+    /// <summary>Generation of the current menu animation so a superseded Completed handler cannot clobber a newer one.</summary>
+    private int _menuAnimationVersion;
+
+    /// <summary>Target width the menu panel expands to (322px sidebar, or the full client width in narrow layout).</summary>
+    private double MenuPanelTargetWidth()
+    {
+        var width = IsSideBySideLayout ? MenuSidebarWidth : ClientWidth;
+        return width > 0 ? width : MenuSidebarWidth;
+    }
+
     /// <summary>Tab waiting to expand once the currently open tab has contracted (tab switching).</summary>
     private MenuPage _pendingMenuPage = MenuPage.None;
     private bool _pendingScrollToInstall;
@@ -380,16 +396,21 @@ public partial class MainWindow : Window
 
     private void MenuBtn_Click(object sender, RoutedEventArgs e)
     {
+        // Ignore clicks while the slide animation is running so rapid repeated clicks
+        // cannot restart or conflict with the in-flight width animation.
+        if (_menuAnimating) return;
+
         if (MenuPanel.Visibility == Visibility.Visible)
         {
             CloseMenuAndSettings();
             return;
         }
 
-        // Opening the menu also expands its first item (Settings) to the left, but only
-        // when there is room for the split layout. In a narrow window the menu itself is
-        // the page and a full-width Settings would cover it immediately.
-        MenuPanel.Visibility = Visibility.Visible;
+        // Opening the menu slides it leftwards from the right edge, and (when there is
+        // room for the split layout) expands its first item (Settings) to the left. In a
+        // narrow window the menu itself is the page and a full-width Settings would cover
+        // it immediately.
+        ShowMenuPanel();
         if (IsSideBySideLayout)
         {
             ShowSettingsPanel();
@@ -399,15 +420,100 @@ public partial class MainWindow : Window
         UpdateMenuTabStates();
     }
 
+    /// <summary>Shows the menu panel with a leftward width slide (0 → sidebar/page width, EaseOut, 180 ms).</summary>
+    private void ShowMenuPanel(bool animate = true)
+    {
+        if (MenuPanel.Visibility == Visibility.Visible && !_menuClosing) return;
+
+        var version = ++_menuAnimationVersion;
+        var targetWidth = MenuPanelTargetWidth();
+        if (!animate)
+        {
+            _menuAnimating = false;
+            _menuClosing = false;
+            MenuPanel.BeginAnimation(WidthProperty, null);
+            MenuPanel.Width = targetWidth;
+            MenuPanel.Visibility = Visibility.Visible;
+            return;
+        }
+
+        _menuAnimating = true;
+        _menuClosing = false;
+        MenuPanel.BeginAnimation(WidthProperty, null);
+        MenuPanel.Width = 0;
+        MenuPanel.Visibility = Visibility.Visible;
+        var showAnimation = new DoubleAnimation(0, targetWidth, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+        };
+        showAnimation.Completed += (_, _) =>
+        {
+            if (version != _menuAnimationVersion) return;
+            _menuAnimating = false;
+            _menuClosing = false;
+            MenuPanel.BeginAnimation(WidthProperty, null);
+            MenuPanel.Width = MenuPanelTargetWidth();
+            UpdateMenuButtonState();
+        };
+        MenuPanel.BeginAnimation(WidthProperty, showAnimation);
+    }
+
+    /// <summary>Hides the menu panel with a rightward width slide (ActualWidth → 0, EaseIn, 150 ms), then collapses it.</summary>
+    private void HideMenuPanel(bool animate = true)
+    {
+        if (MenuPanel.Visibility != Visibility.Visible) return;
+
+        if (!animate)
+        {
+            _menuAnimationVersion++;
+            _menuAnimating = false;
+            _menuClosing = false;
+            MenuPanel.BeginAnimation(WidthProperty, null);
+            MenuPanel.Width = MenuPanelTargetWidth();
+            MenuPanel.Visibility = Visibility.Collapsed;
+            UpdateMenuButtonState();
+            return;
+        }
+
+        // Already sliding out: let that animation finish instead of restarting it.
+        if (_menuAnimating && _menuClosing) return;
+
+        var currentWidth = MenuPanel.ActualWidth > 0 ? MenuPanel.ActualWidth : MenuPanel.Width;
+        if (double.IsNaN(currentWidth) || currentWidth <= 0) currentWidth = MenuPanelTargetWidth();
+        var version = ++_menuAnimationVersion;
+        _menuAnimating = true;
+        _menuClosing = true;
+        var hideAnimation = new DoubleAnimation(currentWidth, 0, TimeSpan.FromMilliseconds(150))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+        };
+        hideAnimation.Completed += (_, _) =>
+        {
+            if (version != _menuAnimationVersion) return;
+            _menuAnimating = false;
+            _menuClosing = false;
+            MenuPanel.BeginAnimation(WidthProperty, null);
+            MenuPanel.Width = MenuPanelTargetWidth();
+            MenuPanel.Visibility = Visibility.Collapsed;
+            UpdateMenuButtonState();
+        };
+        MenuPanel.BeginAnimation(WidthProperty, hideAnimation);
+    }
+
+    /// <summary>Shows the menu panel if it is hidden (or still sliding out) for a direct tab/panel open path.</summary>
+    private void ShowMenuPanelIfHidden()
+    {
+        if (MenuPanel.Visibility == Visibility.Visible && !_menuClosing) return;
+        ShowMenuPanel();
+    }
+
     private void CloseMenuAndSettings()
     {
         CancelPendingPanelShow();
-        MenuPanel.Visibility = Visibility.Collapsed;
-        _activeMenuPage = MenuPage.None;
         HideSettingsPanel(animate: false);
         HideAboutPanel(animate: false);
         HideStatusPanel(animate: false);
-        UpdateMenuButtonState();
+        HideMenuPanel(animate: true);
         UpdateMenuTabStates();
     }
 
@@ -1265,14 +1371,21 @@ public partial class MainWindow : Window
         if (clientWidth <= 0) return;
 
         var sideBySide = IsSideBySideLayout;
-        MenuPanel.Width = sideBySide ? MenuSidebarWidth : clientWidth;
+        var menuWidth = sideBySide ? MenuSidebarWidth : clientWidth;
+        // While the menu's width is animating, let the animation own MenuPanel.Width and
+        // lay the content panels out against the logical target width instead of the
+        // intermediate animated value.
+        if (!_menuAnimating)
+        {
+            MenuPanel.Width = menuWidth;
+        }
 
         if (sideBySide)
         {
             // Fill everything left of the menu instead of a fixed 560px overlay,
             // so wide windows never leave a strip of the chat visible behind the page.
-            _sidePanelWidth = Math.Max(0, clientWidth - MenuPanel.Width);
-            var menuOffset = new Thickness(0, 0, MenuPanel.Width, 0);
+            _sidePanelWidth = Math.Max(0, clientWidth - menuWidth);
+            var menuOffset = new Thickness(0, 0, menuWidth, 0);
             SettingsPanel.Margin = menuOffset;
             AboutPanel.Margin = menuOffset;
             StatusPanel.Margin = menuOffset;
@@ -1318,7 +1431,7 @@ public partial class MainWindow : Window
         UpdatePanelWidths();
 
         // Opens anchored to the menu's left edge and expands leftwards.
-        MenuPanel.Visibility = Visibility.Visible;
+        ShowMenuPanelIfHidden();
         SettingsPanel.Visibility = Visibility.Visible;
         var showAnimation = new DoubleAnimation(0, _sidePanelWidth, TimeSpan.FromMilliseconds(180))
         {
@@ -1405,7 +1518,7 @@ public partial class MainWindow : Window
         UpdatePanelWidths();
 
         // Opens anchored to the menu's left edge and expands leftwards, like Settings.
-        MenuPanel.Visibility = Visibility.Visible;
+        ShowMenuPanelIfHidden();
         AboutPanel.Visibility = Visibility.Visible;
         var showAnimation = new DoubleAnimation(0, _sidePanelWidth, TimeSpan.FromMilliseconds(180))
         {
@@ -1623,7 +1736,7 @@ public partial class MainWindow : Window
         UpdatePanelWidths();
 
         // Opens anchored to the menu's left edge and expands leftwards, like Settings.
-        MenuPanel.Visibility = Visibility.Visible;
+        ShowMenuPanelIfHidden();
         StatusPanel.Visibility = Visibility.Visible;
         var showAnimation = new DoubleAnimation(0, _sidePanelWidth, TimeSpan.FromMilliseconds(180))
         {
@@ -2388,9 +2501,9 @@ public partial class MainWindow : Window
 
     private void RemoteDelete_Click(object sender, RoutedEventArgs e)
     {
-        if (!ConfirmDialog.Ask(this, "Delete remote profile",
+        if (ConfirmDialog.Ask(this, "Delete remote profile",
                 "Clear the remote API key, the selected model and the cached model list?\n\n" +
-                "The provider and base URL are reset to that provider's preset. This cannot be undone."))
+                "The provider and base URL are reset to that provider's preset. This cannot be undone.") != ConfirmResult.Approve)
         {
             return;
         }
@@ -2651,17 +2764,21 @@ public partial class MainWindow : Window
 
     private void RestoreDefaults_Click(object sender, RoutedEventArgs e)
     {
-        if (!ConfirmDialog.Ask(this, "Restore defaults",
+        var choice = ConfirmDialog.Ask(this, "Restore defaults",
                 "Reset every setting in this panel to its default?\n\n" +
-                "This includes the engine, models folder, the auto-detected port for the engine, context, temperature, max tokens, " +
+                "Approve (Enter) resets settings only: the engine, models folder, the auto-detected port for the engine, context, temperature, max tokens, " +
                 "the AI source (back to Local engine; the remote API key/model are cleared), " +
-                "system prompt, behavior checkboxes and the quick chat hotkey (Ctrl+Shift+`).\n\n" +
-                "It also clears the permissions Windows has given this app: the Windows startup entry and every " +
+                "system prompt, behavior checkboxes and the quick chat hotkey (Ctrl+Shift+`). " +
+                "It does NOT touch Windows permissions (no startup entry or firewall change and no admin prompt).\n\n" +
+                "Everything (mouse only) also clears the permissions Windows has given this app: the Windows startup entry and every " +
                 "Windows Firewall rule for LocalAiServer (an admin prompt will appear for the firewall part). " +
-                "Tool actions will ask for confirmation again."))
+                "Tool actions will ask for confirmation again.",
+                showEverything: true);
+        if (choice == ConfirmResult.Deny)
         {
             return;
         }
+        var clearPermissions = choice == ConfirmResult.Everything;
 
         if (_capturingHotkey)
         {
@@ -2729,20 +2846,24 @@ public partial class MainWindow : Window
         _currentHotkey = defaults.QuickChatHotkey;
 
         _settingsService.Save();
-        StartupManager.Apply(settings.RunAtStartup);
 
-        // Clear the permissions Windows has given this app: the startup entry is
-        // removed by the Apply above (RunAtStartup resets to off); now remove its
-        // Windows Firewall rules as well (best effort, needs an admin prompt).
-        try
+        if (clearPermissions)
         {
-            RemoveAppFirewallRulesElevated();
-            AppendLog("[app] Requested removal of this app's Windows Firewall rules (approve the admin prompt).");
-        }
-        catch (Exception ex)
-        {
-            AppendLog("[app] Could not remove the Windows Firewall rules: " + ex.Message +
-                      " (if you cancelled the admin prompt, remove the 'LocalAiServer Browser Chat' / LocalAiServer.exe rules manually in Windows Firewall).");
+            StartupManager.Apply(settings.RunAtStartup);
+
+            // Clear the permissions Windows has given this app: the startup entry is
+            // removed by the Apply above (RunAtStartup resets to off); now remove its
+            // Windows Firewall rules as well (best effort, needs an admin prompt).
+            try
+            {
+                RemoveAppFirewallRulesElevated();
+                AppendLog("[app] Requested removal of this app's Windows Firewall rules (approve the admin prompt).");
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[app] Could not remove the Windows Firewall rules: " + ex.Message +
+                          " (if you cancelled the admin prompt, remove the 'LocalAiServer Browser Chat' / LocalAiServer.exe rules manually in Windows Firewall).");
+            }
         }
 
         LoadSettingsIntoPanel();
@@ -2750,7 +2871,9 @@ public partial class MainWindow : Window
         UpdateServerUi();
         UpdateWebChatServer();
         _ = Task.Run(() => _resources.ReloadAsync(settings.ResourcesFolder, AppendLog));
-        AppendLog("[app] Settings restored to defaults. Restart the server to apply server changes.");
+        AppendLog(clearPermissions
+            ? "[app] Settings restored to defaults and Windows permissions cleared. Restart the server to apply server changes."
+            : "[app] Settings restored to defaults (Windows permissions were not changed). Restart the server to apply server changes.");
     }
 
     private static bool TryParseSettingsDouble(string text, out double value)

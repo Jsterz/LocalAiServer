@@ -87,6 +87,21 @@ public sealed class BrowserPromptContractTests
     }
 
     [Fact]
+    public void PcTools_ExposeMouseMoveAndExplicitBrowserHistoryTools()
+    {
+        var tools = Tools();
+        var hint = Hint();
+
+        Assert.Contains("\"name\":\"mouse_move\"", tools);
+        Assert.Contains("\"name\":\"browser_back\"", tools);
+        Assert.Contains("\"name\":\"browser_forward\"", tools);
+        Assert.Contains("REQUIRED view_id", tools);
+        Assert.Contains("browser_back", hint);
+        Assert.Contains("browser_forward", hint);
+        Assert.Contains("mouse_move", hint);
+    }
+
+    [Fact]
     public void AddressBarGuidance_MatchesTypingGuards()
     {
         var hint = Hint();

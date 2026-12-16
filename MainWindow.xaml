@@ -170,6 +170,7 @@
                 Panel.ZIndex="10"
                 Width="322"
                 HorizontalAlignment="Right"
+                ClipToBounds="True"
                 Visibility="Collapsed"
                 Background="{StaticResource SidebarBrush}"
                 BorderBrush="{StaticResource BorderBrush}"

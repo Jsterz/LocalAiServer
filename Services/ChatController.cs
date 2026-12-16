@@ -1336,6 +1336,8 @@ public sealed class ChatController : INotifyPropertyChanged
                 return "⚠ open_url: no visible page change";
             }
             case "click_at":
+            case "browser_back":
+            case "browser_forward":
             case "type_text":
             case "key_press":
             case "scroll_at":
@@ -1701,6 +1703,120 @@ public sealed class ChatController : INotifyPropertyChanged
                     RememberScreenshotRegion(region, screenshotResult);
                     return screenshotResult;
                 }
+                case "mouse_move":
+                {
+                    var mx = GetNumberArg(call.Arguments, "x", -1);
+                    var my = GetNumberArg(call.Arguments, "y", -1);
+                    if (double.IsNaN(mx) || double.IsNaN(my) || mx < 0 || mx > 1000 || my < 0 || my > 1000)
+                    {
+                        _log("[app] mouse_move: invalid coordinates");
+                        return WithStatus("mouse_move",
+                            "Error: x and y must be numbers between 0 and 1000 (normalized screenshot coordinates). Take a screenshot first.");
+                    }
+
+                    if (!TryParseScreenshotCrop(call, out var crop, out var cropError))
+                    {
+                        _log($"[app] mouse_move: invalid crop_* ({cropError})");
+                        return WithStatus("mouse_move",
+                            $"Error: invalid crop_* values: {cropError} Omit crop_* to move in the full screenshot.");
+                    }
+
+                    var moveViewId = GetStringArg(call.Arguments, "view_id");
+                    // Same view identity contract as click_at/scroll_at: stale/missing
+                    // view ids and conflicting region/crop values are refused.
+                    if (!PcTools.TryResolveViewPoint(
+                            moveViewId, GetStringArg(call.Arguments, "region"), crop,
+                            mx, my, out var px, out var py, out var moveView, out var viewError))
+                    {
+                        _log($"[app] mouse_move refused: {viewError}");
+                        return WithStatus("mouse_move", viewError, "⚠ mouse_move: stale/ambiguous view");
+                    }
+                    var region = moveView.Region;
+
+                    var moveConflict = PcTools.InputTargetConflictAtPoint(px, py);
+                    if (moveConflict is not null)
+                    {
+                        _log("[app] mouse_move refused: foreground browser is not the task tab");
+                        return WithStatus("mouse_move", moveConflict, "⚠ mouse_move: refused — not the task tab");
+                    }
+
+                    var moveOwnWindowConflict = PcTools.OwnWindowConflictAtPoint(px, py);
+                    if (moveOwnWindowConflict is not null)
+                    {
+                        _log("[app] mouse_move refused: target is this chat window");
+                        return WithStatus("mouse_move", moveOwnWindowConflict, "⚠ mouse_move: refused — target is this chat window");
+                    }
+
+                    var moveChromeConflict = await PcTools.BrowserChromeConflictAtPointAsync(
+                        px, py, cancellationToken);
+                    if (moveChromeConflict is not null)
+                    {
+                        _log($"[app] mouse_move refused: browser chrome at screen ({px},{py})");
+                        return WithStatus("mouse_move", moveChromeConflict, "⚠ mouse_move: refused — browser chrome");
+                    }
+
+                    var detail =
+                        $"Move mouse cursor to normalized ({mx:0}, {my:0}) = screen ({px}, {py}) on the {NormalizeRegion(region)} monitor (no click)." +
+                        (moveView.Crop is { } zoomedMove ? $"\nAimed inside the zoomed view ({PcTools.DescribeCrop(zoomedMove)}); coordinates are across that zoomed image." : "") +
+                        "\n\nApprove only if the latest screenshot shows that position is the intended target.";
+                    // Capture the intended target window BEFORE the confirmation dialog;
+                    // reactivate/revalidate it after approval before moving the cursor.
+                    var intendedMoveHandle = PcTools.ResolvePointInputHandle(px, py);
+                    if (!await ConfirmToolAsync("Move mouse", detail))
+                    {
+                        _log($"[app] mouse_move ({mx:0},{my:0}) denied");
+                        return ToolDenied(call.Name);
+                    }
+
+                    var moveTargetRestore = await PcTools.RestoreAndRevalidateInputTargetAsync(
+                        intendedMoveHandle, cancellationToken);
+                    if (moveTargetRestore is not null)
+                    {
+                        _log("[app] mouse_move refused: target not revalidated after confirmation");
+                        return WithStatus("mouse_move", moveTargetRestore, "⚠ mouse_move: refused — target not revalidated");
+                    }
+
+                    var moveLateConflict = await PcTools.InputTargetConflictAtPointAsync(
+                        px, py, cancellationToken);
+                    if (moveLateConflict is not null)
+                    {
+                        _log("[app] mouse_move refused: target browser is not the task tab");
+                        return WithStatus("mouse_move", moveLateConflict, "⚠ mouse_move: refused — not the task tab");
+                    }
+
+                    var moveLateOwnWindow = PcTools.OwnWindowConflictAtPoint(px, py);
+                    if (moveLateOwnWindow is not null)
+                    {
+                        _log("[app] mouse_move refused: target is this chat window (late check)");
+                        return WithStatus("mouse_move", moveLateOwnWindow, "⚠ mouse_move: refused — target is this chat window");
+                    }
+
+                    var moveLateChrome = await PcTools.BrowserChromeConflictAtPointAsync(
+                        px, py, cancellationToken);
+                    if (moveLateChrome is not null)
+                    {
+                        _log($"[app] mouse_move refused: browser chrome at screen ({px},{py}) (late check)");
+                        return WithStatus("mouse_move", moveLateChrome, "⚠ mouse_move: refused — browser chrome");
+                    }
+
+                    // Revalidate the view identity right before dispatching: the view must
+                    // still be the current view for this task/tab.
+                    if (!PcTools.TryResolveViewPoint(
+                            moveViewId, GetStringArg(call.Arguments, "region"), crop,
+                            mx, my, out px, out py, out moveView, out var lateMoveViewError))
+                    {
+                        _log($"[app] mouse_move refused: {lateMoveViewError}");
+                        return WithStatus("mouse_move", lateMoveViewError, "⚠ mouse_move: stale/ambiguous view");
+                    }
+
+                    _log($"[app] mouse_move: normalized ({mx:0},{my:0}) region={NormalizeRegion(moveView.Region)} view={moveView.ViewId}" +
+                         (moveView.Crop is { } zoomedMoveLog ? $" {PcTools.DescribeCrop(zoomedMoveLog)}" : ""));
+                    var moveResult = await PcTools.MoveCursorAsync(
+                        mx, my, moveView.Region, cancellationToken, moveView.Crop, moveView.Bounds);
+                    RememberScreenshotRegion(moveView.Region, moveResult);
+                    LogActionOutcome(call, moveResult);
+                    return WithStatus("mouse_move", moveResult);
+                }
                 case "click_at":
                 {
                     var cx = GetNumberArg(call.Arguments, "x", -1);
@@ -1945,33 +2061,57 @@ public sealed class ChatController : INotifyPropertyChanged
                     return WithStatus("type_text", typeResult, typeStatusOverride);
                 }
                 case "key_press":
+                case "browser_back":
+                case "browser_forward":
                 {
-                    var keys = GetStringArg(call.Arguments, "keys");
+                    var isHistoryTool = call.Name is "browser_back" or "browser_forward";
+                    var keys = call.Name switch
+                    {
+                        "browser_back" => "alt+left",
+                        "browser_forward" => "alt+right",
+                        _ => GetStringArg(call.Arguments, "keys")
+                    };
+                    if (isHistoryTool && !PcTools.HasLiveTaskTab())
+                    {
+                        _log($"[app] {call.Name} refused: no task browser tab");
+                        return WithStatus(call.Name,
+                            $"Refused: {call.Name} needs this task's own browser tab, and no task tab exists yet. " +
+                            "Open the site first with open_url (which creates the task tab), then use browser_back/browser_forward there.");
+                    }
                     if (PcTools.IsLayoutShortcut(keys))
                     {
-                        _log("[app] key_press refused: browser layout shortcut");
-                        return WithStatus("key_press",
+                        _log($"[app] {call.Name} refused: browser layout shortcut");
+                        return WithStatus(call.Name,
                             "Refused: do not change the browser's layout (bookmarks/history sidebar or bookmarks toolbar). " +
                             "Call list_bookmarks to read the bookmarks; the user's browser layout must stay as it was.");
                     }
                     var keyConflict = PcTools.InputTargetConflict(WindowTools.ForegroundHandle());
                     if (keyConflict is not null && !PcTools.IsTabCreateShortcut(keys))
                     {
-                        _log("[app] key_press refused: foreground browser is not the task tab");
-                        return WithStatus("key_press", keyConflict);
+                        _log($"[app] {call.Name} refused: foreground browser is not the task tab");
+                        return WithStatus(call.Name, keyConflict);
                     }
                     if (PcTools.IsTabCreateShortcut(keys) && PcTools.HasLiveTaskTab())
                     {
-                        _log("[app] key_press refused: task tab already exists");
-                        return WithStatus("key_press",
+                        _log($"[app] {call.Name} refused: task tab already exists");
+                        return WithStatus(call.Name,
                             "Refused: the task already has its own browser tab. Reuse it (open_url) or activate its window instead of opening another tab.");
                     }
                     // Capture the intended target BEFORE the modal confirmation so closing
                     // the dialog cannot leave keys going to the chat/owner window.
                     var intendedKeyHandle = PcTools.ResolveIntendedInputHandle(WindowTools.ForegroundHandle());
-                    if (!await ConfirmToolAsync("Press key", $"Press: {keys}"))
+                    var keyConfirmAction = call.Name switch
                     {
-                        _log($"[app] key_press denied: {keys}");
+                        "browser_back" => "Browser back",
+                        "browser_forward" => "Browser forward",
+                        _ => "Press key"
+                    };
+                    var keyConfirmDetail = isHistoryTool
+                        ? $"Press: {keys} (browser history navigation in the task tab)"
+                        : $"Press: {keys}";
+                    if (!await ConfirmToolAsync(keyConfirmAction, keyConfirmDetail))
+                    {
+                        _log($"[app] {call.Name} denied: {keys}");
                         return ToolDenied(call.Name);
                     }
 
@@ -1983,11 +2123,11 @@ public sealed class ChatController : INotifyPropertyChanged
                         skipBrowserConflict: PcTools.IsTabCreateShortcut(keys) && !PcTools.HasLiveTaskTab());
                     if (keyLateConflict is not null)
                     {
-                        _log("[app] key_press refused: target browser not revalidated after confirmation");
-                        return WithStatus("key_press", keyLateConflict);
+                        _log($"[app] {call.Name} refused: target browser not revalidated after confirmation");
+                        return WithStatus(call.Name, keyLateConflict);
                     }
 
-                    _log($"[app] key_press: {keys} target={PcTools.DescribeTaskTargetForDiagnostics()}");
+                    _log($"[app] {call.Name}: {keys} target={PcTools.DescribeTaskTargetForDiagnostics()}");
                     var windowsBefore = WindowTools.SnapshotHandles();
                     var keyRegion = ResolveRegion(GetStringArg(call.Arguments, "region"));
                     var keyForeground = WindowTools.ForegroundHandle();
@@ -2010,7 +2150,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     var keyStatusOverride = IsAddressBarFocusKey(keys)
                         ? "… key_press: address bar focused — use type_text target=\"address_bar\" for a deliberate web search/URL, then press Enter once (or use open_url)"
                         : null;
-                    return WithStatus("key_press", popupNote.Length == 0 ? keyResult : keyResult with { Text = keyResult.Text + popupNote }, keyStatusOverride);
+                    return WithStatus(call.Name, popupNote.Length == 0 ? keyResult : keyResult with { Text = keyResult.Text + popupNote }, keyStatusOverride);
                 }
                 case "scroll_at":
                 {
@@ -2359,7 +2499,8 @@ public sealed class ChatController : INotifyPropertyChanged
         bool approved;
         try
         {
-            approved = await Application.Current.Dispatcher.InvokeAsync(() => ConfirmDialog.Ask(owner!, action, detail));
+            var choice = await Application.Current.Dispatcher.InvokeAsync(() => ConfirmDialog.Ask(owner!, action, detail));
+            approved = choice == ConfirmResult.Approve;
         }
         finally
         {

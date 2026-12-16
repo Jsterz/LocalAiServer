@@ -580,7 +580,7 @@ public static partial class PcTools
         }
 
         var tail = captureError.Length == 0
-            ? $" A screenshot of the screen now is attached (view_id=\"{viewId}\"; pass it with click_at/scroll_at aimed from this image): " +
+            ? $" A screenshot of the screen now is attached (view_id=\"{viewId}\"; pass it with mouse_move/click_at/scroll_at aimed from this image): " +
               "check it to see whether loading finished (take a separate screenshot only if you need a different monitor or a closer look)."
             : $" (Screenshot capture failed: {captureError})";
         return new ToolResult(
@@ -814,7 +814,7 @@ public static partial class PcTools
             var shot = await TakeScreenshotAsync(region);
             image = shot.ImageDataUri;
             viewId = shot.ViewId;
-            shotNote = $"A screenshot of the screen after the action is attached (view_id=\"{viewId}\"; pass it with click_at/scroll_at aimed from this image), so you can verify the result from it.";
+            shotNote = $"A screenshot of the screen after the action is attached (view_id=\"{viewId}\"; pass it with mouse_move/click_at/scroll_at aimed from this image), so you can verify the result from it.";
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -1248,7 +1248,7 @@ public static partial class PcTools
                 var spec = string.IsNullOrWhiteSpace(region) ? "primary" : region.Trim();
                 string text;
                 var viewHint =
-                    $" view_id=\"{view.ViewId}\": pass this exact view_id with click_at/scroll_at aimed from this image; " +
+                    $" view_id=\"{view.ViewId}\": pass this exact view_id with mouse_move/click_at/scroll_at aimed from this image; " +
                     "coordinates are normalized 0-1000 across this view (0,0 top-left). A newer screenshot/action image makes this view_id stale and it is rejected.";
                 if (crop is { } zoom)
                 {
@@ -1271,6 +1271,62 @@ public static partial class PcTools
                 resized?.Dispose();
             }
         });
+
+    /// <summary>
+    /// Moves the cursor to a normalized point in the view WITHOUT clicking, then returns a
+    /// settled screenshot with a fresh view_id so the model can inspect the placement and
+    /// use that view_id for click_at. Placement is read back; failure returns the actual
+    /// error and reports Dispatched=false.
+    /// </summary>
+    public static async Task<ToolResult> MoveCursorAsync(double x, double y, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null)
+    {
+        if (double.IsNaN(x) || double.IsNaN(y) || x < 0 || x > 1000 || y < 0 || y > 1000)
+        {
+            return new ToolResult("Error: x and y must be numbers between 0 and 1000 (normalized screenshot coordinates).",
+                Dispatched: false, InputApplied: false);
+        }
+
+        var bounds = GetViewBounds(region, crop);
+        if (storedViewBounds is { } storedBounds &&
+            !BrowserViewGeometry.BoundsMatch(storedBounds, bounds))
+        {
+            return new ToolResult(BrowserViewGeometry.GeometryChangedError(null),
+                Dispatched: false, InputApplied: false);
+        }
+        if (storedViewBounds is { } pinnedBounds) bounds = pinnedBounds;
+        var (px, py) = MapNormalizedToScreen(x, y, bounds);
+        var targetHandle = ResolveActionTargetHandle(WindowTools.FindWindowAtPoint(px, py)?.Handle ?? IntPtr.Zero);
+
+        ScreenFingerprint? baseline = null;
+        try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+        catch (OperationCanceledException) { throw; }
+        catch { /* settle falls back to the timed poll */ }
+
+        string result;
+        InputLock.Begin();
+        try
+        {
+            var dispatch = await BrowserPointerDispatcher.MoveAsync(
+                RealBrowserUiBackend.Instance, px, py, cancellationToken);
+            if (!dispatch.Dispatched)
+            {
+                return new ToolResult(dispatch.Error,
+                    Dispatched: false, InputApplied: false,
+                    TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
+            }
+
+            result = $"Moved the cursor to screen ({px},{py}) [normalized {x:0},{y:0}] on the {RegionLabel(region)} screen" +
+                     (crop is { } zoom ? $" inside the zoomed view ({DescribeCrop(zoom)})." : ".");
+        }
+        finally
+        {
+            InputLock.End();
+        }
+
+        return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken,
+            navigationPossible: false, reportNoChange: false,
+            semantics: new ToolResult("", InputApplied: true, Dispatched: true), targetHandle: targetHandle);
+    }
 
     public static async Task<ToolResult> ClickAtAsync(double x, double y, string? button, bool doubleClick, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null)
     {

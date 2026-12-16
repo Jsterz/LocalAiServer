@@ -1033,6 +1033,19 @@ internal sealed class BrowserViewRegistry
 /// </summary>
 internal static class BrowserPointerDispatcher
 {
+    internal static async Task<(bool Dispatched, string Error)> MoveAsync(
+        IBrowserUiBackend backend, int px, int py,
+        CancellationToken cancellationToken = default)
+    {
+        var placement = await backend.PlaceCursorAsync(px, py, cancellationToken);
+        if (!placement.Placed)
+        {
+            var why = string.IsNullOrWhiteSpace(placement.Error) ? "cursor readback did not match" : placement.Error;
+            return (false, $"Error: could not move the cursor to screen ({px},{py}): {why}. No mouse input was sent.");
+        }
+        return (true, "");
+    }
+
     internal static async Task<(bool Dispatched, string Error)> ClickAsync(
         IBrowserUiBackend backend, int px, int py, string button, bool doubleClick,
         CancellationToken cancellationToken = default)

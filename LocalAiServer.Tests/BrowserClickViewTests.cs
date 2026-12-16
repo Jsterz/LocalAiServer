@@ -132,6 +132,65 @@ public sealed class BrowserClickViewTests
     }
 
     [Fact]
+    public async Task FailedCursorPlacement_MoveReportsFailureAndPlacesNothingElse()
+    {
+        var backend = new FakeBrowserUiBackend
+        {
+            CursorPlacement = new BrowserCursorPlacement(false, 10, 20, "cursor readback mismatch")
+        };
+
+        var result = await BrowserPointerDispatcher.MoveAsync(backend, 300, 400, CancellationToken.None);
+
+        Assert.False(result.Dispatched);
+        Assert.Contains("cursor readback mismatch", result.Error);
+        Assert.Contains("No mouse input was sent", result.Error);
+        Assert.Equal(1, backend.PlaceCursorCalls);
+        Assert.Equal(0, backend.ClicksSent);
+        Assert.Equal(0, backend.ScrollsSent);
+    }
+
+    [Fact]
+    public async Task SuccessfulCursorPlacement_MovePositionsWithoutClicking()
+    {
+        var backend = new FakeBrowserUiBackend
+        {
+            CursorPlacement = new BrowserCursorPlacement(true, 300, 400, null)
+        };
+
+        var result = await BrowserPointerDispatcher.MoveAsync(backend, 300, 400, CancellationToken.None);
+
+        Assert.True(result.Dispatched);
+        Assert.Equal(1, backend.PlaceCursorCalls);
+        Assert.Equal(0, backend.ClicksSent);
+        Assert.Equal(0, backend.ScrollsSent);
+        Assert.Contains("cursor:300,400", backend.Events);
+    }
+
+    [Fact]
+    public void BrowserBackForward_AreNavigationActions_MouseMoveRequiresDispatchedInput()
+    {
+        var back = new ToolCall("1", "browser_back", "{}");
+        var forward = new ToolCall("2", "browser_forward", "{}");
+        var move = new ToolCall("3", "mouse_move", "{\"x\":10,\"y\":20,\"view_id\":\"v1\"}");
+
+        Assert.True(ChatClient.NavigationCapableResult(back, new ToolResult("ok")));
+        Assert.True(ChatClient.NavigationCapableResult(forward, new ToolResult("ok")));
+        Assert.True(ChatClient.IsActionSemanticallyVerified(back,
+            new ToolResult("ok", NavigationVerified: true)));
+        Assert.False(ChatClient.IsActionSemanticallyVerified(back,
+            new ToolResult("hint only", NavigationVerified: false, ScreenChanged: true)));
+        Assert.True(ChatClient.IsActionSemanticallyVerified(forward,
+            new ToolResult("ok", NavigationVerified: true)));
+
+        Assert.True(ChatClient.IsActionSemanticallyVerified(move,
+            new ToolResult("moved", InputApplied: true, Dispatched: true)));
+        Assert.False(ChatClient.CountsAsDispatchedAttempt(move,
+            new ToolResult("failed placement", Dispatched: false, InputApplied: false)));
+        Assert.False(ChatClient.CountsAsDispatchedAttempt(back,
+            new ToolResult("refused", Dispatched: false, InputApplied: false)));
+    }
+
+    [Fact]
     public void RefusedOrDeniedActions_DoNotConsumeDispatchedAttemptBudget()
     {
         var click = new ToolCall("1", "click_at", "{\"x\":10,\"y\":10,\"view_id\":\"v1\"}");
