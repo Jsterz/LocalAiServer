@@ -410,20 +410,20 @@ public partial class MainWindow : Window
         // room for the split layout) expands its first item (Settings) to the left. In a
         // narrow window the menu itself is the page and a full-width Settings would cover
         // it immediately.
-        ShowMenuPanel();
-        if (IsSideBySideLayout)
-        {
-            ShowSettingsPanel();
-        }
+        ShowMenuPanel(onShown: IsSideBySideLayout ? ShowSettingsPanel : null);
 
         UpdateMenuButtonState();
         UpdateMenuTabStates();
     }
 
     /// <summary>Shows the menu panel with a leftward width slide (0 → sidebar/page width, EaseOut, 180 ms).</summary>
-    private void ShowMenuPanel(bool animate = true)
+    private void ShowMenuPanel(bool animate = true, Action? onShown = null)
     {
-        if (MenuPanel.Visibility == Visibility.Visible && !_menuClosing) return;
+        if (MenuPanel.Visibility == Visibility.Visible && !_menuClosing)
+        {
+            onShown?.Invoke();
+            return;
+        }
 
         var version = ++_menuAnimationVersion;
         var targetWidth = MenuPanelTargetWidth();
@@ -434,6 +434,7 @@ public partial class MainWindow : Window
             MenuPanel.BeginAnimation(WidthProperty, null);
             MenuPanel.Width = targetWidth;
             MenuPanel.Visibility = Visibility.Visible;
+            onShown?.Invoke();
             return;
         }
 
@@ -454,6 +455,7 @@ public partial class MainWindow : Window
             MenuPanel.BeginAnimation(WidthProperty, null);
             MenuPanel.Width = MenuPanelTargetWidth();
             UpdateMenuButtonState();
+            onShown?.Invoke();
         };
         MenuPanel.BeginAnimation(WidthProperty, showAnimation);
     }
@@ -560,6 +562,7 @@ public partial class MainWindow : Window
     }
 
     private void MenuStatus_Click(object sender, RoutedEventArgs e) => ShowStatusPanel();
+
 
     private void MenuAbout_Click(object sender, RoutedEventArgs e) => ShowAboutPanel();
 

@@ -1152,6 +1152,7 @@ public sealed class WebChatServer : IDisposable
         .iconbtn { padding: 9px 10px; font-size: 15px; line-height: 1; }
         .iconbtn.on { background: #ededed; color: #111; border-color: #ededed; }
         .iconbtn:disabled { opacity: .4; cursor: default; }
+        .iconbtn.unavailable { opacity: .4; cursor: pointer; }
         #pendingImages { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px; }
         #pendingImages:empty { display: none; }
         .chip { position: relative; width: 56px; height: 56px; border-radius: 8px; overflow: hidden; border: 1px solid #2b2b2b; }
@@ -1408,7 +1409,7 @@ public sealed class WebChatServer : IDisposable
           micBtn.title = recognizing ? 'Stop voice input' : 'Voice input (dictate a message)';
         }
         if (!SR) {
-          micBtn.disabled = true;
+          micBtn.classList.add('unavailable');
           micBtn.title = window.isSecureContext
             ? 'Voice input is not supported in this browser (try Chrome or Edge)'
             : 'Voice input needs HTTPS, enable Use HTTPS in Settings on the PC';
@@ -1416,7 +1417,13 @@ public sealed class WebChatServer : IDisposable
           micBtn.title = 'Voice input needs HTTPS, enable Use HTTPS in Settings on the PC';
         }
         micBtn.addEventListener('click', () => {
-          if (!SR || controller) return;
+          if (!SR) {
+            mediaHint.textContent = window.isSecureContext
+              ? 'Voice input is not supported in this browser (try Chrome or Edge)'
+              : 'Voice input needs HTTPS, enable Use HTTPS in Settings on the PC';
+            return;
+          }
+          if (controller) return;
           if (recognizing) { try { recognition.stop(); } catch (e) { /* ignore */ } return; }
           recogBase = input.value;
           recognition = new SR();

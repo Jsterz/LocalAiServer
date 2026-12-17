@@ -38,12 +38,15 @@ public partial class ChatView : UserControl
     private bool _noEngineInstalled;
     private bool _scrollQueued;
     private readonly DispatcherTimer _agentDeadlineTimer;
+    private readonly DispatcherTimer _mediaHintTimer;
 
     public ChatView()
     {
         InitializeComponent();
         _agentDeadlineTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
         _agentDeadlineTimer.Tick += (_, _) => UpdateAgentDeadlineText();
+        _mediaHintTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        _mediaHintTimer.Tick += (_, _) => { MediaHint.Visibility = Visibility.Collapsed; _mediaHintTimer.Stop(); };
     }
 
     /// <summary>
@@ -240,6 +243,13 @@ public partial class ChatView : UserControl
     private bool IsComposerGated =>
         _noEngineInstalled || (_controller is not null && !_controller.IsChatAvailable);
 
+    private void UpdateSendEnabled()
+    {
+        var gated = IsComposerGated;
+        var streaming = _controller?.IsStreaming == true;
+        SendBtn.IsEnabled = !gated && !streaming;
+    }
+
     private void UpdateServerRunningUi()
     {
         var gated = IsComposerGated;
@@ -250,8 +260,17 @@ public partial class ChatView : UserControl
         var showStoppedHint = gated && (starting || (_controller is null || _controller.Messages.Count == 0));
         ServerStoppedHint.Visibility = showStoppedHint ? Visibility.Visible : Visibility.Collapsed;
 
-        // Disabling the composer border disables input, Send/Stop and attachment buttons together.
-        ComposerBorder.IsEnabled = !gated;
+        // Gate the individual composer controls instead of the whole border so the
+        // (dimmed but clickable) mic button stays usable even while gated.
+        InputBox.IsEnabled = !gated;
+        AttachmentList.IsEnabled = !gated;
+        // Read-replies-aloud toggle stays clickable even while the composer is
+        // gated, mirroring the browser chat speak button (default off).
+        SpeakBtn.IsEnabled = true;
+        CamBtn.IsEnabled = !gated;
+        StopBtn.IsEnabled = !gated;
+        // MicBtn stays enabled (dimmed) by design.
+        UpdateSendEnabled();
 
         // With no engine installed there is nothing to export or clear usefully.
         ExportChatBtn.IsEnabled = !_noEngineInstalled;
@@ -269,6 +288,7 @@ public partial class ChatView : UserControl
     private void UpdateSpeakUi()
     {
         var on = _controller?.SpeakReplies == true;
+        SpeakBtn.Content = on ? "🔊" : "🔇";
         SpeakBtn.Style = (Style)FindResource(on ? "AccentButton" : "BaseButton");
         SpeakBtn.ToolTip = on
             ? "Read replies aloud is ON: click to turn it off"
@@ -286,10 +306,13 @@ public partial class ChatView : UserControl
 
     private void Mic_Click(object sender, RoutedEventArgs e)
     {
-        // Desktop dictation is not wired in this build; keep the button available
-        // but disabled with an explanatory tooltip so the layout matches browser chat.
-        MicBtn.IsEnabled = false;
+        // Desktop dictation is not wired in this build; keep the button clickable
+        // but dimmed, with an explanatory hint so the layout matches browser chat.
         MicBtn.ToolTip = "Voice input is available in browser chat (needs HTTPS).";
+        MediaHint.Text = MicBtn.ToolTip as string ?? string.Empty;
+        MediaHint.Visibility = Visibility.Visible;
+        _mediaHintTimer.Stop();
+        _mediaHintTimer.Start();
     }
 
     private void Cam_Click(object sender, RoutedEventArgs e)
@@ -305,7 +328,7 @@ public partial class ChatView : UserControl
         // the composer border gating still disables it when the server is down).
         var streaming = _controller?.IsStreaming == true;
         SendBtn.Content = "Send";
-        SendBtn.IsEnabled = !streaming;
+        UpdateSendEnabled();
         StopBtn.Visibility = streaming ? Visibility.Visible : Visibility.Collapsed;
         UpdateAgentDeadlineUi();
     }
