@@ -112,7 +112,8 @@ public sealed class AppSettings
         Formatting rules:
         - Be direct and straight to the point; skip intros, filler, and conclusions.
         - Do NOT use Markdown syntax like **, *, #, or pipe tables, because the chat display shows raw symbols.
-        - Use plain text only: put key labels in ALL CAPS followed by a colon, and start list items with "• " (bullet character) and a single space.
+        - Use plain text only: use short Title Case labels ending with a colon (Summary:, Steps:), and start list items with "• " (bullet character) and a single space.
+        - Write in normal sentence case. Use capitals only for standard acronyms (CPU, GPU, RAM, USB, PDF). Never write a whole sentence or the whole answer in capitals.
         - Keep each item short and on its own line with blank lines between groups.
         - Put one space after punctuation. If unsure or missing info, say so plainly.
         """;
@@ -124,7 +125,8 @@ public sealed class AppSettings
         Formatting rules:
         - Be direct and straight to the point; skip intros, filler, and conclusions.
         - Do NOT use Markdown syntax like **, *, #, or pipe tables, because the chat display shows raw symbols.
-        - Use plain text only: put key labels in ALL CAPS followed by a colon, and start list items with "• " (bullet character) and a single space.
+        - Use plain text only: use short Title Case labels ending with a colon (Summary:, Steps:), and start list items with "• " (bullet character) and a single space.
+        - Write in normal sentence case. Use capitals only for standard acronyms (CPU, GPU, RAM, USB, PDF). Never write a whole sentence or the whole answer in capitals.
         - Keep each item short and on its own line with blank lines between groups.
         - Put one space after punctuation. If unsure or missing info, say so plainly.
         """;

@@ -728,7 +728,7 @@ public partial class MainWindow : Window
             StatusDot.Fill = (Brush)FindResource(reason is null ? "SuccessBrush" : "WarningBrush");
             ServerDetailText.Text = reason ?? $"{remoteSettings.RemoteProvider} · {(host.Length > 0 ? host : "remote")} · {remoteSettings.RemoteModel}";
             _chatController.Subtitle = reason is null
-                ? "Server ready to receive user message"
+                ? "Send a message to start chatting."
                 : "Remote mode is selected, but this profile is incomplete.";
             ToggleBtn.Visibility = Visibility.Collapsed;
             (System.Windows.Application.Current as App)?.Tray?.SetRemoteMode(true);
@@ -790,7 +790,7 @@ public partial class MainWindow : Window
         // Same state messages as the chat hints and the browser chat page.
         _chatController.Subtitle = state switch
         {
-            ServerState.Running => "Server ready to receive user message",
+            ServerState.Running => "Send a message to start chatting.",
             ServerState.Starting => "Server starting, please wait...",
             _ => "Begin service to start chatting."
         };
@@ -1266,6 +1266,60 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             AutoEngineStatusText.Text = "Auto failed: " + ex.Message;
+            AppendLog("[app] Auto failed: " + ex.Message);
+        }
+        finally
+        {
+            UpdateEngineSettingsLock();
+        }
+    }
+
+    /// <summary>
+    /// Remote API: calculate the best max context and max tokens for this PC's RAM/VRAM
+    /// (same heuristic as the local Auto button) and apply them to the settings.
+    /// </summary>
+    private async void AutoContext_Click(object sender, RoutedEventArgs e)
+    {
+        var settings = _settingsService.Settings;
+        if (!settings.IsRemoteMode) return;
+
+        AutoContextBtn.IsEnabled = false;
+
+        try
+        {
+            if (_cachedSpecs is null && !_pcSpecsLoaded)
+                await LoadPcSpecsAsync();
+            var waitedMs = 0;
+            while (_cachedSpecs is null && _pcSpecsLoading && waitedMs < 10000)
+            {
+                await Task.Delay(100);
+                waitedMs += 100;
+            }
+
+            var specs = _cachedSpecs ?? new List<(string Label, string Value)>();
+            var (context, tokens, basis) = RecommendContextTokens(specs);
+
+            settings.ContextSize = context;
+            settings.MaxTokens = tokens;
+            _settingsService.Save();
+
+            _loadingSettings = true;
+            try
+            {
+                ContextBox.Text = context.ToString(CultureInfo.InvariantCulture);
+                MaxTokensBox.Text = tokens.ToString(CultureInfo.InvariantCulture);
+            }
+            finally
+            {
+                _loadingSettings = false;
+            }
+            UpdateRecommendationLabels();
+
+            var message = $"Auto: context {context:N0}, max tokens {tokens:N0} ({basis}).";
+            AppendLog("[app] " + message);
+        }
+        catch (Exception ex)
+        {
             AppendLog("[app] Auto failed: " + ex.Message);
         }
         finally
@@ -2026,23 +2080,26 @@ public partial class MainWindow : Window
         EngineLabel.Visibility = localVisibility;
         EngineCombo.Visibility = localVisibility;
         EngineGrid.Visibility = localVisibility;
+        AutoEngineBtn.Visibility = Visibility.Visible;
         AutoEngineStatusText.Visibility = remote || string.IsNullOrWhiteSpace(AutoEngineStatusText.Text)
             ? Visibility.Collapsed
             : Visibility.Visible;
         ModelsFolderLabel.Visibility = localVisibility;
         ModelsFolderGrid.Visibility = localVisibility;
         ModelSectionPanel.Visibility = localVisibility;
-        ServerSectionHint.Visibility = localVisibility;
+        // ServerSectionHint removed; its text lives in the EngineCombo/PortBox tooltips.
         PortLabel.Visibility = localVisibility;
         PortBox.Visibility = localVisibility;
-        ContextLabel.Visibility = localVisibility;
-        ContextBox.Visibility = localVisibility;
-        ContextRecommendationText.Visibility = localVisibility;
+        // Max context and Max tokens (prompt budget) apply in Remote mode too.
+        ContextLabel.Visibility = Visibility.Visible;
+        ContextBox.Visibility = Visibility.Visible;
+        ContextRecommendationText.Visibility = Visibility.Visible;
         TempLabel.Visibility = localVisibility;
         TempBox.Visibility = localVisibility;
-        MaxTokensLabel.Visibility = localVisibility;
-        MaxTokensBox.Visibility = localVisibility;
-        MaxTokensRecommendationText.Visibility = localVisibility;
+        MaxTokensLabel.Visibility = Visibility.Visible;
+        MaxTokensBox.Visibility = Visibility.Visible;
+        MaxTokensRecommendationText.Visibility = Visibility.Visible;
+        // Auto button lives in EngineGrid above; no extra status text to avoid layout shift.
         // The Resources folder reloads immediately (no restart) and is used in both
         // modes, so it stays editable even in Remote mode / while the server runs.
         ResourcesFolderBox.IsEnabled = true;
@@ -2079,6 +2136,7 @@ public partial class MainWindow : Window
         AutoEngineBtn.ToolTip = locked
             ? "Stop the server to use Auto: it changes max context, which applies when the server starts."
             : autoToolTip;
+        AutoContextBtn.IsEnabled = remote;
     }
 
     private void PopulateRemoteModelCombo(List<string>? models, string? selectedModel)
@@ -2305,6 +2363,23 @@ public partial class MainWindow : Window
 
         // Switching to Remote hides Start/Stop, so stop a running local engine now
         // instead of stranding it (an adopted Ollama server just detaches).
+        if (remote)
+        {
+            // Release any models this app loaded into an Ollama server, even when
+            // the server is already Stopped (the Toggle button is hidden in Remote
+            // mode, so this is the only chance to release a leftover model).
+            try
+            {
+                var settingsNow = _settingsService.Settings;
+                if (settingsNow.EngineKindValue == EngineKind.Ollama && !string.IsNullOrWhiteSpace(settingsNow.LastModelPath))
+                {
+                    var name = EngineCatalog.Get(settingsNow.EngineKindValue).ModelNameForChat(settingsNow.LastModelPath);
+                    _server.NoteModelUsed(name);
+                }
+                _ = _server.ReleaseLoadedModelsAsync();
+            }
+            catch { }
+        }
         if (remote && _server.State is ServerState.Running or ServerState.Starting)
         {
             AppendLog("[app] Remote mode selected: stopping the local engine (switch back to Local engine to use it again).");

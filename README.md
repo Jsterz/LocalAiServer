@@ -53,6 +53,8 @@ and default folders live next to it.
   Approving the first action covers the rest of that task; audio, fullscreen,
   window and media tools always ask separately. Confirmation bypass in Settings
   is off by default and not recommended.
+- **Stop** unloads any models this app loaded into an Ollama server (via
+  `keep_alive=0`) but leaves an external Ollama server process running.
 - **Tray** — minimizing hides to the tray; closing hides it only when
   **Minimize to tray when closing the window** is on (otherwise it exits).
   Single-click toggles Quick Chat, double-click restores the main window, and

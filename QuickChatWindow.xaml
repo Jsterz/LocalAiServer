@@ -6,7 +6,7 @@
         xmlns:local="clr-namespace:LocalAiServer"
         mc:Ignorable="d"
         Title="Local AI Server: Chat"
-        Width="420" Height="580"
+        Width="620" Height="580"
         WindowStyle="None"
         ResizeMode="NoResize"
         ShowInTaskbar="False"

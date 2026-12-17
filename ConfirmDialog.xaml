@@ -44,14 +44,14 @@
                     Grid.Column="0"
                     Content="Deny (Esc)"
                     Style="{StaticResource GhostButton}"
-                    Width="110"
+                    MinWidth="110"
                     HorizontalAlignment="Left"
                     Click="Deny_Click" />
             <Button x:Name="EverythingButton"
                     Grid.Column="1"
                     Content="Everything"
                     Style="{StaticResource GhostButton}"
-                    Width="120"
+                    MinWidth="120"
                     HorizontalAlignment="Center"
                     Focusable="False"
                     IsTabStop="False"
@@ -61,7 +61,7 @@
                     Grid.Column="2"
                     Content="Approve (Enter)"
                     Style="{StaticResource AccentButton}"
-                    Width="130"
+                    MinWidth="130"
                     HorizontalAlignment="Right"
                     Click="Approve_Click" />
         </Grid>

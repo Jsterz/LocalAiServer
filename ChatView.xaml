@@ -250,7 +250,7 @@
                        LineHeight="20"
                        Foreground="{StaticResource MutedBrush}"
                        IsHitTestVisible="False"
-                       Text="Server ready to receive user message" />
+                       Text="Send a message to start chatting." />
 
             <!-- Shown in the middle while chat is gated (server not started / starting);
                  text is set per state in UpdateHintTexts (not-started vs starting). -->
@@ -338,22 +338,42 @@
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
                     <TextBox x:Name="InputBox"
                              Grid.Column="0"
-                             MinHeight="46"
+                             Style="{StaticResource MultilineTextBox}"
+                             MinHeight="{StaticResource InputHeight}"
                              MaxHeight="150"
-                             AcceptsReturn="True"
-                             TextWrapping="Wrap"
-                             VerticalScrollBarVisibility="Auto"
-                             VerticalContentAlignment="Top"
                              PreviewKeyDown="InputBox_PreviewKeyDown"
                              TextChanged="InputBox_TextChanged" />
 
+                    <!-- Voice input (desktop speech recognition). -->
+                    <Button x:Name="MicBtn"
+                            Grid.Column="1"
+                            Content="🎤"
+                            ToolTip="Voice input (dictate a message)"
+                            Style="{StaticResource BaseButton}"
+                            MinWidth="44"
+                            Margin="8,0,0,0"
+                            Click="Mic_Click" />
+
+                    <!-- Camera photo capture. -->
+                    <Button x:Name="CamBtn"
+                            Grid.Column="2"
+                            Content="📷"
+                            ToolTip="Take a photo with the camera and attach it"
+                            Style="{StaticResource BaseButton}"
+                            MinWidth="44"
+                            Margin="8,0,0,0"
+                            Click="Cam_Click" />
+
                     <!-- Read finished replies aloud (desktop TTS toggle). -->
                     <Button x:Name="SpeakBtn"
-                            Grid.Column="1"
+                            Grid.Column="3"
                             Content="🔊"
                             ToolTip="Read replies aloud (text-to-speech)"
                             Style="{StaticResource BaseButton}"
@@ -361,10 +381,19 @@
                             Margin="8,0,0,0"
                             Click="Speak_Click" />
 
-                    <!-- One button for both states: Send normally, Stop while a reply
-                         (agent task) is running. Stretched to the textbox height. -->
+                    <!-- Stop while a reply (agent task) is running. -->
+                    <Button x:Name="StopBtn"
+                            Grid.Column="4"
+                            Content="Stop"
+                            Style="{StaticResource BaseButton}"
+                            MinWidth="60"
+                            Margin="8,0,0,0"
+                            Visibility="Collapsed"
+                            Click="Stop_Click" />
+
+                    <!-- Send normally. -->
                     <Button x:Name="SendBtn"
-                            Grid.Column="2"
+                            Grid.Column="5"
                             Content="Send"
                             Style="{StaticResource AccentButton}"
                             MinWidth="76"

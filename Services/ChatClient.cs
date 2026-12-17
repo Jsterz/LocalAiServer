@@ -17,7 +17,7 @@ using LocalAiServer.Models;
 namespace LocalAiServer.Services;
 
 /// <summary>A tool call emitted by the model (OpenAI function-calling shape).</summary>
-public sealed record ToolCall(string Id, string Name, string Arguments);
+public sealed record ToolCall(string Id, string Name, string Arguments, JsonElement? ExtraContent = null, string? ThoughtSignature = null);
 
 /// <summary>
 /// Outcome of one tool call: the text fed back to the model, plus optionally an
@@ -104,6 +104,10 @@ public sealed class ChatClient : IDisposable
 
     // Fraction of the context the chat history may occupy before older turns are dropped.
     internal const double HistoryBudgetFraction = 0.4;
+    internal const double RemoteHistoryBudgetFraction = 0.7;
+
+    internal static double HistoryBudgetFractionFor(bool remote) =>
+        remote ? RemoteHistoryBudgetFraction : HistoryBudgetFraction;
 
     /// <summary>
     /// PC tools LAN browser chat may use in read-only mode: file/system reads and
@@ -838,7 +842,8 @@ public sealed class ChatClient : IDisposable
         bool includePcTools = true,
         string? environmentContext = null,
         int? contextTokens = null,
-        Func<bool>? planIncomplete = null)
+        Func<bool>? planIncomplete = null,
+        Action<string>? log = null)
     {
         // No reference material loaded -> offer no resource tools/instructions at all,
         // so chat behaves exactly like a generic assistant (general + web knowledge).
@@ -1031,7 +1036,8 @@ public sealed class ChatClient : IDisposable
         AgentDeadlineTracker? agentDeadline = null,
         int contextTokens = 0,
         Func<bool>? planIncomplete = null,
-        Func<List<object>>? compactMessagesFactory = null)
+        Func<List<object>>? compactMessagesFactory = null,
+        Action<string>? log = null)
     {
         // Only the latest screenshot stays in the conversation: each new one
         // replaces the previous image message instead of accumulating them.
@@ -1197,7 +1203,7 @@ public sealed class ChatClient : IDisposable
             var maxTokens = ComputeMaxTokens(EstimateWithScale(tools), contextTokens, settings.MaxTokens, forcedMaxTokens);
             var payload = BuildPayload(messages, settings, target, tools, maxTokens,
                 forceToolThisRound ? "required" : "auto", includeToolChoice: !omitToolChoice);
-            var collector = new ToolCallCollector();
+            var collector = new ToolCallCollector { Log = log };
             var roundText = new StringBuilder();
 
             // Manual enumeration so a deadline cancellation mid-generation can be
@@ -1450,16 +1456,31 @@ public sealed class ChatClient : IDisposable
 
             if (yieldedThisRound) hasStreamedRoundText = true;
 
+            var toolCallsPayload = new List<Dictionary<string, object?>>();
+            foreach (var c in calls)
+            {
+                var entry = new Dictionary<string, object?>
+                {
+                    ["id"] = c.Id,
+                    ["type"] = "function",
+                    ["function"] = new { name = c.Name, arguments = c.Arguments }
+                };
+                if (c.ExtraContent.HasValue)
+                {
+                    entry["extra_content"] = c.ExtraContent.Value;
+                }
+                else if (!string.IsNullOrEmpty(c.ThoughtSignature))
+                {
+                    entry["extra_content"] = new { google = new { thought_signature = c.ThoughtSignature } };
+                }
+                toolCallsPayload.Add(entry);
+            }
+
             var assistantMessage = new
             {
                 role = "assistant",
                 content = "",
-                tool_calls = calls.Select(c => new
-                {
-                    id = c.Id,
-                    type = "function",
-                    function = new { name = c.Name, arguments = c.Arguments }
-                }).ToList()
+                tool_calls = toolCallsPayload
             };
             messages.Add(assistantMessage);
 
@@ -2473,6 +2494,10 @@ public sealed class ChatClient : IDisposable
             systemPrompt = string.IsNullOrWhiteSpace(systemPrompt) ? additionalHint : systemPrompt + "\n\n" + additionalHint;
         }
 
+        systemPrompt = string.IsNullOrWhiteSpace(systemPrompt)
+            ? "Reply in natural sentence case; do not shout."
+            : systemPrompt + "\n\nReply in natural sentence case; do not shout.";
+
         if (!string.IsNullOrWhiteSpace(resourceContext))
         {
             systemPrompt = string.IsNullOrWhiteSpace(systemPrompt) ? resourceContext : systemPrompt + "\n\n" + resourceContext;
@@ -2753,84 +2778,176 @@ public sealed class ChatClient : IDisposable
         {
             var root = document.RootElement;
 
-            if (root.TryGetProperty("error", out var error))
+            // Root may be an array-shaped chunk (some providers wrap chunks in an array).
+            // Iterate and parse each object element instead of throwing.
+            if (root.ValueKind == JsonValueKind.Array)
             {
-                var message = TryGetString(error, "message") ?? error.ToString();
-                throw new InvalidOperationException(message);
+                var builder = new StringBuilder();
+                var any = false;
+                foreach (var element in root.EnumerateArray())
+                {
+                    if (element.ValueKind != JsonValueKind.Object) continue;
+                    var r = ParseObjectChunk(element, collector);
+                    if (r is not null)
+                    {
+                        if (builder.Length > 0 && r.Length > 0) builder.Append(r);
+                        else builder.Append(r);
+                        any = true;
+                    }
+                }
+                if (!any && !collector.SkipLogged)
+                {
+                    collector.SkipLogged = true;
+                    collector.Log?.Invoke("[remote] skipped chunk shape: " + TruncateForLog(json));
+                }
+                return builder.Length > 0 ? builder.ToString() : null;
             }
 
-            // Token usage, when the provider reports it (often only on the final chunk).
-            if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+            if (root.ValueKind != JsonValueKind.Object)
             {
-                if (usage.TryGetProperty("prompt_tokens", out var promptTokens) &&
-                    promptTokens.TryGetInt64(out var promptValue))
+                if (!collector.SkipLogged)
                 {
-                    collector.PromptTokens = promptValue;
+                    collector.SkipLogged = true;
+                    collector.Log?.Invoke("[remote] skipped chunk shape: " + TruncateForLog(json));
                 }
-                if (usage.TryGetProperty("completion_tokens", out var completionTokens) &&
-                    completionTokens.TryGetInt64(out var completionValue))
-                {
-                    collector.CompletionTokens = completionValue;
-                }
-            }
-
-            if (!root.TryGetProperty("choices", out var choices) ||
-                choices.ValueKind != JsonValueKind.Array ||
-                choices.GetArrayLength() == 0)
-            {
                 return null;
             }
 
-            var choice = choices[0];
-
-            // finish_reason arrives on the last chunk (often without a delta). It tells
-            // us whether the engine stopped normally or the output cap cut the turn off.
-            if (choice.TryGetProperty("finish_reason", out var finishReason) &&
-                finishReason.ValueKind == JsonValueKind.String)
+            var result = ParseObjectChunk(root, collector);
+            if (result is null && !collector.SkipLogged)
             {
-                collector.FinishReason = finishReason.GetString();
+                // Only log when nothing useful was extracted AND shape was unexpected.
             }
-
-            if (!choice.TryGetProperty("delta", out var delta)) return null;
-
-            if (delta.TryGetProperty("tool_calls", out var toolCalls) &&
-                toolCalls.ValueKind == JsonValueKind.Array)
-            {
-                var fallbackIndex = 0;
-                foreach (var call in toolCalls.EnumerateArray())
-                {
-                    var index = fallbackIndex++;
-                    if (call.ValueKind != JsonValueKind.Object) continue;
-
-                    if (call.TryGetProperty("index", out var indexElement) &&
-                        indexElement.ValueKind == JsonValueKind.Number &&
-                        indexElement.TryGetInt32(out var parsedIndex))
-                    {
-                        index = parsedIndex;
-                    }
-
-                    string? name = null;
-                    string? arguments = null;
-                    if (call.TryGetProperty("function", out var function) &&
-                        function.ValueKind == JsonValueKind.Object)
-                    {
-                        name = TryGetString(function, "name");
-                        arguments = TryGetString(function, "arguments");
-                    }
-
-                    collector.Add(index, TryGetString(call, "id"), name, arguments);
-                }
-            }
-
-            var builder = new StringBuilder();
-            if (delta.TryGetProperty("content", out var content))
-            {
-                AppendContent(builder, content);
-            }
-
-            return builder.ToString();
+            return result;
         }
     }
+
+    private static string? ParseObjectChunk(JsonElement root, ToolCallCollector collector, Action<string>? log = null)
+    {
+        if (TryGetObjectProperty(root, "error", out var error))
+        {
+            var message = TryGetString(error, "message") ?? error.ToString();
+            throw new InvalidOperationException(message);
+        }
+        // error as non-object (string/array) handled below via TryGetProperty guard
+        if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var errEl) &&
+            errEl.ValueKind != JsonValueKind.Object)
+        {
+            throw new InvalidOperationException(errEl.ToString());
+        }
+
+        // Token usage, when the provider reports it (often only on the final chunk).
+        if (TryGetObjectProperty(root, "usage", out var usage))
+        {
+            if (usage.TryGetProperty("prompt_tokens", out var promptTokens) &&
+                promptTokens.TryGetInt64(out var promptValue))
+            {
+                collector.PromptTokens = promptValue;
+            }
+            if (usage.TryGetProperty("completion_tokens", out var completionTokens) &&
+                completionTokens.TryGetInt64(out var completionValue))
+            {
+                collector.CompletionTokens = completionValue;
+            }
+        }
+
+        if (!TryGetObjectProperty(root, "choices", out var choicesWrapper))
+        {
+            // choices may be an array directly under root
+        }
+        // choices handling: expect array
+        JsonElement choices;
+        if (root.TryGetProperty("choices", out var ch) && ch.ValueKind == JsonValueKind.Array)
+        {
+            choices = ch;
+        }
+        else
+        {
+            return null;
+        }
+
+        if (choices.GetArrayLength() == 0) return null;
+
+        var choice = choices[0];
+        if (choice.ValueKind != JsonValueKind.Object) return null;
+
+        // finish_reason
+        if (TryGetString(choice, "finish_reason") is { } fr)
+        {
+            collector.FinishReason = fr;
+        }
+        else if (choice.TryGetProperty("finish_reason", out var frEl) && frEl.ValueKind == JsonValueKind.String)
+        {
+            collector.FinishReason = frEl.GetString();
+        }
+
+        if (!TryGetObjectProperty(choice, "delta", out var delta)) return null;
+
+        // tool_calls: array or single object
+        if (delta.TryGetProperty("tool_calls", out var toolCalls))
+        {
+            IEnumerable<JsonElement> calls = toolCalls.ValueKind == JsonValueKind.Array
+                ? toolCalls.EnumerateArray()
+                : (toolCalls.ValueKind == JsonValueKind.Object ? new[] { toolCalls } : Array.Empty<JsonElement>());
+
+            var fallbackIndex = 0;
+            foreach (var call in calls)
+            {
+                if (call.ValueKind != JsonValueKind.Object) continue;
+                var index = fallbackIndex++;
+                if (call.TryGetProperty("index", out var indexElement) &&
+                    indexElement.ValueKind == JsonValueKind.Number &&
+                    indexElement.TryGetInt32(out var parsedIndex))
+                {
+                    index = parsedIndex;
+                }
+
+                string? name = null;
+                string? arguments = null;
+                if (TryGetObjectProperty(call, "function", out var function))
+                {
+                    name = TryGetString(function, "name");
+                    if (function.TryGetProperty("arguments", out var argsEl))
+                    {
+                        arguments = argsEl.ValueKind == JsonValueKind.String
+                            ? argsEl.GetString()
+                            : argsEl.GetRawText();
+                    }
+                }
+
+                JsonElement? extra = null;
+                    if (call.TryGetProperty("extra_content", out var ec) && ec.ValueKind == JsonValueKind.Object)
+                    {
+                        extra = ec.Clone();
+                    }
+                    string? ts = null;
+                    if (call.TryGetProperty("thought_signature", out var tsEl) && tsEl.ValueKind == JsonValueKind.String)
+                    {
+                        ts = tsEl.GetString();
+                    }
+
+                    collector.Add(index, TryGetString(call, "id"), name, arguments, extra, ts);
+            }
+        }
+
+        var builder = new StringBuilder();
+        if (delta.TryGetProperty("content", out var content))
+        {
+            AppendContent(builder, content);
+        }
+
+        return builder.Length > 0 ? builder.ToString() : null;
+    }
+
+    public static bool TryGetObjectProperty(JsonElement element, string propertyName, out JsonElement value)
+    {
+        value = default;
+        if (element.ValueKind != JsonValueKind.Object) return false;
+        if (!element.TryGetProperty(propertyName, out value)) return false;
+        return value.ValueKind == JsonValueKind.Object;
+    }
+
+    private static string TruncateForLog(string s) => s.Length > 200 ? s[..200] + "..." : s;
 
     private static void AppendContent(StringBuilder builder, JsonElement content)
     {
@@ -2875,13 +2992,32 @@ public sealed class ChatClient : IDisposable
         try
         {
             using var document = JsonDocument.Parse(body);
-            if (document.RootElement.TryGetProperty("error", out var error))
+            var root = document.RootElement;
+
+            // Array-shaped body: try the first object element.
+            if (root.ValueKind == JsonValueKind.Array)
             {
-                if (error.ValueKind == JsonValueKind.String) return error.GetString() ?? "";
-                if (error.ValueKind == JsonValueKind.Object)
+                foreach (var el in root.EnumerateArray())
                 {
-                    return TryGetString(error, "message") ?? error.ToString();
+                    if (el.ValueKind == JsonValueKind.Object)
+                    {
+                        root = el;
+                        break;
+                    }
                 }
+                if (root.ValueKind != JsonValueKind.Object) return body.Length > 500 ? body[..500] : body;
+            }
+
+            if (root.ValueKind != JsonValueKind.Object) return body.Length > 500 ? body[..500] : body;
+
+            if (TryGetObjectProperty(root, "error", out var error))
+            {
+                return TryGetString(error, "message") ?? error.ToString();
+            }
+            if (root.TryGetProperty("error", out var errEl))
+            {
+                if (errEl.ValueKind == JsonValueKind.String) return errEl.GetString() ?? "";
+                return errEl.ToString();
             }
         }
         catch (JsonException)
@@ -2895,7 +3031,7 @@ public sealed class ChatClient : IDisposable
     /// <summary>Accumulates streamed tool-call fragments (id/name arrive once, arguments in pieces).</summary>
     private sealed class ToolCallCollector
     {
-        private readonly SortedDictionary<int, (string Id, string Name, StringBuilder Arguments)> _calls = new();
+        private readonly SortedDictionary<int, (string Id, string Name, StringBuilder Arguments, JsonElement? ExtraContent, string? ThoughtSignature)> _calls = new();
 
         /// <summary>Token usage reported by the provider on any chunk, if present.</summary>
         public long? PromptTokens { get; set; }
@@ -2904,23 +3040,32 @@ public sealed class ChatClient : IDisposable
         /// <summary>Last finish_reason reported by the provider ("stop", "length", "tool_calls", …).</summary>
         public string? FinishReason { get; set; }
 
-        public void Add(int index, string? id, string? name, string? argumentsDelta)
+        /// <summary>Whether a skipped-chunk diagnostic has already been logged for this reply.</summary>
+        public bool SkipLogged { get; set; }
+
+        /// <summary>Optional diagnostic logger for this reply.</summary>
+        public Action<string>? Log { get; set; }
+
+        public void Add(int index, string? id, string? name, string? argumentsDelta,
+            JsonElement? extraContent = null, string? thoughtSignature = null)
         {
             if (!_calls.TryGetValue(index, out var entry))
             {
-                entry = ("", "", new StringBuilder());
+                entry = ("", "", new StringBuilder(), null, null);
                 _calls[index] = entry;
             }
 
             if (!string.IsNullOrEmpty(id)) entry.Id = id;
             if (!string.IsNullOrEmpty(name)) entry.Name = name;
             if (!string.IsNullOrEmpty(argumentsDelta)) entry.Arguments.Append(argumentsDelta);
+            if (extraContent.HasValue) entry.ExtraContent = extraContent.Value.Clone();
+            if (!string.IsNullOrEmpty(thoughtSignature)) entry.ThoughtSignature = thoughtSignature;
             _calls[index] = entry;
         }
 
         public List<ToolCall> Build() =>
             _calls.Values
-                .Select(e => new ToolCall(e.Id, e.Name, e.Arguments.ToString()))
+                .Select(e => new ToolCall(e.Id, e.Name, e.Arguments.ToString(), e.ExtraContent, e.ThoughtSignature))
                 .Where(c => !string.IsNullOrEmpty(c.Name))
                 .ToList();
     }

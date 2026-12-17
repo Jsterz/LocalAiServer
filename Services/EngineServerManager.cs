@@ -38,6 +38,9 @@ public sealed class EngineServerManager : IDisposable
         RegexOptions.Compiled);
 
     private readonly HttpClient _healthClient = new() { Timeout = TimeSpan.FromSeconds(3) };
+    private readonly HttpClient _unloadClient;
+    private readonly HashSet<string> _loadedModels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _loadedModelsLock = new();
     private Process? _process;
     private Process? _setupProcess;
     private volatile bool _stopRequested;
@@ -68,6 +71,13 @@ public sealed class EngineServerManager : IDisposable
     /// and two launches can never race through the same swap.
     /// </summary>
     private readonly object _launchHandoffLock = new();
+
+    public EngineServerManager() : this(new HttpClient { Timeout = TimeSpan.FromSeconds(3) }) { }
+
+    internal EngineServerManager(HttpClient unloadClient)
+    {
+        _unloadClient = unloadClient;
+    }
 
     public ServerState State { get; private set; } = ServerState.Stopped;
 
@@ -521,6 +531,42 @@ public sealed class EngineServerManager : IDisposable
         catch { /* already gone or disposed */ }
     }
 
+    public void NoteModelUsed(string? modelName)
+    {
+        if (string.IsNullOrWhiteSpace(modelName)) return;
+        if (string.Equals(modelName, "local", StringComparison.OrdinalIgnoreCase)) return;
+        lock (_loadedModelsLock) _loadedModels.Add(modelName!);
+    }
+
+    public async Task ReleaseLoadedModelsAsync()
+    {
+        List<string> models;
+        lock (_loadedModelsLock)
+        {
+            models = _loadedModels.ToList();
+            _loadedModels.Clear();
+        }
+        if (models.Count == 0) return;
+        var port = Port;
+        if (port <= 0) return;
+        foreach (var model in models)
+        {
+            try
+            {
+                var payload = new { model = model, keep_alive = 0 };
+                var json = System.Text.Json.JsonSerializer.Serialize(payload);
+                using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                var resp = await _unloadClient.PostAsync($"http://127.0.0.1:{port}/api/generate", content, cts.Token);
+                Log($"[app] Unloaded model '{model}': {(int)resp.StatusCode}");
+            }
+            catch (Exception ex)
+            {
+                Log($"[app] Failed to unload model '{model}': {ex.Message}");
+            }
+        }
+    }
+
     public async Task StopAsync()
     {
         // Invalidate every Exited/monitor callback of the running launch before
@@ -532,6 +578,7 @@ public sealed class EngineServerManager : IDisposable
         // concurrent stop can never lose an increment or share the capture.
         var stoppedGeneration = Interlocked.Increment(ref _startGeneration) - 1;
         _stopRequested = true;
+        try { await ReleaseLoadedModelsAsync(); } catch { }
         KillSetupProcess();
         _monitorCts?.Cancel();
 
@@ -995,6 +1042,8 @@ public sealed class EngineServerManager : IDisposable
         _monitorCts?.Dispose();
         _monitorCts = null;
 
+        try { ReleaseLoadedModelsAsync().Wait(TimeSpan.FromSeconds(3)); } catch { }
+
         // Same atomic ownership take as StopAsync; the kill and the wait stay
         // outside the lock.
         Process? process;
@@ -1027,6 +1076,7 @@ public sealed class EngineServerManager : IDisposable
         // Generation-qualified cleanup: a launch that installed while we were
         // shutting down keeps its own freshly assigned job handle.
         CleanupAfterStop(stoppedGeneration);
+        try { _unloadClient.Dispose(); } catch { }
         _healthClient.Dispose();
     }
 }

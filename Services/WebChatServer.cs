@@ -635,7 +635,7 @@ public sealed class WebChatServer : IDisposable
             // Keep the newest turns within their share of the context budget (counted in
             // tokens: text at chars-per-token, images at the fixed vision cost) so long
             // browser conversations cannot push the system prompt out of the window.
-            var historyBudget = Math.Max(2000, (int)(effectiveContext * ChatClient.HistoryBudgetFraction));
+            var historyBudget = Math.Max(2000, (int)(effectiveContext * ChatClient.HistoryBudgetFractionFor(settings.IsRemoteMode)));
             var historyTokens = 0;
             var keepFrom = turns.Count;
             for (var i = turns.Count - 1; i >= 0; i--)
@@ -1141,7 +1141,7 @@ public sealed class WebChatServer : IDisposable
         @media (prefers-reduced-motion: reduce) { .tdot { animation: none; opacity: 1; } }
         .bubble .para-alt { color: #9e9e9e; }
         .empty { color: #d2d2d2; text-align: center; margin: auto; font-size: 13px; line-height: 1.6; }
-        form { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid #2b2b2b; background: #0e0e0e; align-items: flex-end; }
+        form { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid #2b2b2b; background: #0e0e0e; align-items: center; }
         textarea { flex: 1; resize: none; max-height: 150px; background: #1a1a1a; color: #ffffff; border: 1px solid #2b2b2b; border-radius: 8px; padding: 9px; font: inherit; font-size: 14px; }
         textarea:disabled { opacity: .5; }
         button { cursor: pointer; border-radius: 8px; border: 1px solid #2b2b2b; background: #242424; color: #ffffff; padding: 9px 14px; font-size: 13px; }
@@ -1175,12 +1175,12 @@ public sealed class WebChatServer : IDisposable
           <button id="clearBtn" class="ghost" type="button">Clear</button>
         </header>
         <main id="messages">
-          <div id="empty" class="empty">Send a message to start chatting.<br>Chat + web search, resources and read-only PC lookup (files + screen, when enabled in Settings on the PC): this page cannot write, edit, delete, download, open or run anything.<br>🎤 voice, 📷 camera photos and 🔊 read-aloud work over HTTPS (Settings → Network chat).</div>
+          <div id="empty" class="empty">Send a message to start chatting.</div>
         </main>
         <div id="pendingImages" aria-label="Attached photos"></div>
         <div id="mediaHint"></div>
         <form id="composer">
-          <textarea id="input" rows="2" placeholder="Message… (Enter to send, Shift+Enter for a new line)" autofocus></textarea>
+          <textarea id="input" rows="1" placeholder="Message… (Enter to send, Shift+Enter for a new line)" autofocus></textarea>
           <button id="micBtn" type="button" class="iconbtn" title="Voice input (dictate a message)">🎤</button>
           <button id="camBtn" type="button" class="iconbtn" title="Take a photo with the camera and attach it">📷</button>
           <button id="speakBtn" type="button" class="iconbtn" title="Read replies aloud">🔇</button>
@@ -1330,7 +1330,7 @@ public sealed class WebChatServer : IDisposable
             }
             // Same state messages as the desktop/quick-chat chat hints.
             let stateText;
-            if (running) stateText = 'Server ready to receive user message';
+            if (running) stateText = 'Send a message to start chatting.';
             else if (s.remote) stateText = 'Remote mode is selected, but this profile is incomplete.';
             else if (s.state === 'Starting') stateText = 'Server starting, please wait...';
             else stateText = 'Begin service to start chatting.';

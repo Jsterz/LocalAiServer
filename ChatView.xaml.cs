@@ -97,7 +97,7 @@ public partial class ChatView : UserControl
             ServerStoppedHint.Text =
                 "Remote mode is selected, but this profile is incomplete.\n" +
                 "Finish it in the main window: Settings → AI settings (base URL, API key, model), then press Refresh.";
-            EmptyHint.Text = "Server ready to receive user message";
+            EmptyHint.Text = "Send a message to start chatting.";
             return;
         }
 
@@ -112,7 +112,7 @@ public partial class ChatView : UserControl
             : "Begin service to start chatting.";
 
         // Ready (the only state EmptyHint shows in), same line in both windows.
-        EmptyHint.Text = "Server ready to receive user message";
+        EmptyHint.Text = "Send a message to start chatting.";
     }
 
     /// <summary>Attaches the shared chat state. Reassigning detaches the previous controller.</summary>
@@ -244,7 +244,11 @@ public partial class ChatView : UserControl
     {
         var gated = IsComposerGated;
 
-        ServerStoppedHint.Visibility = gated ? Visibility.Visible : Visibility.Collapsed;
+        // Don't cover an existing transcript with the "Begin service..." notice; keep it
+        // for the empty-chat case (and always while starting, which is transient).
+        var starting = _controller is { IsServerStarting: true };
+        var showStoppedHint = gated && (starting || (_controller is null || _controller.Messages.Count == 0));
+        ServerStoppedHint.Visibility = showStoppedHint ? Visibility.Visible : Visibility.Collapsed;
 
         // Disabling the composer border disables input, Send/Stop and attachment buttons together.
         ComposerBorder.IsEnabled = !gated;
@@ -278,13 +282,31 @@ public partial class ChatView : UserControl
         UpdateSpeakUi();
     }
 
+    private void Stop_Click(object sender, RoutedEventArgs e) => _controller?.Stop();
+
+    private void Mic_Click(object sender, RoutedEventArgs e)
+    {
+        // Desktop dictation is not wired in this build; keep the button available
+        // but disabled with an explanatory tooltip so the layout matches browser chat.
+        MicBtn.IsEnabled = false;
+        MicBtn.ToolTip = "Voice input is available in browser chat (needs HTTPS).";
+    }
+
+    private void Cam_Click(object sender, RoutedEventArgs e)
+    {
+        CamBtn.IsEnabled = false;
+        CamBtn.ToolTip = "Camera capture is available in browser chat (needs HTTPS).";
+    }
+
     private void UpdateStreamingUi()
     {
         // Single composer button: Send normally, Stop while a reply is running
         // (it stays enabled during streaming so the task can be interrupted;
         // the composer border gating still disables it when the server is down).
         var streaming = _controller?.IsStreaming == true;
-        SendBtn.Content = streaming ? "Stop" : "Send";
+        SendBtn.Content = "Send";
+        SendBtn.IsEnabled = !streaming;
+        StopBtn.Visibility = streaming ? Visibility.Visible : Visibility.Collapsed;
         UpdateAgentDeadlineUi();
     }
 

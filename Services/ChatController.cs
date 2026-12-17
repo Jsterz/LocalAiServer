@@ -409,7 +409,9 @@ public sealed class ChatController : INotifyPropertyChanged
 
             LogContextSize(history, summaryReserve);
 
-            var target = ChatTargetResolver.Resolve(currentSettings, _server.Port, _modelNameForChat());
+            var modelNameForChat = _modelNameForChat();
+            if (!currentSettings.IsRemoteMode) _server.NoteModelUsed(modelNameForChat);
+            var target = ChatTargetResolver.Resolve(currentSettings, _server.Port, modelNameForChat);
             // PC tools are always offered on desktop chat (local and remote alike);
             // confirmations still apply per tool.
             var includePcTools = true;
@@ -431,7 +433,8 @@ public sealed class ChatController : INotifyPropertyChanged
                 target, history, currentSettings, ExecuteToolAsync, currentSettings.OnlineMode, cancellation.Token,
                 resourceContext: resourceContext, agentDeadline: _agentDeadline,
                 includePcTools: includePcTools, environmentContext: environmentContext,
-                contextTokens: EffectiveContextTokens(), planIncomplete: HasActionableTouchedPlan);
+                contextTokens: EffectiveContextTokens(), planIncomplete: HasActionableTouchedPlan,
+                log: _log);
 
             // The request is now under way: consume the one-shot summary. Doing this after
             // the stream is created (not right after inserting it) means an exception in
@@ -914,7 +917,7 @@ public sealed class ChatController : INotifyPropertyChanged
     private void TrimHistory(List<ChatTurn> turns, int reserveTokens = 0)
     {
         var budget = Math.Max(2000,
-            (int)(EffectiveContextTokens() * ChatClient.HistoryBudgetFraction) - reserveTokens);
+            (int)(EffectiveContextTokens() * ChatClient.HistoryBudgetFractionFor(IsRemoteMode)) - reserveTokens);
         var total = 0;
         var keepFrom = turns.Count;
         for (var i = turns.Count - 1; i >= 0; i--)
@@ -1147,7 +1150,7 @@ public sealed class ChatController : INotifyPropertyChanged
         {
             var tokens = history.Sum(turn => ChatClient.EstimateTurnTokens(turn.Text.Length, turn.Images.Count));
             var images = history.Sum(turn => turn.Images.Count);
-            var budget = Math.Max(2000, (int)(EffectiveContextTokens() * ChatClient.HistoryBudgetFraction));
+            var budget = Math.Max(2000, (int)(EffectiveContextTokens() * ChatClient.HistoryBudgetFractionFor(IsRemoteMode)));
             _log($"[app] context: epoch {_epoch}, {history.Count} turn(s), ~{tokens} tokens " +
                  $"(budget {budget}, reserve {reservedTokens}, {images} image(s))");
         }

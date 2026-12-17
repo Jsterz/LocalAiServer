@@ -252,14 +252,10 @@
                         <Button x:Name="ExportLogBtn"
                                 Content="Export"
                                 Style="{StaticResource GhostButton}"
-                                FontSize="11"
-                                Padding="8,3"
                                 Click="ExportLog_Click" />
                         <Button x:Name="ExpandLogBtn"
                                 Content="⤢ Expand"
                                 Style="{StaticResource GhostButton}"
-                                FontSize="11"
-                                Padding="8,3"
                                 Click="ExpandLog_Click" />
                     </StackPanel>
                 </Grid>
@@ -272,6 +268,7 @@
                         CornerRadius="10"
                         Padding="8">
                     <TextBox x:Name="LogBox"
+                             Style="{StaticResource MultilineTextBox}"
                              Background="Transparent"
                              BorderThickness="0"
                              Foreground="#D9D9D9"
@@ -372,9 +369,9 @@
                                     <Button x:Name="QuickChatHotkeyBtn"
                                             Style="{StaticResource BaseButton}"
                                             Background="Transparent"
-                                            Padding="0"
+                                            Padding="8,7"
                                             MinWidth="0"
-                                            MinHeight="28"
+                                            MinHeight="36"
                                             VerticalAlignment="Center"
                                             Click="QuickChatHotkeyBtn_Click"
                                             PreviewKeyDown="QuickChatHotkeyBtn_PreviewKeyDown" />
@@ -400,8 +397,22 @@
 
                                 <StackPanel x:Name="RemotePanel">
                                     <TextBlock Text="Provider" Style="{StaticResource FieldLabel}" />
-                                    <ComboBox x:Name="RemoteProviderCombo"
-                                              SelectionChanged="RemoteProviderCombo_SelectionChanged" />
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox x:Name="RemoteProviderCombo"
+                                                  Grid.Column="0"
+                                                  SelectionChanged="RemoteProviderCombo_SelectionChanged" />
+                                        <Button x:Name="AutoContextBtn" Grid.Column="1"
+                                                Content="Auto"
+                                                Style="{StaticResource BaseButton}"
+                                                MinWidth="96"
+                                                Margin="8,0,0,0"
+                                                Click="AutoContext_Click"
+                                                ToolTip="Calculate the best max context and max tokens for this PC's RAM and VRAM." />
+                                    </Grid>
 
                                     <TextBlock Text="API base URL" Style="{StaticResource FieldLabel}" />
                                     <TextBox x:Name="RemoteBaseUrlBox"
@@ -415,16 +426,19 @@
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <PasswordBox x:Name="RemoteApiKeyBox"
+                                                     Grid.Column="0"
                                                      LostFocus="RemoteApiKeyBox_LostFocus"
                                                      ToolTip="Stored encrypted (Windows DPAPI) for this user, never in plain text in the settings file" />
                                         <TextBox x:Name="RemoteApiKeyTextBox"
+                                                 Grid.Column="0"
                                                  Visibility="Collapsed"
                                                  LostFocus="RemoteApiKeyTextBox_LostFocus" />
                                         <CheckBox x:Name="RemoteShowKeyCheck"
                                                   Grid.Column="1"
                                                   Content="Show" Foreground="{StaticResource LabelBrush}"
                                                   VerticalAlignment="Center"
-                                                  Margin="10,0,0,0"
+                                                  MinWidth="96"
+                                                  Margin="8,0,0,0"
                                                   Checked="RemoteShowKeyCheck_Changed"
                                                   Unchecked="RemoteShowKeyCheck_Changed" />
                                     </Grid>
@@ -478,11 +492,7 @@
 
                                 <!-- ===== Local server settings (part of AI SOURCE; hidden in Remote mode) ===== -->
 
-                                <TextBlock x:Name="ServerSectionHint" Text="Auto-detected on startup."
-                                           FontSize="11"
-                                           TextWrapping="Wrap"
-                                           Foreground="{StaticResource LabelBrush}"
-                                           Margin="0,6,0,0" />
+                                <!-- Engine and port are auto-detected on startup (see EngineCombo / PortBox tooltips). -->
 
                                 <TextBlock x:Name="EngineLabel" Text="AI engine" Style="{StaticResource FieldLabel}" />
                                 <Grid x:Name="EngineGrid">
@@ -491,8 +501,9 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <ComboBox x:Name="EngineCombo"
-                                              SelectionChanged="EngineCombo_SelectionChanged" />
-                                    <Button x:Name="AutoEngineBtn" MinWidth="76"
+                                              SelectionChanged="EngineCombo_SelectionChanged"
+                                              ToolTip="The AI engine is auto-detected on startup." />
+                                    <Button x:Name="AutoEngineBtn" MinWidth="96"
                                             Grid.Column="1"
                                             Content="Auto"
                                             Style="{StaticResource BaseButton}"
@@ -550,7 +561,7 @@
                                                    Visibility="Collapsed" />
                                     <Button x:Name="RefreshModelsBtn" MinWidth="96"
                                             Grid.Column="1"
-                                            Content="Refresh models"
+                                            Content="Refresh"
                                             Style="{StaticResource BaseButton}"
                                             Margin="8,0,0,0"
                                             Click="RefreshModels_Click" />
@@ -596,19 +607,14 @@
                                     </Grid.RowDefinitions>
 
                                     <TextBlock x:Name="PortLabel" Text="Port (auto-detected)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="0" Margin="2,12,10,5" />
-                                    <TextBlock x:Name="ContextLabel" Text="Max context" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" />
+                                    <TextBlock x:Name="TempLabel" Text="Temperature (0 - 2)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" Margin="2,12,0,5" />
 
                                     <TextBox x:Name="PortBox" Grid.Row="1" Grid.Column="0" Margin="0,0,10,0"
                                              IsReadOnly="True"
                                              ToolTip="Detected from the running engine. Defaults: 8080 for Basalt / llama.cpp, 11434 for Ollama." />
-                                    <TextBox x:Name="ContextBox" Grid.Row="1" Grid.Column="1"
+                                    <TextBox x:Name="TempBox" Grid.Row="1" Grid.Column="1"
                                              TextChanged="NumericSetting_TextChanged"
                                              LostFocus="NumericSetting_LostFocus" />
-
-                                    <TextBlock x:Name="ContextRecommendationText" Grid.Row="2" Grid.Column="1"
-                                               FontSize="10.5" TextWrapping="Wrap"
-                                               Foreground="{StaticResource MutedBrush}"
-                                               Margin="2,6,0,0" Text="Checking PC…" />
                                 </Grid>
 
                                 <Grid>
@@ -622,17 +628,20 @@
                                         <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
 
-                                    <TextBlock x:Name="TempLabel" Text="Temperature (0 - 2)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="0" Margin="2,12,10,5" />
-                                    <TextBlock x:Name="MaxTokensLabel" Text="Max tokens (-1 = unlimited)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" />
+                                    <TextBlock x:Name="ContextLabel" Text="Max context" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="0" Margin="2,12,10,5" />
+                                    <TextBlock x:Name="MaxTokensLabel" Text="Max tokens (-1 = unlimited)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" Margin="2,12,0,5" />
 
-                                    <TextBox x:Name="TempBox" Grid.Row="1" Grid.Column="0" Margin="0,0,10,0"
+                                    <TextBox x:Name="ContextBox" Grid.Row="1" Grid.Column="0" Margin="0,0,10,0"
                                              TextChanged="NumericSetting_TextChanged"
                                              LostFocus="NumericSetting_LostFocus" />
-                                    <TextBox x:Name="MaxTokensBox" Grid.Row="1" Grid.Column="1"
+                                    <TextBox x:Name="MaxTokensBox" Grid.Row="1" Grid.Column="1" Margin="0"
                                              TextChanged="NumericSetting_TextChanged"
                                              LostFocus="NumericSetting_LostFocus"
                                              ToolTip="An upper bound, not a fixed value: each request automatically uses only what is left after the prompt, so a long agent task never exceeds the Max context window (which would be rejected). -1 = as much as fits." />
-
+                                    <TextBlock x:Name="ContextRecommendationText" Grid.Row="2" Grid.Column="0"
+                                               FontSize="10.5" TextWrapping="Wrap"
+                                               Foreground="{StaticResource MutedBrush}"
+                                               Margin="2,6,10,0" Text="Checking PC…" />
                                     <TextBlock x:Name="MaxTokensRecommendationText" Grid.Row="2" Grid.Column="1"
                                                FontSize="10.5" TextWrapping="Wrap"
                                                Foreground="{StaticResource MutedBrush}"
@@ -682,11 +691,9 @@
 
                                 <TextBlock Text="System prompt" Style="{StaticResource FieldLabel}" />
                                 <TextBox x:Name="SystemPromptBox"
+                                         Style="{StaticResource MultilineTextBox}"
                                          LostFocus="SystemPromptBox_LostFocus"
-                                         AcceptsReturn="True"
-                                         TextWrapping="Wrap"
-                                         MinHeight="70"
-                                         VerticalScrollBarVisibility="Auto" />
+                                         MinHeight="70" />
                             </StackPanel>
                         </Border>
 
@@ -709,11 +716,6 @@
                                           ToolTip="Off by default. When on, browser chat is served only at http://127.0.0.1:&lt;port&gt; on this PC; other devices on the LAN cannot connect and no Windows Firewall rule is needed.">
                                     <TextBlock Text="Allow browser chat on this PC only (127.0.0.1; no LAN access)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
-                                <TextBlock Text="Off by default — only this PC can connect (127.0.0.1); no firewall rule is needed."
-                                           Margin="24,4,0,0"
-                                           FontSize="11"
-                                           Foreground="{StaticResource MutedBrush}"
-                                           TextWrapping="Wrap" />
 
                                 <CheckBox x:Name="WebChatHttpsCheck"
                                           Margin="0,12,0,0"
@@ -733,10 +735,10 @@
                                 <TextBlock Text="Network chat port" Style="{StaticResource FieldLabel}" />
                                 <Grid>
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBox x:Name="WebChatPortBox" Width="110"
+                                    <TextBox x:Name="WebChatPortBox"
                                              LostFocus="NumericSetting_LostFocus"
                                              ToolTip="Must differ from the AI server port (8080 for Basalt / llama.cpp, 11434 for Ollama)." />
                                     <Button x:Name="AllowFirewallBtn"
@@ -1122,6 +1124,7 @@
                         CornerRadius="10"
                         Padding="10">
                     <TextBox x:Name="LogBoxBig"
+                             Style="{StaticResource MultilineTextBox}"
                              Background="Transparent"
                              BorderThickness="0"
                              Foreground="#D9D9D9"
