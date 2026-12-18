@@ -15,6 +15,7 @@ public sealed class ImageViewerWindow : Window
     {
         Title = string.IsNullOrWhiteSpace(title) ? "Image" : title;
         Background = new SolidColorBrush(Color.FromRgb(0x0A, 0x0A, 0x0A));
+        SetResourceReference(BackgroundProperty, "BgBrush");
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         ShowInTaskbar = false;
         MinWidth = 240;
@@ -45,6 +46,6 @@ public sealed class ImageViewerWindow : Window
         {
             if (e.Key == Key.Escape) Close();
         };
-        SourceInitialized += (_, _) => WindowTheme.EnableDarkTitleBar(this);
+        SourceInitialized += (_, _) => WindowTheme.ApplyTitleBar(this);
     }
 }

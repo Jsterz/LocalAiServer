@@ -71,6 +71,7 @@ public partial class App
         {
             _settings = new SettingsService();
             var settings = _settings.Load();
+            ThemeManager.Apply(settings.Theme);
             _server = new EngineServerManager();
 
             StartupManager.Apply(settings.RunAtStartup);

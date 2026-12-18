@@ -27,12 +27,6 @@ namespace LocalAiServer;
 /// </summary>
 public partial class ChatView : UserControl
 {
-    private static readonly Brush DragOverBrush = new SolidColorBrush(Color.FromRgb(0xED, 0xED, 0xED));
-
-    // Agent-deadline countdown colours, matching WarningBrush / LabelBrush in App.xaml.
-    private static readonly Brush DeadlineNormalBrush = new SolidColorBrush(Color.FromRgb(0x9E, 0x9E, 0x9E));
-    private static readonly Brush DeadlineWarningBrush = new SolidColorBrush(Color.FromRgb(0xF5, 0xA6, 0x23));
-
     private ChatController? _controller;
     private bool _syncingInput;
     private bool _noEngineInstalled;
@@ -164,9 +158,7 @@ public partial class ChatView : UserControl
     /// <summary>Lets the hosting window highlight this composer's border while dragging files over it.</summary>
     public void SetDragHighlight(bool highlighted)
     {
-        ComposerBorder.BorderBrush = highlighted
-            ? DragOverBrush
-            : (Brush)FindResource("BorderBrush");
+        ComposerBorder.BorderBrush = (Brush)FindResource(highlighted ? "AccentBrush" : "BorderBrush");
     }
 
     private void Controller_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -365,7 +357,7 @@ public partial class ChatView : UserControl
         var seconds = (int)Math.Ceiling(_controller.AgentDeadlineRemaining.TotalSeconds);
         AgentDeadlineText.Text =
             $"Timeout in {seconds / 60}:{seconds % 60:00} if no progress (completing a step resets it)";
-        AgentDeadlineText.Foreground = seconds <= 10 ? DeadlineWarningBrush : DeadlineNormalBrush;
+        AgentDeadlineText.Foreground = (Brush)FindResource(seconds <= 10 ? "WarningBrush" : "LabelBrush");
         AgentDeadlineText.Visibility = Visibility.Visible;
     }
 

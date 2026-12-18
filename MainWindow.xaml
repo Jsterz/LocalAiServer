@@ -10,8 +10,8 @@
         MinHeight="480" MinWidth="480"
         WindowStartupLocation="CenterScreen"
         Icon="app.ico"
-        Background="{StaticResource BgBrush}"
-        Foreground="{StaticResource TextBrush}"
+        Background="{DynamicResource BgBrush}"
+        Foreground="{DynamicResource TextBrush}"
         FontFamily="Segoe UI"
         AllowDrop="True"
         DragOver="Window_DragOver"
@@ -29,8 +29,8 @@
 
         <!-- ======================= App header ======================= -->
         <Border Grid.Row="0"
-                Background="{StaticResource SidebarBrush}"
-                BorderBrush="{StaticResource BorderBrush}"
+                Background="{DynamicResource SidebarBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="0,0,0,1"
                 Padding="16,10">
             <Grid>
@@ -44,7 +44,7 @@
                         <TextBlock Text="Local AI Server" FontSize="16" FontWeight="SemiBold" />
                         <TextBlock Text="AI control panel"
                                    FontSize="11"
-                                   Foreground="{StaticResource MutedBrush}"
+                                   Foreground="{DynamicResource MutedBrush}"
                                    Margin="0,1,0,0" />
                     </StackPanel>
                 </StackPanel>
@@ -69,8 +69,8 @@
 
         <!-- ======================= Status bar ======================= -->
         <Border Grid.Row="1"
-                Background="{StaticResource CardBrush}"
-                BorderBrush="{StaticResource BorderBrush}"
+                Background="{DynamicResource CardBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="0,0,0,1"
                 Padding="16,6">
             <!-- Star/Auto columns so the detail text ellipsizes instead of drawing
@@ -88,7 +88,7 @@
                     <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                         <Ellipse x:Name="StatusDot"
                                  Width="10" Height="10"
-                                 Fill="{StaticResource MutedBrush}"
+                                 Fill="{DynamicResource MutedBrush}"
                                  VerticalAlignment="Center" />
                         <TextBlock x:Name="StatusText"
                                    Text="Stopped"
@@ -99,7 +99,7 @@
                     <TextBlock Grid.Column="1"
                                x:Name="ServerDetailText"
                                Text="No model selected"
-                               Foreground="{StaticResource MutedBrush}"
+                               Foreground="{DynamicResource MutedBrush}"
                                FontSize="11"
                                TextTrimming="CharacterEllipsis"
                                ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
@@ -112,7 +112,7 @@
                            HorizontalAlignment="Right"
                            VerticalAlignment="Center"
                            FontSize="11.5"
-                           Foreground="{StaticResource AccentBrush}"
+                           Foreground="{DynamicResource AccentBrush}"
                            Cursor="Hand"
                            ToolTip="Open the browser chat page in the default browser"
                            MouseLeftButtonUp="WebChatText_MouseLeftButtonUp"
@@ -124,8 +124,8 @@
         <Border x:Name="NoEngineBanner"
                 Grid.Row="2"
                 Visibility="Collapsed"
-                Background="{StaticResource ErrorBubbleBrush}"
-                BorderBrush="#6E2A30"
+                Background="{DynamicResource ErrorBubbleBrush}"
+                BorderBrush="{DynamicResource ErrorBorderBrush}"
                 BorderThickness="0,0,0,1"
                 Padding="16,9">
             <Grid>
@@ -137,10 +137,10 @@
                     <TextBlock Text="⚠  No local AI engine found"
                                FontSize="13"
                                FontWeight="SemiBold"
-                               Foreground="{StaticResource DangerBrush}" />
+                               Foreground="{DynamicResource DangerBrush}" />
                     <TextBlock Text="Local AI Server needs a local AI engine installed on this PC (Basalt, llama.cpp or Ollama). Install one, then press Re-check: the steps are in About (☰ menu)."
                                FontSize="11.5"
-                               Foreground="{StaticResource MutedBrush}"
+                               Foreground="{DynamicResource MutedBrush}"
                                TextWrapping="Wrap"
                                Margin="0,3,0,0" />
                 </StackPanel>
@@ -172,8 +172,8 @@
                 HorizontalAlignment="Right"
                 ClipToBounds="True"
                 Visibility="Collapsed"
-                Background="{StaticResource SidebarBrush}"
-                BorderBrush="{StaticResource BorderBrush}"
+                Background="{DynamicResource SidebarBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1,0,0,0">
             <Grid Margin="16,14,16,12">
                 <Grid.RowDefinitions>
@@ -207,14 +207,14 @@
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="‹" FontSize="13" />
                         <TextBlock Text="Status" FontSize="12.5" Margin="8,0,0,0" />
-                        <Border Background="#14351F"
+                        <Border Background="{DynamicResource SuccessPillBrush}"
                                 CornerRadius="8"
                                 Padding="7,1"
                                 Margin="10,0,0,0"
                                 VerticalAlignment="Center">
                             <TextBlock Text="live usage"
                                        FontSize="10.5"
-                                       Foreground="{StaticResource SuccessBrush}" />
+                                       Foreground="{DynamicResource SuccessBrush}" />
                         </Border>
                     </StackPanel>
                 </Button>
@@ -227,7 +227,7 @@
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="‹" FontSize="13" />
                         <TextBlock Text="About" FontSize="12.5" Margin="8,0,0,0" />
-                        <Border Background="#2E2E2E"
+                        <Border Background="{DynamicResource BadgeBrush}"
                                 CornerRadius="8"
                                 Padding="7,1"
                                 Margin="10,0,0,0"
@@ -235,7 +235,7 @@
                             <TextBlock x:Name="MenuVersionText"
                                        Text="v0.3"
                                        FontSize="10.5"
-                                       Foreground="{StaticResource MutedBrush}" />
+                                       Foreground="{DynamicResource MutedBrush}" />
                         </Border>
                     </StackPanel>
                 </Button>
@@ -262,8 +262,8 @@
 
                 <!-- Log -->
                 <Border Grid.Row="5"
-                        Background="#0C0C0C"
-                        BorderBrush="{StaticResource BorderBrush}"
+                        Background="{DynamicResource LogBackgroundBrush}"
+                        BorderBrush="{DynamicResource BorderBrush}"
                         BorderThickness="1"
                         CornerRadius="10"
                         Padding="8">
@@ -271,7 +271,7 @@
                              Style="{StaticResource MultilineTextBox}"
                              Background="Transparent"
                              BorderThickness="0"
-                             Foreground="#D9D9D9"
+                             Foreground="{DynamicResource LogTextBrush}"
                              FontFamily="Consolas"
                              FontSize="10.5"
                              Padding="0"
@@ -293,8 +293,8 @@
                 Margin="0,0,322,0"
                 HorizontalAlignment="Right"
                 Visibility="Collapsed"
-                Background="{StaticResource SidebarBrush}"
-                BorderBrush="{StaticResource BorderBrush}"
+                Background="{DynamicResource SidebarBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1,0,0,0">
             <Grid Margin="18,14,18,14">
                 <Grid.RowDefinitions>
@@ -323,7 +323,7 @@
                                                BalanceRows="True"
                                                ColumnGap="14">
                         <!-- ===== General ===== -->
-                        <Border local:ResponsiveCardPanel.Order="0" Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border local:ResponsiveCardPanel.Order="0" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
                                 <Grid Margin="0,0,0,12">
                                     <TextBlock Text="General" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
@@ -333,35 +333,35 @@
                                           Margin="0,0,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Open at Windows startup" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Open at Windows startup" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <CheckBox x:Name="MinimizeToTrayCheck"
                                           Margin="0,12,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Minimize to tray when closing the window" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Minimize to tray when closing the window" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <CheckBox x:Name="OnlineModeCheck"
                                           Margin="0,12,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Online mode (web search)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Online mode (web search)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <CheckBox x:Name="KeepOnTopDuringTaskCheck"
                                           Margin="0,12,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Keep the chat window on top while a task is running (watch progress live)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Keep the chat window on top while a task is running (watch progress live)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <CheckBox x:Name="BypassConfirmationsCheck"
                                           Margin="0,12,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Run task actions without asking for permission (not recommended)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Run task actions without asking for permission (not recommended)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <TextBlock Text="Quick chat hotkey (global)" Style="{StaticResource FieldLabel}" />
@@ -383,11 +383,16 @@
                                             Click="ClearQuickChatHotkey_Click" />
                                 </StackPanel>
 
+                                <TextBlock Text="Theme" Style="{StaticResource FieldLabel}" />
+                                <ComboBox x:Name="ThemeCombo"
+                                          SelectionChanged="ThemeCombo_SelectionChanged"
+                                          ToolTip="Colour theme for the app. Default is the original dark palette." />
+
 
                                 <!-- ===== AI engine / remote API (includes the local server settings in Local mode) ===== -->
                             </StackPanel>
                         </Border>
-                        <Border local:ResponsiveCardPanel.Order="2" Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border local:ResponsiveCardPanel.Order="2" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
                                 <TextBlock Text="AI Engine" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
 
@@ -435,7 +440,7 @@
                                                  LostFocus="RemoteApiKeyTextBox_LostFocus" />
                                         <CheckBox x:Name="RemoteShowKeyCheck"
                                                   Grid.Column="1"
-                                                  Content="Show" Foreground="{StaticResource LabelBrush}"
+                                                  Content="Show" Foreground="{DynamicResource LabelBrush}"
                                                   VerticalAlignment="Center"
                                                   MinWidth="96"
                                                   Margin="8,0,0,0"
@@ -482,7 +487,7 @@
                                     <TextBlock x:Name="RemoteStatusText"
                                                FontSize="11.5"
                                                TextWrapping="Wrap"
-                                               Foreground="{StaticResource MutedBrush}"
+                                               Foreground="{DynamicResource MutedBrush}"
                                                Margin="2,6,0,0"
                                                Text="Press Refresh for models, or type one." />
 
@@ -514,7 +519,7 @@
                                 <TextBlock x:Name="AutoEngineStatusText"
                                            FontSize="11"
                                            TextWrapping="Wrap"
-                                           Foreground="{StaticResource MutedBrush}"
+                                           Foreground="{DynamicResource MutedBrush}"
                                            Margin="2,5,0,0"
                                            Visibility="Collapsed" />
 
@@ -554,7 +559,7 @@
                                         <TextBlock x:Name="ModelPlaceholder"
                                                    Text="Select a model…"
                                                    FontSize="12.5"
-                                                   Foreground="{StaticResource MutedBrush}"
+                                                   Foreground="{DynamicResource MutedBrush}"
                                                    Margin="12,0,0,0"
                                                    VerticalAlignment="Center"
                                                    IsHitTestVisible="False"
@@ -566,7 +571,7 @@
                                             Margin="8,0,0,0"
                                             Click="RefreshModels_Click" />
                                     </Grid>
-                            <Border x:Name="NoModelsHintBorder" Background="#2A2100" BorderBrush="#7A5C14" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,6,0,0" Visibility="Collapsed">
+                            <Border x:Name="NoModelsHintBorder" Background="{DynamicResource WarningBannerBrush}" BorderBrush="{DynamicResource WarningBannerBorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,6,0,0" Visibility="Collapsed">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -577,13 +582,13 @@
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="⚠" Foreground="#E8B93E" FontSize="14" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="⚠" Foreground="{DynamicResource WarningBannerTextBrush}" FontSize="14" Margin="0,0,8,0" VerticalAlignment="Center" />
                                         <TextBlock x:Name="NoModelsHint"
                                                    Grid.Column="1"
                                                    Text="No .basalt models found. Drop Basalt model files (.basalt) into the models folder or change the folder in Settings."
                                                    FontSize="11"
                                                    TextWrapping="Wrap"
-                                                   Foreground="{StaticResource MutedBrush}"
+                                                   Foreground="{DynamicResource MutedBrush}"
                                                    />
                                     </Grid>
                                             <Button x:Name="OpenModelsFolderBtn" VerticalAlignment="Center"
@@ -640,11 +645,11 @@
                                              ToolTip="An upper bound, not a fixed value: each request automatically uses only what is left after the prompt, so a long agent task never exceeds the Max context window (which would be rejected). -1 = as much as fits." />
                                     <TextBlock x:Name="ContextRecommendationText" Grid.Row="2" Grid.Column="0"
                                                FontSize="10.5" TextWrapping="Wrap"
-                                               Foreground="{StaticResource MutedBrush}"
+                                               Foreground="{DynamicResource MutedBrush}"
                                                Margin="2,6,10,0" Text="Checking PC…" />
                                     <TextBlock x:Name="MaxTokensRecommendationText" Grid.Row="2" Grid.Column="1"
                                                FontSize="10.5" TextWrapping="Wrap"
-                                               Foreground="{StaticResource MutedBrush}"
+                                               Foreground="{DynamicResource MutedBrush}"
                                                Margin="2,6,0,0" Text="Checking PC…" />
                                 </Grid>
 
@@ -654,7 +659,7 @@
                                 <!-- ===== System operation ===== -->
                             </StackPanel>
                         </Border>
-                        <Border local:ResponsiveCardPanel.Order="1" Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border local:ResponsiveCardPanel.Order="1" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
                                 <TextBlock Text="System Operation" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
 
@@ -698,7 +703,7 @@
                         </Border>
 
 
-                        <Border local:ResponsiveCardPanel.Order="3" Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border local:ResponsiveCardPanel.Order="3" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
                                 <TextBlock Text="Network Chat" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
 
@@ -706,7 +711,7 @@
                                           Margin="0,0,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Allow browser chat on this network" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Allow browser chat on this network" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <CheckBox x:Name="WebChatLoopbackCheck"
@@ -714,14 +719,14 @@
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed"
                                           ToolTip="Off by default. When on, browser chat is served only at http://127.0.0.1:&lt;port&gt; on this PC; other devices on the LAN cannot connect and no Windows Firewall rule is needed.">
-                                    <TextBlock Text="Allow browser chat on this PC only (127.0.0.1; no LAN access)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Allow browser chat on this PC only (127.0.0.1; no LAN access)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <CheckBox x:Name="WebChatHttpsCheck"
                                           Margin="0,12,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Use HTTPS (self-signed)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Use HTTPS (self-signed)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <CheckBox x:Name="AllowBrowserPcReadCheck"
@@ -729,7 +734,7 @@
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed"
                                           ToolTip="When on, LAN browser chat gets the same read-only PC tools as desktop chat (system info, finding/reading files, display/window info, volume read, screenshots). Write, edit, delete, download, open, run and click/type tools stay unavailable in the browser: read-only. Anyone who can open the browser page can read files and see screenshots while this is on, so keep it off on untrusted networks.">
-                                    <TextBlock Text="Allow browser chat to READ this PC (files + screen, read-only - never write/edit/delete)" Foreground="{StaticResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Allow browser chat to READ this PC (files + screen, read-only - never write/edit/delete)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <TextBlock Text="Network chat port" Style="{StaticResource FieldLabel}" />
@@ -768,7 +773,7 @@
                     <TextBlock Grid.Column="1"
                                Text="✓ Changes are saved automatically."
                                FontSize="11"
-                               Foreground="{StaticResource MutedBrush}"
+                               Foreground="{DynamicResource MutedBrush}"
                                TextTrimming="CharacterEllipsis"
                                HorizontalAlignment="Right"
                                VerticalAlignment="Center"
@@ -786,8 +791,8 @@
                 Margin="0,0,322,0"
                 HorizontalAlignment="Right"
                 Visibility="Collapsed"
-                Background="{StaticResource SidebarBrush}"
-                BorderBrush="{StaticResource BorderBrush}"
+                Background="{DynamicResource SidebarBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1,0,0,0">
             <Grid Margin="18,14,18,14">
                 <Grid.RowDefinitions>
@@ -814,25 +819,25 @@
                                                MaxColumns="4"
                                                BalanceRows="True"
                                                ColumnGap="14">
-                        <Border Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
                                 <Grid>
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <Image Source="app.ico" Width="38" Height="38" Margin="0,0,12,0" VerticalAlignment="Center" />
                                         <StackPanel VerticalAlignment="Center">
                                             <TextBlock Text="Local AI Server" FontSize="17" FontWeight="SemiBold" />
-                                            <Border Background="{StaticResource CardHoverBrush}" CornerRadius="10" Padding="8,2" Margin="0,3,0,0" HorizontalAlignment="Left">
-                                                <TextBlock x:Name="AboutVersionText" Text="v0.3" FontSize="10.5" Foreground="{StaticResource MutedBrush}" />
+                                            <Border Background="{DynamicResource CardHoverBrush}" CornerRadius="10" Padding="8,2" Margin="0,3,0,0" HorizontalAlignment="Left">
+                                                <TextBlock x:Name="AboutVersionText" Text="v0.3" FontSize="10.5" Foreground="{DynamicResource MutedBrush}" />
                                             </Border>
                                         </StackPanel>
                                     </StackPanel>
                                 </Grid>
 
-                                <TextBlock Text="DEVELOPER" Style="{StaticResource SectionLabel}" Foreground="{StaticResource LabelBrush}" Margin="0,14,0,6" />
+                                <TextBlock Text="DEVELOPER" Style="{StaticResource SectionLabel}" Foreground="{DynamicResource LabelBrush}" Margin="0,14,0,6" />
                                 <TextBlock Text="Jonathan Wong" FontSize="14" FontWeight="SemiBold" Margin="0,8,0,0" />
                                 <TextBlock Text="Embedded Firmware Developer · Melbourne, Australia"
                                            FontSize="11.5"
-                                           Foreground="{StaticResource MutedBrush}"
+                                           Foreground="{DynamicResource MutedBrush}"
                                            TextWrapping="Wrap"
                                            Margin="0,2,0,0" />
                                 <TextBlock Text="Local AI Server is a desktop tool designed to combine multiple actions and tasks, simplify it into one single request." FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" />
@@ -842,7 +847,7 @@
 
 
 
-                        <Border Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
                                 <Grid Margin="0,0,0,6">
                                     <TextBlock x:Name="InstallGuideHeading"
@@ -852,104 +857,104 @@
                                                VerticalAlignment="Center" />
                                     <Border HorizontalAlignment="Right"
                                             VerticalAlignment="Center"
-                                            Background="#2E2E2E"
+                                            Background="{DynamicResource BadgeBrush}"
                                             CornerRadius="8"
                                             Padding="8,2">
                                         <TextBlock Text="Blackwell GPU + CUDA 13"
                                                    FontSize="10.5"
-                                                   Foreground="{StaticResource MutedBrush}" />
+                                                   Foreground="{DynamicResource MutedBrush}" />
                                     </Border>
                                 </Grid>
                                 <Grid Margin="4,6,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="1" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="1" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Install " />
                                         <Hyperlink NavigateUri="https://www.nvidia.com/drivers"
                                                    RequestNavigate="ExternalLink_RequestNavigate"
                                                    ToolTip="Open download page"
-                                                   Foreground="{StaticResource AccentBrush}">NVIDIA driver</Hyperlink>
+                                                   Foreground="{DynamicResource AccentBrush}">NVIDIA driver</Hyperlink>
                                         <Run Text=" (a Blackwell GPU is required)" />
                                     </TextBlock>
                                 </Grid>
                                 <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="2" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="2" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Install " />
                                         <Hyperlink NavigateUri="https://developer.nvidia.com/cuda-downloads"
                                                    RequestNavigate="ExternalLink_RequestNavigate"
                                                    ToolTip="Open download page"
-                                                   Foreground="{StaticResource AccentBrush}">CUDA 13</Hyperlink>
+                                                   Foreground="{DynamicResource AccentBrush}">CUDA 13</Hyperlink>
                                     </TextBlock>
                                 </Grid>
                                 <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="3" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="3" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Install " />
                                         <Hyperlink NavigateUri="https://www.python.org/downloads/"
                                                    RequestNavigate="ExternalLink_RequestNavigate"
                                                    ToolTip="Open download page"
-                                                   Foreground="{StaticResource AccentBrush}">Python 3.12</Hyperlink>
+                                                   Foreground="{DynamicResource AccentBrush}">Python 3.12</Hyperlink>
                                         <Run Text=", tick “Add to PATH”" />
                                     </TextBlock>
                                 </Grid>
                                 <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="4" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="4" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Download " />
                                         <Hyperlink NavigateUri="https://github.com/jesdga95/basalt/releases"
                                                    RequestNavigate="ExternalLink_RequestNavigate"
                                                    ToolTip="Open download page"
-                                                   Foreground="{StaticResource AccentBrush}">Basalt</Hyperlink>
+                                                   Foreground="{DynamicResource AccentBrush}">Basalt</Hyperlink>
                                         <Run Text=", unzip to C:\Basalt or C:\Development\AiModel" />
                                     </TextBlock>
                                 </Grid>
                                 <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="5" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="5" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Download a " />
                                         <Hyperlink NavigateUri="https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"
                                                    RequestNavigate="ExternalLink_RequestNavigate"
                                                    ToolTip="Open model page"
-                                                   Foreground="{StaticResource AccentBrush}">.basalt model</Hyperlink>
+                                                   Foreground="{DynamicResource AccentBrush}">.basalt model</Hyperlink>
                                         <Run Text=" into your models folder" />
                                     </TextBlock>
                                 </Grid>
                                 <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="6" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="6" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Re-check" FontWeight="SemiBold" />
                                         <Run Text=", select Basalt in Settings, press Start" />
                                     </TextBlock>
                                 </Grid>
-                                <Border Background="#1B2A3A" BorderBrush="#33506E" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="4,10,0,0">
+                                <Border Background="{DynamicResource InfoBannerBrush}" BorderBrush="{DynamicResource InfoBannerBorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="4,10,0,0">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="24" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock Text="ⓘ" Foreground="#7FB3E8" FontSize="14" VerticalAlignment="Top" />
+                                        <TextBlock Text="ⓘ" Foreground="{DynamicResource InfoBannerTextBrush}" FontSize="14" VerticalAlignment="Top" />
                                         <TextBlock Grid.Column="1" Text="No manual Python step: on first Start the app creates Basalt's .venv and installs requirements.txt automatically when they are missing (one-time, needs network); basalt serve starts the Python server itself."
                                                    FontSize="11.5"
-                                                   Foreground="{StaticResource TextBrush}"
+                                                   Foreground="{DynamicResource TextBrush}"
                                                    TextWrapping="Wrap" />
                                     </Grid>
                                 </Border>
                             </StackPanel>
                         </Border>
 
-                        <Border Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
                                 <Grid Margin="0,0,0,6">
                                     <TextBlock Text="llama.cpp"
@@ -958,52 +963,52 @@
                                                VerticalAlignment="Center" />
                                     <Border HorizontalAlignment="Right"
                                             VerticalAlignment="Center"
-                                            Background="#2E2E2E"
+                                            Background="{DynamicResource BadgeBrush}"
                                             CornerRadius="8"
                                             Padding="8,2">
                                         <TextBlock Text="CPU / CUDA / Vulkan prebuilt"
                                                    FontSize="10.5"
-                                                   Foreground="{StaticResource MutedBrush}" />
+                                                   Foreground="{DynamicResource MutedBrush}" />
                                     </Border>
                                 </Grid>
                                 <Grid Margin="4,6,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="1" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="1" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Run " />
                                         <Hyperlink Tag="winget install ggml.llamacpp"
                                                    Click="CopyCommand_Click"
                                                    ToolTip="Click to copy"
-                                                   Foreground="{StaticResource AccentBrush}"
-                                                   FontFamily="Consolas" Background="#242424"
+                                                   Foreground="{DynamicResource AccentBrush}"
+                                                   FontFamily="Consolas" Background="{DynamicResource CardHoverBrush}"
                                                    FontSize="12">winget install ggml.llamacpp</Hyperlink>
                                         <Run Text=", or download the " />
                                         <Hyperlink NavigateUri="https://github.com/ggml-org/llama.cpp/releases"
                                                    RequestNavigate="ExternalLink_RequestNavigate"
                                                    ToolTip="Open download page"
-                                                   Foreground="{StaticResource AccentBrush}">zip</Hyperlink>
+                                                   Foreground="{DynamicResource AccentBrush}">zip</Hyperlink>
                                     </TextBlock>
                                 </Grid>
                                 <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="2" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="2" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="If unzipped: add its folder to PATH" />
                                     </TextBlock>
                                 </Grid>
                                 <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="3" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="3" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Download a .gguf model into your models folder" />
                                     </TextBlock>
                                 </Grid>
                                 <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="4" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="4" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Re-check" FontWeight="SemiBold" />
@@ -1013,7 +1018,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Border Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
                                 <Grid Margin="0,0,0,6">
                                     <TextBlock Text="Ollama"
@@ -1022,50 +1027,50 @@
                                                VerticalAlignment="Center" />
                                     <Border HorizontalAlignment="Right"
                                             VerticalAlignment="Center"
-                                            Background="#2E2E2E"
+                                            Background="{DynamicResource BadgeBrush}"
                                             CornerRadius="8"
                                             Padding="8,2">
                                         <TextBlock Text="simplest install"
                                                    FontSize="10.5"
-                                                   Foreground="{StaticResource MutedBrush}" />
+                                                   Foreground="{DynamicResource MutedBrush}" />
                                     </Border>
                                 </Grid>
                                 <Grid Margin="4,6,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="1" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="1" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Install " />
                                         <Hyperlink NavigateUri="https://ollama.com/download"
                                                    RequestNavigate="ExternalLink_RequestNavigate"
                                                    ToolTip="Open download page"
-                                                   Foreground="{StaticResource AccentBrush}">Ollama</Hyperlink>
+                                                   Foreground="{DynamicResource AccentBrush}">Ollama</Hyperlink>
                                         <Run Text=", or run " />
                                         <Hyperlink Tag="irm https://ollama.com/install.ps1 | iex"
                                                    Click="CopyCommand_Click"
                                                    ToolTip="Click to copy"
-                                                   Foreground="{StaticResource AccentBrush}"
-                                                   FontFamily="Consolas" Background="#242424"
+                                                   Foreground="{DynamicResource AccentBrush}"
+                                                   FontFamily="Consolas" Background="{DynamicResource CardHoverBrush}"
                                                    FontSize="11.5">irm https://ollama.com/install.ps1 | iex</Hyperlink>
                                     </TextBlock>
                                 </Grid>
                                 <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="2" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="2" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Run " />
                                         <Hyperlink Tag="ollama pull llama3.1"
                                                    Click="CopyCommand_Click"
                                                    ToolTip="Click to copy"
-                                                   Foreground="{StaticResource AccentBrush}"
-                                                   FontFamily="Consolas" Background="#242424"
+                                                   Foreground="{DynamicResource AccentBrush}"
+                                                   FontFamily="Consolas" Background="{DynamicResource CardHoverBrush}"
                                                    FontSize="12">ollama pull llama3.1</Hyperlink>
                                     </TextBlock>
                                 </Grid>
                                 <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="#4B3F72" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="3" Foreground="White" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
+                                        <TextBlock Text="3" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
                                         <Run Text="Re-check" FontWeight="SemiBold" />
@@ -1091,8 +1096,8 @@
                 Margin="0,0,322,0"
                 HorizontalAlignment="Right"
                 Visibility="Collapsed"
-                Background="{StaticResource SidebarBrush}"
-                BorderBrush="{StaticResource BorderBrush}"
+                Background="{DynamicResource SidebarBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1,0,0,0" />
 
         <!-- Full-window server log (toggled by the Expand button / Esc) -->
@@ -1100,7 +1105,7 @@
                 Grid.RowSpan="4"
                 Visibility="Collapsed"
                 Panel.ZIndex="20"
-                Background="{StaticResource BgBrush}">
+                Background="{DynamicResource BgBrush}">
             <Grid Margin="20,16">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
@@ -1118,8 +1123,8 @@
                 </Grid>
                 <Border Grid.Row="1"
                         Margin="0,12,0,0"
-                        Background="#0C0C0C"
-                        BorderBrush="{StaticResource BorderBrush}"
+                        Background="{DynamicResource LogBackgroundBrush}"
+                        BorderBrush="{DynamicResource BorderBrush}"
                         BorderThickness="1"
                         CornerRadius="10"
                         Padding="10">
@@ -1127,7 +1132,7 @@
                              Style="{StaticResource MultilineTextBox}"
                              Background="Transparent"
                              BorderThickness="0"
-                             Foreground="#D9D9D9"
+                             Foreground="{DynamicResource LogTextBrush}"
                              FontFamily="Consolas"
                              FontSize="12"
                              IsReadOnly="True"

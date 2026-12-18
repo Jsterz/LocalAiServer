@@ -28,21 +28,21 @@ public sealed class MessageTextConverter : IValueConverter
         @"|\b(?<www>www\.[^\s<>]+)",
         RegexOptions.Compiled);
 
-    private static readonly Brush LinkBrush = Frozen(new SolidColorBrush(Color.FromRgb(0xFF, 0xFF, 0xFF)));
-
-    // Alternating paragraph colors (TextBrush white / LabelBrush gray from App.xaml):
-    // each successive response paragraph flips shade instead of being set off by a blank line.
-    private static readonly Brush[] ParagraphBrushes =
-    [
-        Frozen(new SolidColorBrush(Color.FromRgb(0xFF, 0xFF, 0xFF))),
-        Frozen(new SolidColorBrush(Color.FromRgb(0x9E, 0x9E, 0x9E)))
-    ];
-
-    private static T Frozen<T>(T brush) where T : Freezable
+    // Alternating paragraph colors: each successive response paragraph flips shade
+    // instead of being set off by a blank line. The brushes are looked up from the
+    // active theme resources on every build so switching themes recolours chat text.
+    private static Brush ThemeBrush(string key, Color fallback)
     {
-        brush.Freeze();
-        return brush;
+        if (Application.Current?.TryFindResource(key) is Brush brush) return brush;
+        var solid = new SolidColorBrush(fallback);
+        solid.Freeze();
+        return solid;
     }
+
+    private static Brush ParagraphBrush(int paragraphIndex) =>
+        paragraphIndex % 2 == 0
+            ? ThemeBrush("TextBrush", Color.FromRgb(0xFF, 0xFF, 0xFF))
+            : ThemeBrush("LabelBrush", Color.FromRgb(0x9E, 0x9E, 0x9E));
 
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
         BuildInlines(value as string ?? "");
@@ -67,7 +67,7 @@ public sealed class MessageTextConverter : IValueConverter
                 var paragraph = rawParagraph.Trim('\n');
                 if (string.IsNullOrWhiteSpace(paragraph)) continue;
                 if (emitted > 0) inlines.Add(new LineBreak());
-                AppendLinked(inlines, paragraph, ParagraphBrushes[emitted % ParagraphBrushes.Length]);
+                AppendLinked(inlines, paragraph, ParagraphBrush(emitted));
                 emitted++;
             }
         }
@@ -75,7 +75,7 @@ public sealed class MessageTextConverter : IValueConverter
         {
             // Never let rendering fail a chat bubble: fall back to the raw text.
             inlines.Clear();
-            AppendPlain(inlines, text.Replace("\r\n", "\n").Replace('\r', '\n'), ParagraphBrushes[0]);
+            AppendPlain(inlines, text.Replace("\r\n", "\n").Replace('\r', '\n'), ParagraphBrush(0));
         }
 
         return span;
@@ -116,7 +116,7 @@ public sealed class MessageTextConverter : IValueConverter
                 var link = new Hyperlink(new Run(label))
                 {
                     NavigateUri = new Uri(url),
-                    Foreground = LinkBrush
+                    Foreground = ThemeBrush("LinkBrush", Color.FromRgb(0xFF, 0xFF, 0xFF))
                 };
                 inlines.Add(link);
             }

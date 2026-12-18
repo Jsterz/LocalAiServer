@@ -256,6 +256,13 @@ public sealed class SettingsService
 
         changed |= NormalizeQuickChatHotkey(settings);
 
+        var normalizedTheme = ThemeCatalog.Normalize(settings.Theme);
+        if (!string.Equals(settings.Theme, normalizedTheme, StringComparison.Ordinal))
+        {
+            settings.Theme = normalizedTheme;
+            changed = true;
+        }
+
         // The port is auto-detected (no editable UI field): always the selected engine's
         // default. A running Ollama server's actual port is picked up at Start via adoption.
         var defaultPort = EngineCatalog.Get(settings.EngineKindValue).DefaultPort;

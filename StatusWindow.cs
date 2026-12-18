@@ -45,6 +45,8 @@ public sealed class StatusWindow : Window
         Topmost = false;
         Background = ResBrush("BgBrush", "#0A0A0A");
         Foreground = ResBrush("TextBrush", "#FFFFFF");
+        SetResourceReference(BackgroundProperty, "BgBrush");
+        SetResourceReference(ForegroundProperty, "TextBrush");
         FontFamily = new FontFamily("Segoe UI");
         try { Icon = new BitmapImage(new Uri("pack://application:,,,/app.ico")); }
         catch { /* default icon is fine */ }
@@ -59,8 +61,10 @@ public sealed class StatusWindow : Window
             IsReadOnly = true,
             TextWrapping = TextWrapping.Wrap,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalContentAlignment = VerticalAlignment.Top
         };
+        _logBox.SetResourceReference(Control.ForegroundProperty, "LogTextBrush");
 
         var root = new Grid { Margin = new Thickness(14) };
         _statusRow = new RowDefinition { Height = GridLength.Auto };
@@ -96,6 +100,7 @@ public sealed class StatusWindow : Window
             Foreground = ResBrush("TextBrush", "#FFFFFF"),
             ToolTip = "Keep this window above all others. Untick it while an agent task operates other apps."
         };
+        topmostCheck.SetResourceReference(Control.ForegroundProperty, "TextBrush");
         topmostCheck.Checked += (_, _) => Topmost = true;
         topmostCheck.Unchecked += (_, _) => Topmost = false;
         headerButtons.Children.Add(topmostCheck);
@@ -127,6 +132,7 @@ public sealed class StatusWindow : Window
             Foreground = ResBrush("MutedBrush", "#D2D2D2")
         };
         if (ResStyle("SectionLabel") is { } logStyle) logLabel.Style = logStyle;
+        logLabel.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
         logHeader.Children.Add(logLabel);
 
         var logButtons = new StackPanel
@@ -160,6 +166,8 @@ public sealed class StatusWindow : Window
             Padding = new Thickness(10),
             Child = _logBox
         };
+        logBorder.SetResourceReference(Border.BackgroundProperty, "LogBackgroundBrush");
+        logBorder.SetResourceReference(Border.BorderBrushProperty, "BorderBrush");
         Grid.SetRow(logBorder, 3);
         root.Children.Add(logBorder);
 
@@ -176,7 +184,7 @@ public sealed class StatusWindow : Window
             UpdateStatusRowCap(root, header, logHeader);
         }
 
-        SourceInitialized += (_, _) => WindowTheme.EnableDarkTitleBar(this);
+        SourceInitialized += (_, _) => WindowTheme.ApplyTitleBar(this);
         PreviewKeyDown += (_, e) =>
         {
             if (e.Key == Key.Escape)

@@ -6,8 +6,8 @@
              xmlns:local="clr-namespace:LocalAiServer"
              mc:Ignorable="d"
              d:DesignHeight="600" d:DesignWidth="420"
-             Background="{StaticResource BgBrush}"
-             Foreground="{StaticResource TextBrush}"
+             Background="{DynamicResource BgBrush}"
+             Foreground="{DynamicResource TextBrush}"
              FontFamily="Segoe UI">
 
     <UserControl.Resources>
@@ -39,7 +39,7 @@
         <!-- Chat header (hidden in the quick-chat popup via ShowHeader) -->
         <Border x:Name="HeaderBorder"
                 Grid.Row="0"
-                BorderBrush="{StaticResource BorderBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="0,0,0,1"
                 Padding="24,14">
             <Grid>
@@ -48,7 +48,7 @@
                     <TextBlock x:Name="ChatSubtitle"
                                Text="Begin service to start chatting."
                                FontSize="11"
-                               Foreground="{StaticResource MutedBrush}"
+                               Foreground="{DynamicResource MutedBrush}"
                                TextTrimming="CharacterEllipsis"
                                Margin="0,2,0,0" />
                 </StackPanel>
@@ -109,7 +109,7 @@
                                         MinWidth="112"
                                         CornerRadius="12"
                                         Padding="14,10"
-                                        Background="{StaticResource CardBrush}"
+                                        Background="{DynamicResource CardBrush}"
                                         HorizontalAlignment="Left"
                                         BorderThickness="1"
                                         BorderBrush="Transparent">
@@ -123,7 +123,7 @@
                                         <TextBlock Text="{Binding Header}"
                                                    FontSize="10.5"
                                                    FontWeight="SemiBold"
-                                                   Foreground="#B5B5B5"
+                                                   Foreground="{DynamicResource ChatHeaderBrush}"
                                                    TextTrimming="CharacterEllipsis"
                                                    Margin="0,0,0,4" />
 
@@ -131,7 +131,7 @@
                                         <TextBlock Text="{Binding Activity}"
                                                    Visibility="{Binding HasActivity, Converter={StaticResource BoolVis}}"
                                                    FontSize="11.5"
-                                                   Foreground="{StaticResource MutedBrush}"
+                                                   Foreground="{DynamicResource MutedBrush}"
                                                    TextWrapping="Wrap"
                                                    Margin="0,0,0,8" />
 
@@ -139,7 +139,7 @@
                                         <TextBlock Text="{Binding Status}"
                                                    Visibility="{Binding HasStatus, Converter={StaticResource BoolVis}}"
                                                    FontSize="11.5"
-                                                   Foreground="{StaticResource MutedBrush}"
+                                                   Foreground="{DynamicResource MutedBrush}"
                                                    TextWrapping="Wrap"
                                                    Margin="0,0,0,8" />
 
@@ -153,17 +153,17 @@
                                                     AutomationProperties.Name="Thinking">
                                             <TextBlock Text="Thinking"
                                                        FontSize="12.5"
-                                                       Foreground="{StaticResource MutedBrush}"
+                                                       Foreground="{DynamicResource MutedBrush}"
                                                        VerticalAlignment="Center" />
                                             <Ellipse x:Name="ThinkingDot1" Width="5" Height="5" Margin="5,0,0,0"
                                                      VerticalAlignment="Center"
-                                                     Fill="{StaticResource MutedBrush}" />
+                                                     Fill="{DynamicResource MutedBrush}" />
                                             <Ellipse x:Name="ThinkingDot2" Width="5" Height="5" Margin="3,0,0,0"
                                                      VerticalAlignment="Center"
-                                                     Fill="{StaticResource MutedBrush}" />
+                                                     Fill="{DynamicResource MutedBrush}" />
                                             <Ellipse x:Name="ThinkingDot3" Width="5" Height="5" Margin="3,0,0,0"
                                                      VerticalAlignment="Center"
-                                                     Fill="{StaticResource MutedBrush}" />
+                                                     Fill="{DynamicResource MutedBrush}" />
                                         </StackPanel>
 
                                         <ItemsControl ItemsSource="{Binding Images}">
@@ -177,7 +177,7 @@
                                                     <Border Margin="0,0,6,6"
                                                             CornerRadius="6"
                                                             ClipToBounds="True"
-                                                            Background="#131313"
+                                                            Background="{DynamicResource ImageThumbnailBrush}"
                                                             Cursor="Hand"
                                                             ToolTip="Click to expand · Right-click to copy"
                                                             MouseLeftButtonDown="BubbleImage_Click">
@@ -217,19 +217,19 @@
                                                    ContextMenu="{StaticResource MessageContextMenu}"
                                                    Hyperlink.RequestNavigate="MessageLink_RequestNavigate"
                                                    FontSize="13.5"
-                                                   Foreground="{StaticResource TextBrush}" />
+                                                   Foreground="{DynamicResource TextBrush}" />
                                     </StackPanel>
                                 </Border>
                             </Grid>
                             <DataTemplate.Triggers>
                                 <DataTrigger Binding="{Binding IsUser}" Value="True">
                                     <Setter TargetName="Bubble" Property="HorizontalAlignment" Value="Right" />
-                                    <Setter TargetName="Bubble" Property="Background" Value="{StaticResource UserBubbleBrush}" />
-                                    <Setter TargetName="Bubble" Property="BorderBrush" Value="{StaticResource UserBubbleBrush}" />
+                                    <Setter TargetName="Bubble" Property="Background" Value="{DynamicResource UserBubbleBrush}" />
+                                    <Setter TargetName="Bubble" Property="BorderBrush" Value="{DynamicResource UserBubbleBrush}" />
                                 </DataTrigger>
                                 <DataTrigger Binding="{Binding IsError}" Value="True">
-                                    <Setter TargetName="Bubble" Property="Background" Value="{StaticResource ErrorBubbleBrush}" />
-                                    <Setter TargetName="Bubble" Property="BorderBrush" Value="#6E2A30" />
+                                    <Setter TargetName="Bubble" Property="Background" Value="{DynamicResource ErrorBubbleBrush}" />
+                                    <Setter TargetName="Bubble" Property="BorderBrush" Value="{DynamicResource ErrorBorderBrush}" />
                                 </DataTrigger>
                                 <DataTrigger Binding="{Binding ShowThinking}" Value="True">
                                     <Setter TargetName="MessageTextBlock" Property="Visibility" Value="Collapsed" />
@@ -254,7 +254,7 @@
                        MaxWidth="380"
                        FontSize="12.5"
                        LineHeight="20"
-                       Foreground="{StaticResource MutedBrush}"
+                       Foreground="{DynamicResource MutedBrush}"
                        IsHitTestVisible="False"
                        Text="Send a message to start chatting." />
 
@@ -268,7 +268,7 @@
                        MaxWidth="380"
                        FontSize="13"
                        LineHeight="20"
-                       Foreground="{StaticResource MutedBrush}"
+                       Foreground="{DynamicResource MutedBrush}"
                        IsHitTestVisible="False"
                        Visibility="Collapsed"
                        Text="Begin service to start chatting." />
@@ -277,7 +277,7 @@
         <!-- Composer -->
         <Border x:Name="ComposerBorder"
                 Grid.Row="2"
-                BorderBrush="{StaticResource BorderBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="0,1,0,0"
                 Padding="20,12">
             <StackPanel>
@@ -300,7 +300,7 @@
                                 </Grid.ContextMenu>
                                 <Border CornerRadius="8"
                                         ClipToBounds="True"
-                                        Background="{StaticResource CardBrush}">
+                                        Background="{DynamicResource CardBrush}">
                                     <Image Source="{Binding Thumbnail}"
                                            Stretch="UniformToFill"
                                            RenderOptions.BitmapScalingMode="HighQuality" />
@@ -342,7 +342,7 @@
                 <TextBlock x:Name="MediaHint"
                            Visibility="Collapsed"
                            FontSize="11"
-                           Foreground="{StaticResource MutedBrush}"
+                           Foreground="{DynamicResource MutedBrush}"
                            TextWrapping="Wrap"
                            Margin="0,0,6,0"
                            IsHitTestVisible="False" />
@@ -366,7 +366,7 @@
                                  TextChanged="InputBox_TextChanged" />
                         <TextBlock x:Name="InputPlaceholder"
                                    Text="Message… (Enter to send, Shift+Enter for a new line)"
-                                   Foreground="{StaticResource LabelBrush}"
+                                   Foreground="{DynamicResource LabelBrush}"
                                    Margin="9,0,9,0"
                                    VerticalAlignment="Center"
                                    TextTrimming="CharacterEllipsis"

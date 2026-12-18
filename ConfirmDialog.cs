@@ -28,7 +28,7 @@ public partial class ConfirmDialog : Window
         TitleText.Text = title;
         DetailText.Text = detail;
         EverythingButton.Visibility = showEverything ? Visibility.Visible : Visibility.Collapsed;
-        SourceInitialized += (_, _) => WindowTheme.EnableDarkTitleBar(this);
+        SourceInitialized += (_, _) => WindowTheme.ApplyTitleBar(this);
     }
 
     public static ConfirmResult Ask(Window owner, string title, string detail, bool showEverything = false)

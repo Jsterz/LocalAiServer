@@ -90,18 +90,6 @@ public partial class MainWindow : Window
     private static readonly Regex LogTimestampRegex = new(@"^\d+(\.\d+){3}\s+[IEW]\s+", RegexOptions.Compiled);
     private static readonly Regex SplitPartRegex = new(@"-(\d{5})-of-\d{5}\.gguf$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private static readonly Brush DarkTextBrush = new SolidColorBrush(Color.FromRgb(0x11, 0x11, 0x11));
-
-    // Menu tab colours: neutral for Settings, blue for Status, purple for About (the
-    // About install cards use the same purple for their step numbers).
-    private static readonly Brush TabInactiveBrush = new SolidColorBrush(Color.FromRgb(0x1F, 0x1F, 0x1F));
-    private static readonly Brush TabSettingsBrush = new SolidColorBrush(Color.FromRgb(0x2F, 0x2F, 0x33));
-    private static readonly Brush TabSettingsBorderBrush = new SolidColorBrush(Color.FromRgb(0x5A, 0x5A, 0x62));
-    private static readonly Brush TabStatusBrush = new SolidColorBrush(Color.FromRgb(0x1B, 0x2A, 0x38));
-    private static readonly Brush TabStatusBorderBrush = new SolidColorBrush(Color.FromRgb(0x2F, 0x5F, 0x8F));
-    private static readonly Brush TabAboutBrush = new SolidColorBrush(Color.FromRgb(0x2B, 0x24, 0x3F));
-    private static readonly Brush TabAboutBorderBrush = new SolidColorBrush(Color.FromRgb(0x4B, 0x3F, 0x72));
-
     private enum MenuPage { None, Settings, Status, About }
 
     private MenuPage _activeMenuPage = MenuPage.None;
@@ -209,7 +197,7 @@ public partial class MainWindow : Window
 
         SourceInitialized += (_, _) =>
         {
-            WindowTheme.EnableDarkTitleBar(this);
+            WindowTheme.ApplyTitleBar(this);
             _hotkey = new GlobalHotkeyService(new WindowInteropHelper(this).Handle, ToggleQuickChat);
             var gesture = _settingsService.Settings.QuickChatHotkey;
             if (!_hotkey.TryApply(gesture, out var error))
@@ -219,11 +207,13 @@ public partial class MainWindow : Window
         };
         Closed += (_, _) =>
         {
+            ThemeManager.ThemeChanged -= ThemeManager_ThemeChanged;
             _logTimer.Stop();
             _statusWindow?.ForceClose();
             _hotkey?.Dispose();
             _webChat.Dispose();
         };
+        ThemeManager.ThemeChanged += ThemeManager_ThemeChanged;
 
         // Clicking the chat area closes the menu panel (the ChatView moved out
         // of this window, so subscribe to its bubbled event here).
@@ -524,7 +514,7 @@ public partial class MainWindow : Window
     {
         var open = MenuPanel.Visibility == Visibility.Visible;
         MenuBtn.Background = (Brush)FindResource(open ? "AccentBrush" : "CardHoverBrush");
-        MenuBtn.Foreground = open ? DarkTextBrush : (Brush)FindResource("TextBrush");
+        MenuBtn.Foreground = (Brush)FindResource(open ? "AccentForegroundBrush" : "TextBrush");
         MenuBtn.FontWeight = open ? FontWeights.SemiBold : FontWeights.Normal;
         MenuBtn.RenderTransform = null;
     }
@@ -533,18 +523,35 @@ public partial class MainWindow : Window
     private void UpdateMenuTabStates()
     {
         ApplyMenuTabState(SettingsTab, _activeMenuPage == MenuPage.Settings,
-            TabSettingsBrush, TabSettingsBorderBrush);
+            "TabSettingsBrush", "TabSettingsBorderBrush");
         ApplyMenuTabState(StatusTab, _activeMenuPage == MenuPage.Status,
-            TabStatusBrush, TabStatusBorderBrush);
+            "TabStatusBrush", "TabStatusBorderBrush");
         ApplyMenuTabState(AboutTab, _activeMenuPage == MenuPage.About,
-            TabAboutBrush, TabAboutBorderBrush);
+            "TabAboutBrush", "TabAboutBorderBrush");
     }
 
-    private void ApplyMenuTabState(Button tab, bool active, Brush activeBackground, Brush activeBorder)
+    private void ApplyMenuTabState(Button tab, bool active, string activeBackgroundKey, string activeBorderKey)
     {
-        tab.Background = active ? activeBackground : TabInactiveBrush;
-        tab.BorderBrush = active ? activeBorder : Brushes.Transparent;
+        tab.Background = (Brush)FindResource(active ? activeBackgroundKey : "TabInactiveBrush");
+        tab.BorderBrush = active ? (Brush)FindResource(activeBorderKey) : Brushes.Transparent;
         tab.Foreground = (Brush)FindResource(active ? "TextBrush" : "LabelBrush");
+    }
+
+    /// <summary>Re-applies code-set theme colours and rebuilds dynamic status content after a theme switch.</summary>
+    private void ThemeManager_ThemeChanged()
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(new Action(ThemeManager_ThemeChanged));
+            return;
+        }
+
+        UpdateMenuButtonState();
+        UpdateMenuTabStates();
+        UpdateServerUi();
+        UpdateRecommendationLabels();
+        _statusView?.Refresh();
+        _statusPopupView?.Refresh();
     }
 
     private void MenuSettings_Click(object sender, RoutedEventArgs e)
@@ -2033,6 +2040,15 @@ public partial class MainWindow : Window
         _currentHotkey = settings.QuickChatHotkey ?? "";
         UpdateHotkeyButtonText();
 
+        if (ThemeCombo.Items.Count == 0)
+        {
+            foreach (var themeName in ThemeCatalog.ThemeNames) ThemeCombo.Items.Add(themeName);
+        }
+        var themeIndex = ThemeCatalog.ThemeNames
+            .ToList()
+            .FindIndex(name => string.Equals(name, ThemeCatalog.Normalize(settings.Theme), StringComparison.OrdinalIgnoreCase));
+        ThemeCombo.SelectedIndex = themeIndex >= 0 ? themeIndex : 0;
+
         // --- AI source / remote profile ---
         if (AiSourceCombo.Items.Count == 0)
         {
@@ -2064,6 +2080,7 @@ public partial class MainWindow : Window
             : "Press Refresh for models, or type one.";
 
         _loadingSettings = false;
+        ThemeManager.Apply(settings.Theme);
         UpdateAiSourceUi();
         UpdateRecommendationLabels();
     }
@@ -2179,13 +2196,14 @@ public partial class MainWindow : Window
 
         if (string.IsNullOrWhiteSpace(gesture))
         {
-            panel.Children.Add(new TextBlock
+            var notSet = new TextBlock
             {
                 Text = "Not set",
                 FontSize = 12,
-                Foreground = (Brush)FindResource("MutedBrush"),
                 VerticalAlignment = VerticalAlignment.Center
-            });
+            };
+            notSet.SetResourceReference(TextBlock.ForegroundProperty, "MutedBrush");
+            panel.Children.Add(notSet);
             return panel;
         }
 
@@ -2194,10 +2212,8 @@ public partial class MainWindow : Window
             var text = raw.Trim();
             if (text.Length == 0) continue;
 
-            panel.Children.Add(new Border
+            var keycap = new Border
             {
-                Background = new SolidColorBrush(Color.FromRgb(0x33, 0x33, 0x33)),
-                BorderBrush = new SolidColorBrush(Color.FromRgb(0x46, 0x46, 0x46)),
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(9, 3, 9, 3),
@@ -2206,10 +2222,13 @@ public partial class MainWindow : Window
                 {
                     Text = text,
                     FontSize = 11.5,
-                    Foreground = (Brush)FindResource("TextBrush"),
                     VerticalAlignment = VerticalAlignment.Center
                 }
-            });
+            };
+            keycap.SetResourceReference(Border.BackgroundProperty, "ComboHoverBrush");
+            keycap.SetResourceReference(Border.BorderBrushProperty, "InputBorderBrush");
+            ((TextBlock)keycap.Child).SetResourceReference(TextBlock.ForegroundProperty, "TextBrush");
+            panel.Children.Add(keycap);
         }
 
         return panel;
@@ -2229,6 +2248,21 @@ public partial class MainWindow : Window
     {
         _capturingHotkey = false;
         ApplyQuickChatHotkey("");
+    }
+
+    private void ThemeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        if (ThemeCombo.SelectedItem is not string selected) return;
+
+        var themeName = ThemeCatalog.Normalize(selected);
+        var settings = _settingsService.Settings;
+        if (string.Equals(settings.Theme, themeName, StringComparison.OrdinalIgnoreCase)) return;
+
+        settings.Theme = themeName;
+        _settingsService.Save();
+        ThemeManager.Apply(themeName);
+        AppendLog($"[app] Theme: {themeName}");
     }
 
     /// <summary>
@@ -2846,7 +2880,7 @@ public partial class MainWindow : Window
                 "Reset every setting in this panel to its default?\n\n" +
                 "Approve (Enter) resets settings only: the engine, models folder, the auto-detected port for the engine, context, temperature, max tokens, " +
                 "the AI source (back to Local engine; the remote API key/model are cleared), " +
-                "system prompt, behavior checkboxes and the quick chat hotkey (Ctrl+Shift+`). " +
+                "system prompt, behavior checkboxes, theme and the quick chat hotkey (Ctrl+Shift+`). " +
                 "It does NOT touch Windows permissions (no startup entry or firewall change and no admin prompt).\n\n" +
                 "Everything (mouse only) also clears the permissions Windows has given this app: the Windows startup entry and every " +
                 "Windows Firewall rule for LocalAiServer (an admin prompt will appear for the firewall part). " +
@@ -2913,6 +2947,7 @@ public partial class MainWindow : Window
         settings.AllowBrowserPcRead = defaults.AllowBrowserPcRead;
         settings.WebChatPort = defaults.WebChatPort;
         settings.QuickChatHotkey = defaults.QuickChatHotkey;
+        settings.Theme = defaults.Theme;
         settings.AiSource = defaults.AiSource;
         settings.RemoteProvider = defaults.RemoteProvider;
         settings.RemoteBaseUrl = defaults.RemoteBaseUrl;

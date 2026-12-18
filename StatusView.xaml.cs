@@ -311,17 +311,17 @@ public partial class StatusView : UserControl
         var settings = _settingsProvider();
         if (settings.IsRemoteMode)
         {
-            SetPill(EngineStatePill, EngineStatePillText, "Remote", "#14351F", "#3DD68C");
+            SetPill(EngineStatePill, EngineStatePillText, "Remote", "SuccessPillBrush", "#14351F", "SuccessBrush", "#3DD68C");
             return;
         }
-        var (label, bg, fg) = _server.State switch
+        var (label, bgKey, bgFallback, fgKey, fgFallback) = _server.State switch
         {
-            ServerState.Running => ("Running", "#14351F", "#3DD68C"),
-            ServerState.Starting => ("Starting", "#3A2E12", "#F5A623"),
-            ServerState.Failed => ("Error", "#3A1F24", "#E5484D"),
-            _ => ("Stopped", "#3A1F24", "#E5484D")
+            ServerState.Running => ("Running", "SuccessPillBrush", "#14351F", "SuccessBrush", "#3DD68C"),
+            ServerState.Starting => ("Starting", "WarningPillBrush", "#3A2E12", "WarningBrush", "#F5A623"),
+            ServerState.Failed => ("Error", "ErrorPillBrush", "#3A1F24", "DangerBrush", "#E5484D"),
+            _ => ("Stopped", "ErrorPillBrush", "#3A1F24", "DangerBrush", "#E5484D")
         };
-        SetPill(EngineStatePill, EngineStatePillText, label, bg, fg);
+        SetPill(EngineStatePill, EngineStatePillText, label, bgKey, bgFallback, fgKey, fgFallback);
     }
 
     private void SetNetworkPill()
@@ -329,19 +329,20 @@ public partial class StatusView : UserControl
         var online = _settingsProvider().OnlineMode;
         if (online)
         {
-            SetPill(NetworkOnlinePill, NetworkOnlinePillText, "Online Mode: ON", "#14351F", "#3DD68C");
+            SetPill(NetworkOnlinePill, NetworkOnlinePillText, "Online Mode: ON", "SuccessPillBrush", "#14351F", "SuccessBrush", "#3DD68C");
         }
         else
         {
-            SetPill(NetworkOnlinePill, NetworkOnlinePillText, "Online Mode: OFF", "#2B2B2B", "#D2D2D2");
+            SetPill(NetworkOnlinePill, NetworkOnlinePillText, "Online Mode: OFF", "NeutralPillBrush", "#2B2B2B", "MutedBrush", "#D2D2D2");
         }
     }
 
-    private static void SetPill(Border pill, TextBlock text, string label, string bgHex, string fgHex)
+    private void SetPill(Border pill, TextBlock text, string label,
+        string bgKey, string bgFallback, string fgKey, string fgFallback)
     {
-        pill.Background = FrozenBrush(bgHex);
+        pill.Background = ResBrush(bgKey, bgFallback);
         text.Text = label;
-        text.Foreground = FrozenBrush(fgHex);
+        text.Foreground = ResBrush(fgKey, fgFallback);
     }
 
     // ---------------------------------------------------------------------
@@ -490,7 +491,7 @@ public partial class StatusView : UserControl
         if (_heapBytes > 0 && _totalAvailableBytes > 0)
         {
             var barWidth = AppLeftPanel.ActualWidth > 60 ? AppLeftPanel.ActualWidth : 200;
-            var bar = BarCanvas(_heapBytes / (double)_totalAvailableBytes, "#EDEDED", barWidth, height: 7);
+            var bar = BarCanvas(_heapBytes / (double)_totalAvailableBytes, "MeterBrush", "#EDEDED", barWidth, height: 7);
             bar.Margin = new Thickness(20, 6, 0, 0);
             gcHeap.Children.Add(bar);
         }
@@ -733,7 +734,7 @@ public partial class StatusView : UserControl
         WebActiveRepliesValue.Text = AppStatusService.WebActiveGenerations.ToString();
 
         WebStatusDot.Fill = sessions.Count > 0
-            ? FrozenBrush("#3DD68C")
+            ? ResBrush("SuccessBrush", "#3DD68C")
             : ResBrush("LabelBrush", "#9E9E9E");
         WebStatusLineText.Text = sessions.Count == 0
             ? "No browser clients connected yet."
@@ -875,7 +876,7 @@ public partial class StatusView : UserControl
         {
             // Minus the bar's 20px left margin so the track stays inside the column/card.
             var barWidth = panel.ActualWidth > 80 ? panel.ActualWidth - 20 : 180;
-            var bar = BarCanvas(barFraction, "#EDEDED", barWidth, height: 7);
+            var bar = BarCanvas(barFraction, "MeterBrush", "#EDEDED", barWidth, height: 7);
             bar.Margin = new Thickness(20, 6, 0, 0);
             pair.Children.Add(bar);
         }
@@ -915,10 +916,11 @@ public partial class StatusView : UserControl
             content.Children.Add(text);
             if (maxSessionChars > 0)
             {
-                var bar = BarCanvas(
-                    session.CharsStreamed / (double)maxSessionChars,
-                    session.IsGenerating ? "#3DD68C" : "#EDEDED",
-                    SessionBarWidth(), height: 6);
+                var bar = session.IsGenerating
+                    ? BarCanvas(session.CharsStreamed / (double)maxSessionChars,
+                        "SuccessBrush", "#3DD68C", SessionBarWidth(), height: 6)
+                    : BarCanvas(session.CharsStreamed / (double)maxSessionChars,
+                        "MeterBrush", "#EDEDED", SessionBarWidth(), height: 6);
                 bar.Margin = new Thickness(0, 6, 0, 0);
                 content.Children.Add(bar);
             }
@@ -950,7 +952,7 @@ public partial class StatusView : UserControl
                     "Last request",
                     latency >= 1000 ? $"{latency / 1000.0:0.#} s" : $"{latency:N0} ms",
                     Math.Min(1, latency / 30000.0),
-                    "#EDEDED"));
+                    "MeterBrush", "#EDEDED"));
             }
 
             var maxTokens = Math.Max(AppStatusService.TotalPromptTokens, AppStatusService.TotalCompletionTokens);
@@ -960,12 +962,12 @@ public partial class StatusView : UserControl
                     "Prompt tokens",
                     AppStatusService.TotalPromptTokens.ToString("N0"),
                     AppStatusService.TotalPromptTokens / (double)maxTokens,
-                    "#EDEDED"));
+                    "MeterBrush", "#EDEDED"));
                 EngineMetersPanel.Children.Add(FullWidthMeter(
                     "Completion tokens",
                     AppStatusService.TotalCompletionTokens.ToString("N0"),
                     AppStatusService.TotalCompletionTokens / (double)maxTokens,
-                    "#3DD68C"));
+                    "SuccessBrush", "#3DD68C"));
             }
             return;
         }
@@ -1028,12 +1030,12 @@ public partial class StatusView : UserControl
                 "GPU VRAM",
                 $"{_gpuUsedMiB / 1024:0.#} / {_gpuTotalMiB / 1024:0.#} GB",
                 _gpuUsedMiB / _gpuTotalMiB,
-                "#EDEDED"));
+                "MeterBrush", "#EDEDED"));
             EngineMetersPanel.Children.Add(FullWidthMeter(
                 "GPU Load",
                 $"{_gpuUtilPercent:0}%",
                 _gpuUtilPercent / 100.0,
-                "#EDEDED"));
+                "MeterBrush", "#EDEDED"));
         }
 
         if (_server.State == ServerState.Starting && _server.LoadPercent is { } loadPercent)
@@ -1042,7 +1044,7 @@ public partial class StatusView : UserControl
                 "Model loading",
                 $"{loadPercent}%",
                 loadPercent / 100.0,
-                "#F5A623"));
+                "WarningBrush", "#F5A623"));
         }
 
         // Engine state row: label left, coloured dot + state right.
@@ -1068,18 +1070,18 @@ public partial class StatusView : UserControl
         Grid.SetColumn(engineLabel, 0);
         engineRow.Children.Add(engineLabel);
 
-        var stateColor = _server.State switch
+        var (stateKey, stateFallback) = _server.State switch
         {
-            ServerState.Running => "#3DD68C",
-            ServerState.Starting => "#F5A623",
-            _ => "#E5484D"
+            ServerState.Running => ("SuccessBrush", "#3DD68C"),
+            ServerState.Starting => ("WarningBrush", "#F5A623"),
+            _ => ("DangerBrush", "#E5484D")
         };
         var stateCell = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         stateCell.Children.Add(new Ellipse
         {
             Width = 8,
             Height = 8,
-            Fill = FrozenBrush(stateColor),
+            Fill = ResBrush(stateKey, stateFallback),
             VerticalAlignment = VerticalAlignment.Center
         });
         stateCell.Children.Add(new TextBlock
@@ -1097,7 +1099,7 @@ public partial class StatusView : UserControl
     }
 
     /// <summary>Label left, value right on one line, with the bar filling the row below.</summary>
-    private FrameworkElement FullWidthMeter(string label, string value, double fraction, string colorHex)
+    private FrameworkElement FullWidthMeter(string label, string value, double fraction, string colorKey, string colorFallback)
     {
         var container = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
 
@@ -1126,13 +1128,13 @@ public partial class StatusView : UserControl
         container.Children.Add(header);
 
         var width = EngineMetersPanel.ActualWidth > 60 ? EngineMetersPanel.ActualWidth : 460;
-        var bar = BarCanvas(fraction, colorHex, width, height: 8);
+        var bar = BarCanvas(fraction, colorKey, colorFallback, width, height: 8);
         bar.Margin = new Thickness(0, 6, 0, 0);
         container.Children.Add(bar);
         return container;
     }
 
-    private Canvas BarCanvas(double fraction, string colorHex, double width, double height)
+    private Canvas BarCanvas(double fraction, string colorKey, string colorFallback, double width, double height)
     {
         var clamped = Math.Clamp(fraction, 0, 1);
         var canvas = new Canvas { Height = height };
@@ -1143,7 +1145,7 @@ public partial class StatusView : UserControl
             RadiusX = height / 2,
             RadiusY = height / 2,
             // Visible against the card surface (the hover brush matches it).
-            Fill = FrozenBrush("#444444")
+            Fill = ResBrush("MeterTrackBrush", "#444444")
         };
         canvas.Children.Add(track);
         if (clamped > 0)
@@ -1154,7 +1156,7 @@ public partial class StatusView : UserControl
                 Height = height,
                 RadiusX = height / 2,
                 RadiusY = height / 2,
-                Fill = FrozenBrush(colorHex)
+                Fill = ResBrush(colorKey, colorFallback)
             });
         }
         return canvas;
@@ -1228,17 +1230,19 @@ public partial class StatusView : UserControl
             points.Add(new Point(x, y));
         }
 
+        var successBrush = ResBrush("SuccessBrush", "#3DD68C");
         var line = new Polyline
         {
             Points = points,
-            Stroke = FrozenBrush("#3DD68C"),
+            Stroke = successBrush,
             StrokeThickness = 2,
             StrokeLineJoin = PenLineJoin.Round
         };
         var fillPoints = new PointCollection(points);
         fillPoints.Add(new Point(points[^1].X, chartHeight - 2));
         fillPoints.Add(new Point(points[0].X, chartHeight - 2));
-        var areaBrush = new SolidColorBrush(Color.FromArgb(45, 61, 214, 140));
+        var successColor = successBrush is SolidColorBrush solidSuccess ? solidSuccess.Color : Color.FromRgb(0x3D, 0xD6, 0x8C);
+        var areaBrush = new SolidColorBrush(Color.FromArgb(45, successColor.R, successColor.G, successColor.B));
         areaBrush.Freeze();
         canvas.Children.Add(new Polygon { Points = fillPoints, Fill = areaBrush });
         canvas.Children.Add(line);
@@ -1248,7 +1252,7 @@ public partial class StatusView : UserControl
         {
             Width = 7,
             Height = 7,
-            Fill = FrozenBrush("#3DD68C")
+            Fill = successBrush
         };
         Canvas.SetLeft(dot, lastPoint.X - 3.5);
         Canvas.SetTop(dot, lastPoint.Y - 3.5);

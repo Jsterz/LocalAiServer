@@ -202,4 +202,10 @@ public sealed class AppSettings
     /// names plus a Key enum name.
     /// </summary>
     public string QuickChatHotkey { get; set; } = "Ctrl+Shift+OemTilde";
+
+    /// <summary>
+    /// UI colour theme name (see ThemeCatalog): "Default" is the original dark
+    /// monochrome palette; other values select one of the built-in themes.
+    /// </summary>
+    public string Theme { get; set; } = "Default";
 }

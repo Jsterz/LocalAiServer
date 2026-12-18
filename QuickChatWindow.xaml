@@ -13,8 +13,8 @@
         Topmost="True"
         WindowStartupLocation="Manual"
         Icon="app.ico"
-        Background="{StaticResource BgBrush}"
-        Foreground="{StaticResource TextBrush}"
+        Background="{DynamicResource BgBrush}"
+        Foreground="{DynamicResource TextBrush}"
         FontFamily="Segoe UI"
         PreviewKeyDown="Window_PreviewKeyDown"
         Closing="Window_Closing">
