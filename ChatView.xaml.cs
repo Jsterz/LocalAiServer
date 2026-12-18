@@ -263,6 +263,7 @@ public partial class ChatView : UserControl
         // Gate the individual composer controls instead of the whole border so the
         // (dimmed but clickable) mic button stays usable even while gated.
         InputBox.IsEnabled = !gated;
+        InputPlaceholder.Opacity = gated ? 0.5 : 1.0;
         AttachmentList.IsEnabled = !gated;
         // Read-replies-aloud toggle stays clickable even while the composer is
         // gated, mirroring the browser chat speak button (default off).
@@ -288,7 +289,7 @@ public partial class ChatView : UserControl
     private void UpdateSpeakUi()
     {
         var on = _controller?.SpeakReplies == true;
-        SpeakBtn.Content = on ? "🔊" : "🔇";
+        SpeakIcon.Source = (ImageSource)FindResource(on ? "SpeakOnIcon" : "SpeakOffIcon");
         SpeakBtn.Style = (Style)FindResource(on ? "AccentButton" : "BaseButton");
         SpeakBtn.ToolTip = on
             ? "Read replies aloud is ON: click to turn it off"
@@ -385,10 +386,17 @@ public partial class ChatView : UserControl
         {
             _syncingInput = false;
         }
+        UpdatePlaceholder();
     }
+
+    private void UpdatePlaceholder() =>
+        InputPlaceholder.Visibility = string.IsNullOrEmpty(InputBox.Text)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
     private void InputBox_TextChanged(object sender, TextChangedEventArgs e)
     {
+        UpdatePlaceholder();
         if (_syncingInput || _controller is null) return;
         if (_controller.DraftText != InputBox.Text) _controller.DraftText = InputBox.Text;
     }

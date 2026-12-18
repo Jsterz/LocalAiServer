@@ -1496,10 +1496,6 @@ public sealed class WebChatServer : IDisposable
           stopCam();
           input.focus();
         });
-        if (!window.isSecureContext) {
-          mediaHint.textContent = 'Tip: microphone and camera need HTTPS, enable "Use HTTPS" under Settings → Network chat on the PC (browsers warn once about the self-signed certificate).';
-        }
-
         form.addEventListener('submit', (ev) => { ev.preventDefault(); send(); });
         input.addEventListener('keydown', (ev) => {
           if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); form.requestSubmit(); }

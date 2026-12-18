@@ -12,6 +12,12 @@
 
     <UserControl.Resources>
         <BooleanToVisibilityConverter x:Key="BoolVis" />
+        <!-- Full-colour emoji icons (same Segoe UI Emoji glyphs as the browser chat;
+             WPF renders colour emoji fonts monochrome, so they ship as PNGs). -->
+        <BitmapImage x:Key="MicIcon" UriSource="/Assets/chat-mic.png" />
+        <BitmapImage x:Key="CameraIcon" UriSource="/Assets/chat-camera.png" />
+        <BitmapImage x:Key="SpeakOffIcon" UriSource="/Assets/chat-speak-off.png" />
+        <BitmapImage x:Key="SpeakOnIcon" UriSource="/Assets/chat-speak-on.png" />
         <!-- Same copy menu as on the bubble Border; also set on the message TextBlock itself. -->
         <ContextMenu x:Key="MessageContextMenu">
             <MenuItem Header="Copy selected text" Click="CopySelectedText_Click" />
@@ -351,45 +357,66 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
-                    <TextBox x:Name="InputBox"
-                             Grid.Column="0"
-                             Style="{StaticResource MultilineTextBox}"
-                             MinHeight="{StaticResource InputHeight}"
-                             MaxHeight="150"
-                             PreviewKeyDown="InputBox_PreviewKeyDown"
-                             TextChanged="InputBox_TextChanged" />
+                    <Grid Grid.Column="0">
+                        <TextBox x:Name="InputBox"
+                                 Style="{StaticResource MultilineTextBox}"
+                                 MinHeight="{StaticResource InputHeight}"
+                                 MaxHeight="150"
+                                 PreviewKeyDown="InputBox_PreviewKeyDown"
+                                 TextChanged="InputBox_TextChanged" />
+                        <TextBlock x:Name="InputPlaceholder"
+                                   Text="Message… (Enter to send, Shift+Enter for a new line)"
+                                   Foreground="{StaticResource LabelBrush}"
+                                   Margin="9,0,9,0"
+                                   VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis"
+                                   IsHitTestVisible="False" />
+                    </Grid>
 
                     <!-- Voice input (desktop speech recognition). -->
                     <Button x:Name="MicBtn"
                             Grid.Column="1"
-                            Content="🎤"
                             ToolTip="Voice input (dictate a message)"
                             Style="{StaticResource BaseButton}"
                             Opacity="0.45"
                             Cursor="Hand"
                             MinWidth="44"
                             Margin="8,0,0,0"
-                            Click="Mic_Click" />
+                            Click="Mic_Click">
+                        <Image Source="{StaticResource MicIcon}"
+                               Width="22" Height="22"
+                               Stretch="Uniform"
+                               RenderOptions.BitmapScalingMode="HighQuality" />
+                    </Button>
 
                     <!-- Camera photo capture. -->
                     <Button x:Name="CamBtn"
                             Grid.Column="2"
-                            Content="📷"
                             ToolTip="Take a photo with the camera and attach it"
                             Style="{StaticResource BaseButton}"
                             MinWidth="44"
                             Margin="8,0,0,0"
-                            Click="Cam_Click" />
+                            Click="Cam_Click">
+                        <Image Source="{StaticResource CameraIcon}"
+                               Width="22" Height="22"
+                               Stretch="Uniform"
+                               RenderOptions.BitmapScalingMode="HighQuality" />
+                    </Button>
 
                     <!-- Read finished replies aloud (desktop TTS toggle). -->
                     <Button x:Name="SpeakBtn"
                             Grid.Column="3"
-                            Content="🔇"
                             ToolTip="Read replies aloud (text-to-speech)"
                             Style="{StaticResource BaseButton}"
                             MinWidth="44"
                             Margin="8,0,0,0"
-                            Click="Speak_Click" />
+                            Click="Speak_Click">
+                        <Image x:Name="SpeakIcon"
+                               Source="{StaticResource SpeakOffIcon}"
+                               Width="22" Height="22"
+                               Stretch="Uniform"
+                               RenderOptions.BitmapScalingMode="HighQuality" />
+                    </Button>
 
                     <!-- Stop while a reply (agent task) is running. -->
                     <Button x:Name="StopBtn"
@@ -410,11 +437,6 @@
                             Margin="8,0,0,0"
                             Click="Send_Click" />
                 </Grid>
-
-                <TextBlock Text="Enter to send (stops a running reply) · Shift+Enter for a new line · Esc stops a running reply · paste images with Ctrl+V"
-                           FontSize="10.5"
-                           Foreground="{StaticResource MutedBrush}"
-                           Margin="2,8,0,0" />
             </StackPanel>
         </Border>
     </Grid>

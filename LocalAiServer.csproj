@@ -44,6 +44,7 @@
 
   <ItemGroup>
     <Resource Include="app.ico" />
+    <Resource Include="Assets\*.png" />
     <!-- System.Security.Cryptography.ProtectedData ships in the shared framework (no PackageReference needed). -->
     <PackageReference Include="System.Speech" Version="10.0.0" />
   </ItemGroup>
