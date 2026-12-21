@@ -1450,7 +1450,7 @@ public sealed class ChatController : INotifyPropertyChanged
         status.Length <= MaxStatusLength ? status : status[..MaxStatusLength].TrimEnd() + "…";
 
     /// <summary>
-    /// Read-only tool execution for LAN browser chat: only the PC-read/screen-read tools
+    /// Read-only tool execution for LAN network chat: only the PC-read/screen-read tools
     /// (see <see cref="ChatClient.BrowserReadToolNames"/>) may run, and only when
     /// Settings allows browser PC reads. Everything else - write/edit/delete/download,
     /// open/run, click/type/key, window/volume changes - is refused here even if a
@@ -1461,15 +1461,15 @@ public sealed class ChatController : INotifyPropertyChanged
     {
         if (!ChatClient.BrowserReadToolNames.Contains(call.Name))
         {
-            _log($"[app] {call.Name} (browser) refused: browser chat is read-only");
-            return $"Error: tool \"{call.Name}\" is not available in browser chat. Browser chat is read-only: " +
+            _log($"[app] {call.Name} (browser) refused: network chat is read-only");
+            return $"Error: tool \"{call.Name}\" is not available in network chat. Network chat is read-only: " +
                    "it cannot write, edit, delete, download, open, run or click anything. Use desktop chat for that.";
         }
 
         if (!_settingsService.Settings.AllowBrowserPcRead)
         {
             _log($"[app] {call.Name} (browser) refused: browser PC reads are off in Settings");
-            return $"Error: reading this PC from browser chat is turned off in Settings (Network Chat). This chat has web/resources access only.";
+            return $"Error: reading this PC from network chat is turned off in Settings (Network Chat). This chat has web/resources access only.";
         }
 
         var savedRegion = _lastScreenshotRegion;

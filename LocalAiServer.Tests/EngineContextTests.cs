@@ -8,7 +8,7 @@ using Xunit;
 namespace LocalAiServer.Tests;
 
 /// <summary>
-/// Tests for the effective-context rule shared by desktop and browser chat
+/// Tests for the effective-context rule shared by desktop and network chat
 /// (EngineServerManager.ResolveEffectiveContextTokens / EffectiveContextTokens and
 /// WebChatServer.ContextTokensForRequest): a standalone Ollama serve is launched
 /// with OLLAMA_CONTEXT_LENGTH set to the configured size, so it honors the

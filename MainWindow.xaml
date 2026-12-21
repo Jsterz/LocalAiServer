@@ -13,6 +13,8 @@
         Background="{DynamicResource BgBrush}"
         Foreground="{DynamicResource TextBrush}"
         FontFamily="Segoe UI"
+        KeyboardNavigation.TabNavigation="Cycle"
+        KeyboardNavigation.DirectionalNavigation="None"
         AllowDrop="True"
         DragOver="Window_DragOver"
         Drop="Window_Drop"
@@ -52,7 +54,7 @@
                     <Button x:Name="ToggleBtn"
                             Content="Start"
                             Style="{StaticResource AccentButton}"
-                            MinWidth="86"
+                            Width="86"
                             Click="ToggleServer_Click" />
                     <Button x:Name="MenuBtn"
                             Content="☰"
@@ -114,7 +116,7 @@
                            FontSize="11.5"
                            Foreground="{DynamicResource AccentBrush}"
                            Cursor="Hand"
-                           ToolTip="Open the browser chat page in the default browser"
+                           ToolTip="Open the network chat page in the default browser"
                            MouseLeftButtonUp="WebChatText_MouseLeftButtonUp"
                            Visibility="Collapsed" />
             </Grid>
@@ -175,113 +177,86 @@
                 Background="{DynamicResource SidebarBrush}"
                 BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1,0,0,0">
-            <Grid Margin="16,14,16,12">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
-                    <RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
+            <!-- Scrolls when the window is too short to show every item. -->
+            <ScrollViewer VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled"
+                          Focusable="False">
+                <Grid Margin="16,14,16,12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
 
-                <TextBlock Grid.Row="0" Text="MENU" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
+                    <TextBlock Grid.Row="0" Text="MENU" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
 
-                <Button x:Name="SettingsTab"
-                        Grid.Row="1"
-                        Margin="0,12,0,0"
-                        Style="{StaticResource MenuTabButton}"
-                        Click="MenuSettings_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="‹" FontSize="13" />
-                        <TextBlock Text="Settings" FontSize="12.5" Margin="8,0,0,0" />
-                    </StackPanel>
-                </Button>
+                    <Button x:Name="StatusTab"
+                            Grid.Row="1"
+                            Margin="0,12,0,0"
+                            Style="{StaticResource MenuTabButton}"
+                            Click="MenuStatus_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="‹" FontSize="13" />
+                            <TextBlock Text="Status" FontSize="12.5" Margin="8,0,0,0" />
+                            <Border Background="{DynamicResource SuccessPillBrush}"
+                                    CornerRadius="8"
+                                    Padding="7,1"
+                                    Margin="10,0,0,0"
+                                    VerticalAlignment="Center">
+                                <TextBlock Text="live usage"
+                                           FontSize="10.5"
+                                           Foreground="{DynamicResource SuccessBrush}" />
+                            </Border>
+                        </StackPanel>
+                    </Button>
 
-                <Button x:Name="StatusTab"
-                        Grid.Row="2"
-                        Margin="0,8,0,0"
-                        Style="{StaticResource MenuTabButton}"
-                        Click="MenuStatus_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="‹" FontSize="13" />
-                        <TextBlock Text="Status" FontSize="12.5" Margin="8,0,0,0" />
-                        <Border Background="{DynamicResource SuccessPillBrush}"
-                                CornerRadius="8"
-                                Padding="7,1"
-                                Margin="10,0,0,0"
-                                VerticalAlignment="Center">
-                            <TextBlock Text="live usage"
-                                       FontSize="10.5"
-                                       Foreground="{DynamicResource SuccessBrush}" />
-                        </Border>
-                    </StackPanel>
-                </Button>
+                    <Button x:Name="SettingsTab"
+                            Grid.Row="2"
+                            Margin="0,8,0,0"
+                            Style="{StaticResource MenuTabButton}"
+                            Click="MenuSettings_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="‹" FontSize="13" />
+                            <TextBlock Text="Settings" FontSize="12.5" Margin="8,0,0,0" />
+                        </StackPanel>
+                    </Button>
 
-                <Button x:Name="AboutTab"
-                        Grid.Row="3"
-                        Margin="0,8,0,0"
-                        Style="{StaticResource MenuTabButton}"
-                        Click="MenuAbout_Click">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="‹" FontSize="13" />
-                        <TextBlock Text="About" FontSize="12.5" Margin="8,0,0,0" />
-                        <Border Background="{DynamicResource BadgeBrush}"
-                                CornerRadius="8"
-                                Padding="7,1"
-                                Margin="10,0,0,0"
-                                VerticalAlignment="Center">
-                            <TextBlock x:Name="MenuVersionText"
-                                       Text="v0.3"
-                                       FontSize="10.5"
-                                       Foreground="{DynamicResource MutedBrush}" />
-                        </Border>
-                    </StackPanel>
-                </Button>
+                    <Button x:Name="AiTab"
+                            Grid.Row="3"
+                            Margin="0,8,0,0"
+                            Style="{StaticResource MenuTabButton}"
+                            Click="MenuAi_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="‹" FontSize="13" />
+                            <TextBlock Text="AI" FontSize="12.5" Margin="8,0,0,0" />
+                        </StackPanel>
+                    </Button>
 
-
-                <!-- Log header -->
-                <Grid Grid.Row="4" Margin="0,20,0,7">
-                    <TextBlock Text="SERVER LOG"
-                               Style="{StaticResource SectionLabel}"
-                               VerticalAlignment="Center" />
-                    <StackPanel Orientation="Horizontal"
-                                HorizontalAlignment="Right"
-                                VerticalAlignment="Center">
-                        <Button x:Name="ExportLogBtn"
-                                Content="Export"
-                                Style="{StaticResource GhostButton}"
-                                Click="ExportLog_Click" />
-                        <Button x:Name="ExpandLogBtn"
-                                Content="⤢ Expand"
-                                Style="{StaticResource GhostButton}"
-                                Click="ExpandLog_Click" />
-                    </StackPanel>
+                    <Button x:Name="AboutTab"
+                            Grid.Row="4"
+                            Margin="0,8,0,0"
+                            Style="{StaticResource MenuTabButton}"
+                            Click="MenuAbout_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="‹" FontSize="13" />
+                            <TextBlock Text="About" FontSize="12.5" Margin="8,0,0,0" />
+                            <Border Background="{DynamicResource BadgeBrush}"
+                                    CornerRadius="8"
+                                    Padding="7,1"
+                                    Margin="10,0,0,0"
+                                    VerticalAlignment="Center">
+                                <TextBlock x:Name="MenuVersionText"
+                                           Text="v0.4"
+                                           FontSize="10.5"
+                                           Foreground="{DynamicResource MutedBrush}" />
+                            </Border>
+                        </StackPanel>
+                    </Button>
                 </Grid>
-
-                <!-- Log -->
-                <Border Grid.Row="5"
-                        Background="{DynamicResource LogBackgroundBrush}"
-                        BorderBrush="{DynamicResource BorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="10"
-                        Padding="8">
-                    <TextBox x:Name="LogBox"
-                             Style="{StaticResource MultilineTextBox}"
-                             Background="Transparent"
-                             BorderThickness="0"
-                             Foreground="{DynamicResource LogTextBrush}"
-                             FontFamily="Consolas"
-                             FontSize="10.5"
-                             Padding="0"
-                             IsReadOnly="True"
-                             TextWrapping="NoWrap"
-                             VerticalScrollBarVisibility="Auto"
-                             HorizontalScrollBarVisibility="Auto" />
-                </Border>
-
-            </Grid>
+            </ScrollViewer>
         </Border>
 
         <!-- ======================= Settings panel (expands left from the menu) ======================= -->
@@ -293,6 +268,8 @@
                 Margin="0,0,322,0"
                 HorizontalAlignment="Right"
                 Visibility="Collapsed"
+                KeyboardNavigation.TabNavigation="Cycle"
+                KeyboardNavigation.DirectionalNavigation="None"
                 Background="{DynamicResource SidebarBrush}"
                 BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1,0,0,0">
@@ -315,59 +292,53 @@
                             Click="CloseSettings_Click" />
                 </Grid>
 
-                <ScrollViewer x:Name="SettingsScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PreviewMouseWheel="PageScrollViewer_PreviewMouseWheel">
+                <ScrollViewer x:Name="SettingsScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalContentAlignment="Top" PreviewMouseWheel="PageScrollViewer_PreviewMouseWheel">
                     <local:ResponsiveCardPanel Margin="0,0,10,0"
                                                MinColumnWidth="380"
                                                MaxColumnWidth="560"
                                                MaxColumns="4"
                                                BalanceRows="True"
                                                ColumnGap="14">
-                        <!-- ===== General ===== -->
+                        <!-- ===== Startup & Window ===== -->
                         <Border local:ResponsiveCardPanel.Order="0" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
-                                <Grid Margin="0,0,0,12">
-                                    <TextBlock Text="General" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
-                                </Grid>
+                                <TextBlock Text="STARTUP &amp; WINDOW" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
                                 <CheckBox x:Name="RunAtStartupCheck"
                                           Margin="0,0,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Open at Windows startup" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Auto start up on login" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <CheckBox x:Name="MinimizeToTrayCheck"
                                           Margin="0,12,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Minimize to tray when closing the window" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Minimize to tray" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
-                                <CheckBox x:Name="OnlineModeCheck"
+                                <CheckBox x:Name="MinimizeOnCloseCheck"
                                           Margin="0,12,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Online mode (web search)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Minimize on close" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
-                                <CheckBox x:Name="KeepOnTopDuringTaskCheck"
+                                <CheckBox x:Name="AlwaysOnTopCheck"
                                           Margin="0,12,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Keep the chat window on top while a task is running (watch progress live)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
-
-                                <CheckBox x:Name="BypassConfirmationsCheck"
-                                          Margin="0,12,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Run task actions without asking for permission (not recommended)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                    <TextBlock Text="Always on top" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
                                 <TextBlock Text="Quick chat hotkey (global)" Style="{StaticResource FieldLabel}" />
                                 <StackPanel Orientation="Horizontal">
                                     <Button x:Name="QuickChatHotkeyBtn"
                                             Style="{StaticResource BaseButton}"
+                                            Focusable="True"
+                                            IsTabStop="False"
+                                            Width="290"
                                             Background="Transparent"
                                             Padding="8,7"
                                             MinWidth="0"
@@ -387,14 +358,198 @@
                                 <ComboBox x:Name="ThemeCombo"
                                           SelectionChanged="ThemeCombo_SelectionChanged"
                                           ToolTip="Colour theme for the app. Default is the original dark palette." />
-
-
-                                <!-- ===== AI engine / remote API (includes the local server settings in Local mode) ===== -->
                             </StackPanel>
                         </Border>
+
+                        <!-- ===== General (formerly System Operation) ===== -->
+                        <Border local:ResponsiveCardPanel.Order="1" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock Text="GENERAL" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
+
+                                <CheckBox x:Name="OnlineModeCheck"
+                                          Margin="0,0,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Online mode (web search)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="BypassConfirmationsCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Run task actions without asking for permission (not recommended)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="KeepOnTopDuringTaskCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Keep the chat window on top while a task is running (watch progress live)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <TextBlock Text="Resources folder" Style="{StaticResource FieldLabel}" Margin="2,12,0,5" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="ResourcesFolderBox"
+                                             LostFocus="ResourcesFolderBox_LostFocus"
+                                             ToolTip="Relative to the app folder, default: Resources next to the exe. Enter a full path for a folder elsewhere." />
+                                    <Button x:Name="ResourcesBrowseBtn" MinWidth="96"
+                                            Grid.Column="1"
+                                            Content="Browse"
+                                            Style="{StaticResource BaseButton}"
+                                            Margin="8,0,0,0"
+                                            Click="BrowseResourcesFolder_Click" />
+                                </Grid>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                        <TextBlock Text="Agent inactivity timeout (seconds)" Style="{StaticResource FieldLabel}" />
+                                        <TextBox x:Name="AgentTimeLimitBox"
+                                                 TextChanged="NumericSetting_TextChanged"
+                                                 LostFocus="NumericSetting_LostFocus"
+                                                 ToolTip="How long a tool-using (agent) task in desktop chat may go without progress before it is stopped, so tasks cannot loop or stall forever. Progress means a plan step changing status (set_plan/update_plan: in-progress, done, failed, blocked) or an action tool succeeding (open/click/type/run/write…); each resets the countdown shown above the chat composer. Read-only checks (screenshots, listing, reading) do not reset it. 0 = no limit; when set, minimum is 5 seconds. The clock runs while approval dialogs are open, but a step you already approved still finishes." />
+                                    </StackPanel>
+                                </Grid>
+
+                                <TextBlock Text="System prompt" Style="{StaticResource FieldLabel}" />
+                                <TextBox x:Name="SystemPromptBox"
+                                         Style="{StaticResource MultilineTextBox}"
+                                         LostFocus="SystemPromptBox_LostFocus"
+                                         MinHeight="70" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- ===== Network Chat ===== -->
                         <Border local:ResponsiveCardPanel.Order="2" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
-                                <TextBlock Text="AI Engine" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+                                <TextBlock Text="NETWORK CHAT" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+
+                                <CheckBox x:Name="WebChatEnabledCheck"
+                                          Margin="0,0,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Allow network chat on this network" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="WebChatLoopbackCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed"
+                                          ToolTip="Off by default. When on, network chat is served only at http://127.0.0.1:&lt;port&gt; on this PC; other devices on the LAN cannot connect and no Windows Firewall rule is needed.">
+                                    <TextBlock Text="Allow network chat on this PC only (127.0.0.1; no LAN access)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="WebChatHttpsCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Use HTTPS (self-signed)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <CheckBox x:Name="AllowBrowserPcReadCheck"
+                                          Margin="0,12,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed"
+                                          ToolTip="When on, LAN network chat gets the same read-only PC tools as desktop chat (system info, finding/reading files, display/window info, volume read, screenshots). Write, edit, delete, download, open, run and click/type tools stay unavailable over the network chat: read-only. Anyone who can open the network chat page can read files and see screenshots while this is on, so keep it off on untrusted networks.">
+                                    <TextBlock Text="Allow network chat to access this PC (read-only)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <TextBlock Text="Network chat port" Style="{StaticResource FieldLabel}" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="WebChatPortBox"
+                                             LostFocus="NumericSetting_LostFocus"
+                                             ToolTip="Must differ from the AI server port (8080 for Basalt / llama.cpp, 11434 for Ollama)." />
+                                    <Button x:Name="AllowFirewallBtn"
+                                            Grid.Column="1"
+                                            Content="Allow through Windows Firewall…"
+                                            Style="{StaticResource BaseButton}"
+                                            HorizontalAlignment="Left"
+                                            Margin="8,0,0,0"
+                                            ToolTip="Shows a Windows admin prompt (UAC) once to allow incoming network-chat connections from this network on the port at left"
+                                            Click="AllowFirewall_Click" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                    </local:ResponsiveCardPanel>
+                </ScrollViewer>
+
+                <Grid Grid.Row="2" Margin="0,14,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Button Content="⟳ Restore defaults"
+                            Style="{StaticResource BaseButton}"
+                            HorizontalAlignment="Left"
+                            Click="RestoreDefaults_Click" />
+                    <TextBlock Grid.Column="1"
+                               Text="✓ Changes are saved automatically."
+                               FontSize="11"
+                               Foreground="{DynamicResource MutedBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               HorizontalAlignment="Right"
+                               VerticalAlignment="Center"
+                               Margin="12,0,0,0" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- ======================= AI panel (expands left from the menu, like Settings) ======================= -->
+        <Border x:Name="AiPanel"
+                Grid.Row="1"
+                Grid.RowSpan="3"
+                Panel.ZIndex="18"
+                Width="560"
+                Margin="0,0,322,0"
+                HorizontalAlignment="Right"
+                Visibility="Collapsed"
+                KeyboardNavigation.TabNavigation="Cycle"
+                KeyboardNavigation.DirectionalNavigation="None"
+                Background="{DynamicResource SidebarBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="1,0,0,0">
+            <Grid Margin="18,14,18,14">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,12">
+                    <TextBlock Text="AI" Style="{StaticResource SectionLabel}" FontSize="15" VerticalAlignment="Center" />
+                    <Button Content="&#x00D7;"
+                            ToolTip="Back to menu"
+                            Style="{StaticResource GhostButton}"
+                            FontSize="17"
+                            Padding="10,2"
+                            HorizontalAlignment="Right"
+                            VerticalAlignment="Center"
+                            Click="CloseAi_Click" />
+                </Grid>
+
+                <ScrollViewer x:Name="AiScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalContentAlignment="Top" PreviewMouseWheel="PageScrollViewer_PreviewMouseWheel">
+                    <local:ResponsiveCardPanel Margin="0,0,10,0"
+                                               MinColumnWidth="380"
+                                               MaxColumnWidth="560"
+                                               MaxColumns="4"
+                                               BalanceRows="True"
+                                               ColumnGap="14">
+                        <!-- ===== Provider ===== -->
+                        <Border local:ResponsiveCardPanel.Order="0" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock Text="PROVIDER" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
 
                                 <TextBlock Text="AI source" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
                                 <ComboBox x:Name="AiSourceCombo"
@@ -409,7 +564,8 @@
                                         </Grid.ColumnDefinitions>
                                         <ComboBox x:Name="RemoteProviderCombo"
                                                   Grid.Column="0"
-                                                  SelectionChanged="RemoteProviderCombo_SelectionChanged" />
+                                                  SelectionChanged="RemoteProviderCombo_SelectionChanged"
+                                                  ToolTip="OpenAI-compatible provider preset. Choosing one fills in its base URL." />
                                         <Button x:Name="AutoContextBtn" Grid.Column="1"
                                                 Content="Auto"
                                                 Style="{StaticResource BaseButton}"
@@ -447,57 +603,7 @@
                                                   Checked="RemoteShowKeyCheck_Changed"
                                                   Unchecked="RemoteShowKeyCheck_Changed" />
                                     </Grid>
-
-                                    <TextBlock Text="Model" Style="{StaticResource FieldLabel}" />
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <ComboBox x:Name="RemoteModelCombo"
-                                                  Grid.Column="0"
-                                                  IsEditable="True"
-                                                  LostFocus="RemoteModelCombo_LostFocus"
-                                                  ToolTip="Pick from the fetched list, or type a model id and press Tab" />
-                                        <Button x:Name="RemoteRefreshModelsBtn" MinWidth="96"
-                                                Grid.Column="1"
-                                                Content="Refresh"
-                                                Style="{StaticResource BaseButton}"
-                                                Margin="8,0,0,0"
-                                                Click="RemoteRefreshModels_Click" />
-                                    </Grid>
-
-                                    <Grid Margin="0,12,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <Button x:Name="RemoteDeleteBtn"
-                                                Content="Delete profile"
-                                                Style="{StaticResource BaseButton}"
-                                                HorizontalAlignment="Left"
-                                                Click="RemoteDelete_Click" />
-                                        <Button x:Name="RemoteTestBtn"
-                                                Grid.Column="2"
-                                                Content="Test connection"
-                                                Style="{StaticResource AccentButton}"
-                                                Click="RemoteTest_Click" />
-                                    </Grid>
-                                    <TextBlock x:Name="RemoteStatusText"
-                                               FontSize="11.5"
-                                               TextWrapping="Wrap"
-                                               Foreground="{DynamicResource MutedBrush}"
-                                               Margin="2,6,0,0"
-                                               Text="Press Refresh for models, or type one." />
-
-
                                 </StackPanel>
-
-
-                                <!-- ===== Local server settings (part of AI SOURCE; hidden in Remote mode) ===== -->
-
-                                <!-- Engine and port are auto-detected on startup (see EngineCombo / PortBox tooltips). -->
 
                                 <TextBlock x:Name="EngineLabel" Text="AI engine" Style="{StaticResource FieldLabel}" />
                                 <Grid x:Name="EngineGrid">
@@ -522,6 +628,55 @@
                                            Foreground="{DynamicResource MutedBrush}"
                                            Margin="2,5,0,0"
                                            Visibility="Collapsed" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- ===== Models & Connection ===== -->
+                        <Border local:ResponsiveCardPanel.Order="1" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock Text="MODELS &amp; CONNECTION" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+
+                                <StackPanel x:Name="RemoteModelsPanel">
+                                    <TextBlock Text="Model" Style="{StaticResource FieldLabel}" />
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox x:Name="RemoteModelCombo"
+                                                  Grid.Column="0"
+                                                  IsEditable="True"
+                                                  LostFocus="RemoteModelCombo_LostFocus"
+                                                  ToolTip="Pick from the fetched list, or type a model id and press Tab" />
+                                        <Button x:Name="RemoteRefreshModelsBtn" MinWidth="96"
+                                                Grid.Column="1"
+                                                Content="Refresh"
+                                                Style="{StaticResource BaseButton}"
+                                                Margin="8,0,0,0"
+                                                Click="RemoteRefreshModels_Click" />
+                                    </Grid>
+
+                                    <Grid Margin="0,14,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="RemoteStatusText"
+                                                   Grid.Column="0"
+                                                   FontSize="11.5"
+                                                   TextWrapping="Wrap"
+                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   VerticalAlignment="Center"
+                                                   Margin="2,0,12,0"
+                                                   Text="Press Refresh for models, or type one." />
+                                        <Button x:Name="RemoteTestBtn"
+                                                Grid.Column="1"
+                                                Content="Test connection"
+                                                Style="{StaticResource AccentButton}"
+                                                VerticalAlignment="Center"
+                                                Click="RemoteTest_Click" />
+                                    </Grid>
+                                </StackPanel>
 
                                 <TextBlock x:Name="ModelsFolderLabel" Text="Models folder" Style="{StaticResource FieldLabel}" />
                                 <Grid x:Name="ModelsFolderGrid">
@@ -571,36 +726,48 @@
                                             Margin="8,0,0,0"
                                             Click="RefreshModels_Click" />
                                     </Grid>
-                            <Border x:Name="NoModelsHintBorder" Background="{DynamicResource WarningBannerBrush}" BorderBrush="{DynamicResource WarningBannerBorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,6,0,0" Visibility="Collapsed">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <Grid VerticalAlignment="Center">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="⚠" Foreground="{DynamicResource WarningBannerTextBrush}" FontSize="14" Margin="0,0,8,0" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="NoModelsHint"
-                                                   Grid.Column="1"
-                                                   Text="No .basalt models found. Drop Basalt model files (.basalt) into the models folder or change the folder in Settings."
-                                                   FontSize="11"
-                                                   TextWrapping="Wrap"
-                                                   Foreground="{DynamicResource MutedBrush}"
-                                                   />
-                                    </Grid>
+                                    <Border x:Name="NoModelsHintBorder" Background="{DynamicResource WarningBannerBrush}" BorderBrush="{DynamicResource WarningBannerBorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,6,0,0" Visibility="Collapsed">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <Grid VerticalAlignment="Center">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="⚠" Foreground="{DynamicResource WarningBannerTextBrush}" FontSize="14" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                                <TextBlock x:Name="NoModelsHint"
+                                                           Grid.Column="1"
+                                                           Text="No .basalt models found. Drop Basalt model files (.basalt) into the models folder or change the folder in Settings."
+                                                           FontSize="11"
+                                                           TextWrapping="Wrap"
+                                                           Foreground="{DynamicResource MutedBrush}"
+                                                           />
+                                            </Grid>
                                             <Button x:Name="OpenModelsFolderBtn" VerticalAlignment="Center"
                                                     Grid.Column="1"
                                                     Content="Open folder"
                                                     Style="{StaticResource BaseButton}"
                                                     Click="OpenModelsFolder_Click" />
-                                </Grid>
-                            </Border>
-                        </StackPanel>
+                                        </Grid>
+                                    </Border>
+                                </StackPanel>
 
-                                <Grid>
+                                <TextBlock x:Name="PortLabel" Text="Port (auto-detected)" Style="{StaticResource FieldLabel}" />
+                                <TextBox x:Name="PortBox"
+                                         IsReadOnly="True"
+                                         ToolTip="Detected from the running engine. Defaults: 8080 for Basalt / llama.cpp, 11434 for Ollama." />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- ===== Generation & Context ===== -->
+                        <Border local:ResponsiveCardPanel.Order="2" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock Text="GENERATION &amp; CONTEXT" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+
+                                <Grid Margin="0,0,0,0">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="*" />
@@ -611,30 +778,8 @@
                                         <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
 
-                                    <TextBlock x:Name="PortLabel" Text="Port (auto-detected)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="0" Margin="2,12,10,5" />
-                                    <TextBlock x:Name="TempLabel" Text="Temperature (0 - 2)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" Margin="2,12,0,5" />
-
-                                    <TextBox x:Name="PortBox" Grid.Row="1" Grid.Column="0" Margin="0,0,10,0"
-                                             IsReadOnly="True"
-                                             ToolTip="Detected from the running engine. Defaults: 8080 for Basalt / llama.cpp, 11434 for Ollama." />
-                                    <TextBox x:Name="TempBox" Grid.Row="1" Grid.Column="1"
-                                             TextChanged="NumericSetting_TextChanged"
-                                             LostFocus="NumericSetting_LostFocus" />
-                                </Grid>
-
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                    </Grid.RowDefinitions>
-
-                                    <TextBlock x:Name="ContextLabel" Text="Max context" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="0" Margin="2,12,10,5" />
-                                    <TextBlock x:Name="MaxTokensLabel" Text="Max tokens (-1 = unlimited)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" Margin="2,12,0,5" />
+                                    <TextBlock x:Name="ContextLabel" Text="Max context" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="0" Margin="2,0,10,5" />
+                                    <TextBlock x:Name="MaxTokensLabel" Text="Max tokens (-1 = unlimited)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" Margin="2,0,0,5" />
 
                                     <TextBox x:Name="ContextBox" Grid.Row="1" Grid.Column="0" Margin="0,0,10,0"
                                              TextChanged="NumericSetting_TextChanged"
@@ -653,108 +798,10 @@
                                                Margin="2,6,0,0" Text="Checking PC…" />
                                 </Grid>
 
-
-
-
-                                <!-- ===== System operation ===== -->
-                            </StackPanel>
-                        </Border>
-                        <Border local:ResponsiveCardPanel.Order="1" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
-                            <StackPanel>
-                                <TextBlock Text="System Operation" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
-
-                                <TextBlock Text="Resources folder" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBox x:Name="ResourcesFolderBox"
-                                             LostFocus="ResourcesFolderBox_LostFocus"
-                                             ToolTip="Relative to the app folder, default: Resources next to the exe. Enter a full path for a folder elsewhere." />
-                                    <Button x:Name="ResourcesBrowseBtn" MinWidth="96"
-                                            Grid.Column="1"
-                                            Content="Browse"
-                                            Style="{StaticResource BaseButton}"
-                                            Margin="8,0,0,0"
-                                            Click="BrowseResourcesFolder_Click" />
-                                </Grid>
-
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-
-                                    <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                                        <TextBlock Text="Agent inactivity timeout (seconds)" Style="{StaticResource FieldLabel}" />
-                                        <TextBox x:Name="AgentTimeLimitBox"
-                                                 TextChanged="NumericSetting_TextChanged"
-                                                 LostFocus="NumericSetting_LostFocus"
-                                                 ToolTip="How long a tool-using (agent) task in desktop chat may go without progress before it is stopped, so tasks cannot loop or stall forever. Progress means a plan step changing status (set_plan/update_plan: in-progress, done, failed, blocked) or an action tool succeeding (open/click/type/run/write…); each resets the countdown shown above the chat composer. Read-only checks (screenshots, listing, reading) do not reset it. 0 = no limit; when set, minimum is 5 seconds. The clock runs while approval dialogs are open, but a step you already approved still finishes." />
-                                    </StackPanel>
-                                </Grid>
-
-                                <TextBlock Text="System prompt" Style="{StaticResource FieldLabel}" />
-                                <TextBox x:Name="SystemPromptBox"
-                                         Style="{StaticResource MultilineTextBox}"
-                                         LostFocus="SystemPromptBox_LostFocus"
-                                         MinHeight="70" />
-                            </StackPanel>
-                        </Border>
-
-
-                        <Border local:ResponsiveCardPanel.Order="3" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
-                            <StackPanel>
-                                <TextBlock Text="Network Chat" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
-
-                                <CheckBox x:Name="WebChatEnabledCheck"
-                                          Margin="0,0,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Allow browser chat on this network" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
-
-                                <CheckBox x:Name="WebChatLoopbackCheck"
-                                          Margin="0,12,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed"
-                                          ToolTip="Off by default. When on, browser chat is served only at http://127.0.0.1:&lt;port&gt; on this PC; other devices on the LAN cannot connect and no Windows Firewall rule is needed.">
-                                    <TextBlock Text="Allow browser chat on this PC only (127.0.0.1; no LAN access)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
-
-                                <CheckBox x:Name="WebChatHttpsCheck"
-                                          Margin="0,12,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Use HTTPS (self-signed)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
-
-                                <CheckBox x:Name="AllowBrowserPcReadCheck"
-                                          Margin="0,12,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed"
-                                          ToolTip="When on, LAN browser chat gets the same read-only PC tools as desktop chat (system info, finding/reading files, display/window info, volume read, screenshots). Write, edit, delete, download, open, run and click/type tools stay unavailable in the browser: read-only. Anyone who can open the browser page can read files and see screenshots while this is on, so keep it off on untrusted networks.">
-                                    <TextBlock Text="Allow browser chat to READ this PC (files + screen, read-only - never write/edit/delete)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
-
-                                <TextBlock Text="Network chat port" Style="{StaticResource FieldLabel}" />
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBox x:Name="WebChatPortBox"
-                                             LostFocus="NumericSetting_LostFocus"
-                                             ToolTip="Must differ from the AI server port (8080 for Basalt / llama.cpp, 11434 for Ollama)." />
-                                    <Button x:Name="AllowFirewallBtn"
-                                            Grid.Column="1"
-                                            Content="Allow through Windows Firewall…"
-                                            Style="{StaticResource BaseButton}"
-                                            HorizontalAlignment="Left"
-                                            Margin="8,0,0,0"
-                                            ToolTip="Shows a Windows admin prompt (UAC) once to allow incoming network-chat connections from this network on the port at left"
-                                            Click="AllowFirewall_Click" />
-                                </Grid>
+                                <TextBlock x:Name="TempLabel" Text="Temperature (0 - 2)" Style="{StaticResource FieldLabel}" Margin="2,12,0,5" />
+                                <TextBox x:Name="TempBox"
+                                         TextChanged="NumericSetting_TextChanged"
+                                         LostFocus="NumericSetting_LostFocus" />
                             </StackPanel>
                         </Border>
 
@@ -791,6 +838,8 @@
                 Margin="0,0,322,0"
                 HorizontalAlignment="Right"
                 Visibility="Collapsed"
+                KeyboardNavigation.TabNavigation="Cycle"
+                KeyboardNavigation.DirectionalNavigation="None"
                 Background="{DynamicResource SidebarBrush}"
                 BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1,0,0,0">
@@ -827,7 +876,7 @@
                                         <StackPanel VerticalAlignment="Center">
                                             <TextBlock Text="Local AI Server" FontSize="17" FontWeight="SemiBold" />
                                             <Border Background="{DynamicResource CardHoverBrush}" CornerRadius="10" Padding="8,2" Margin="0,3,0,0" HorizontalAlignment="Left">
-                                                <TextBlock x:Name="AboutVersionText" Text="v0.3" FontSize="10.5" Foreground="{DynamicResource MutedBrush}" />
+                                                <TextBlock x:Name="AboutVersionText" Text="v0.4" FontSize="10.5" Foreground="{DynamicResource MutedBrush}" />
                                             </Border>
                                         </StackPanel>
                                     </StackPanel>
@@ -1096,6 +1145,8 @@
                 Margin="0,0,322,0"
                 HorizontalAlignment="Right"
                 Visibility="Collapsed"
+                KeyboardNavigation.TabNavigation="Cycle"
+                KeyboardNavigation.DirectionalNavigation="None"
                 Background="{DynamicResource SidebarBrush}"
                 BorderBrush="{DynamicResource BorderBrush}"
                 BorderThickness="1,0,0,0" />
@@ -1137,6 +1188,8 @@
                              FontSize="12"
                              IsReadOnly="True"
                              TextWrapping="Wrap"
+                             AcceptsReturn="True"
+                             VerticalContentAlignment="Top"
                              VerticalScrollBarVisibility="Auto"
                              HorizontalScrollBarVisibility="Disabled" />
                 </Border>

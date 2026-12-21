@@ -27,7 +27,7 @@ public sealed class AppSettings
 
     public bool IsRemoteMode => string.Equals(AiSource, "Remote", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Remote provider preset name (Gemini, OpenAI, OpenRouter, Groq, Mistral, DeepSeek, xAI, Custom).</summary>
+    /// <summary>Remote provider preset name (see RemoteProviderCatalog presets, e.g. Gemini, OpenAI, OpenRouter or Custom).</summary>
     public string RemoteProvider { get; set; } = "Gemini";
 
     /// <summary>Remote OpenAI-compatible base URL (no trailing slash needed), e.g. https://generativelanguage.googleapis.com/v1beta/openai</summary>
@@ -161,27 +161,39 @@ public sealed class AppSettings
 
     public string SystemPrompt { get; set; } = DefaultSystemPromptOnline;
 
+    /// <summary>Auto-start the app when the current user logs in (HKCU Run key).</summary>
     public bool RunAtStartup { get; set; }
+
+    /// <summary>Minimizing the window hides it to the tray instead of the taskbar.</summary>
+    public bool MinimizeToTrayOnMinimize { get; set; }
+
+    /// <summary>
+    /// Closing the window minimizes it instead of exiting: to the tray when
+    /// <see cref="MinimizeToTrayOnMinimize"/> is also enabled, otherwise to the taskbar.
+    /// </summary>
     public bool MinimizeToTrayOnClose { get; set; }
+
+    /// <summary>Keeps the main window above other application windows. Off by default.</summary>
+    public bool AlwaysOnTop { get; set; }
 
     /// <summary>Let the model call the web_search / web_fetch tools. On by default.</summary>
     public bool OnlineMode { get; set; } = true;
 
     /// <summary>
-    /// Serve the basic browser chat on the LAN while the app is open
+    /// Serve the basic network chat on the LAN while the app is open
     /// (http://&lt;this PC's LAN IP&gt;:&lt;see cref="WebChatPort"/&gt;); the page shows the same
     /// state messages as desktop chat while the AI server is stopped/starting. On by default.
     /// </summary>
     public bool WebChatEnabled { get; set; } = true;
 
-    /// <summary>Port for the browser chat page; kept distinct from the engine port (8080/11434).</summary>
+    /// <summary>Port for the network chat page; kept distinct from the engine port (8080/11434).</summary>
     public int WebChatPort { get; set; } = 8081;
 
     /// <summary>Serve the browser page over HTTPS with a runtime-generated self-signed certificate (browsers warn once). Off by default.</summary>
     public bool WebChatUseHttps { get; set; }
 
     /// <summary>
-    /// Serve the browser chat on this PC only (http://127.0.0.1:&lt;see cref="WebChatPort"/&gt;)
+    /// Serve the network chat on this PC only (http://127.0.0.1:&lt;see cref="WebChatPort"/&gt;)
     /// instead of the whole LAN: the listener binds the loopback address, so other devices
     /// on the network cannot connect. Off by default - existing LAN behavior and previously
     /// saved settings files are unchanged.
@@ -189,10 +201,10 @@ public sealed class AppSettings
     public bool WebChatLoopbackOnly { get; set; }
 
     /// <summary>
-    /// Let LAN browser chat use the read-only PC tools (system_info, file listing/search/reading,
+    /// Let LAN network chat use the read-only PC tools (system_info, file listing/search/reading,
     /// display/window info, volume read and screenshots). Write/edit/delete/download/open/run and
     /// click/type/key tools are never offered to browser clients. On by default; turn off to keep
-    /// browser chat to plain chat + web + Resources only.
+    /// network chat to plain chat + web + Resources only.
     /// </summary>
     public bool AllowBrowserPcRead { get; set; } = true;
 

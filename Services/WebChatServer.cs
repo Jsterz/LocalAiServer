@@ -19,7 +19,7 @@ using LocalAiServer.Models;
 namespace LocalAiServer.Services;
 
 /// <summary>
-/// Serves the basic browser chat (<see cref="HtmlPage"/>) on the LAN while the app is
+/// Serves the basic network chat (<see cref="HtmlPage"/>) on the LAN while the app is
 /// open, so any browser on the network can open
 /// <c>http://&lt;this PC's LAN IP&gt;:&lt;port&gt;</c>. Chat itself only works while the
 /// engine server is running; otherwise the page shows the same state messages
@@ -29,7 +29,7 @@ namespace LocalAiServer.Services;
 /// <c>HttpListener</c> cannot bind a LAN address without an admin-granted URLACL,
 /// while a socket listener needs no elevation.
 ///
-/// Browser chat is plain chat plus web_search/web_fetch (Online mode), the Resources
+/// Network chat is plain chat plus web_search/web_fetch (Online mode), the Resources
 /// tools, and - when Settings allows browser PC reads - the read-only PC tools
 /// (file/system reads and screenshots) via the desktop executor. Write/edit/delete/
 /// download/open/run/click tools are never offered or executed here. Each browser
@@ -122,7 +122,7 @@ public sealed class WebChatServer : IDisposable
         error = "";
         if (_disposed)
         {
-            error = "The browser chat server has been disposed.";
+            error = "The network chat server has been disposed.";
             return false;
         }
 
@@ -132,7 +132,7 @@ public sealed class WebChatServer : IDisposable
 
         if (port is < 1 or > 65535)
         {
-            error = $"Invalid browser chat port {port}.";
+            error = $"Invalid network chat port {port}.";
             return false;
         }
 
@@ -182,7 +182,7 @@ public sealed class WebChatServer : IDisposable
         {
             Stop();
             error = ex is SocketException
-                ? $"Could not start browser chat on port {port}: {ex.Message} " +
+                ? $"Could not start network chat on port {port}: {ex.Message} " +
                   "(another app may already be using that port)."
                 : ex.Message;
             return false;
@@ -330,7 +330,7 @@ public sealed class WebChatServer : IDisposable
     }
 
     /// <summary>
-    /// Address the browser chat listener binds: loopback-only mode listens on
+    /// Address the network chat listener binds: loopback-only mode listens on
     /// 127.0.0.1 so only this PC can connect, otherwise all interfaces so LAN
     /// devices can reach the page.
     /// </summary>
@@ -599,7 +599,7 @@ public sealed class WebChatServer : IDisposable
         if (!gateTaken)
         {
             await WriteJsonErrorAsync(stream, 409,
-                "Another browser chat reply is already in progress. Wait for it to finish.");
+                "Another network chat reply is already in progress. Wait for it to finish.");
             return;
         }
 
@@ -1147,9 +1147,10 @@ public sealed class WebChatServer : IDisposable
         button { cursor: pointer; border-radius: 8px; border: 1px solid #2b2b2b; background: #242424; color: #ffffff; padding: 9px 14px; font-size: 13px; }
         button:hover { opacity: .85; }
         button:disabled { opacity: .4; cursor: default; }
-        #sendBtn { background: #ededed; color: #111; font-weight: 600; border-color: #ededed; }
+        #sendBtn { background: #ededed; color: #111; font-weight: 600; border-color: #ededed; width: 84px; min-width: 84px; padding-left: 0; padding-right: 0; box-sizing: border-box; text-align: center; flex: 0 0 auto; }
+        #sendBtn.stop { background: #242424; color: #ffffff; font-weight: 400; border-color: #2b2b2b; }
         .ghost { background: transparent; color: #d2d2d2; }
-        .iconbtn { padding: 9px 10px; font-size: 15px; line-height: 1; }
+        .iconbtn { width: 38px; min-width: 38px; padding: 9px 0; font-size: 15px; line-height: 1; text-align: center; box-sizing: border-box; flex: 0 0 auto; }
         .iconbtn.on { background: #ededed; color: #111; border-color: #ededed; }
         .iconbtn:disabled { opacity: .4; cursor: default; }
         .iconbtn.unavailable { opacity: .4; cursor: pointer; }
@@ -1182,10 +1183,9 @@ public sealed class WebChatServer : IDisposable
         <div id="mediaHint"></div>
         <form id="composer">
           <textarea id="input" rows="1" placeholder="Message… (Enter to send, Shift+Enter for a new line)" autofocus></textarea>
-          <button id="micBtn" type="button" class="iconbtn" title="Voice input (dictate a message)">🎤</button>
-          <button id="camBtn" type="button" class="iconbtn" title="Take a photo with the camera and attach it">📷</button>
+          <button id="micBtn" type="button" class="iconbtn" title="Voice input (dictate a message)" disabled>🎤</button>
+          <button id="camBtn" type="button" class="iconbtn" title="Take a photo with the camera and attach it" disabled>📷</button>
           <button id="speakBtn" type="button" class="iconbtn" title="Read replies aloud">🔇</button>
-          <button id="stopBtn" type="button" hidden>Stop</button>
           <button id="sendBtn" type="submit">Send</button>
         </form>
         <div id="camOverlay" hidden>
@@ -1201,7 +1201,6 @@ public sealed class WebChatServer : IDisposable
         const form = document.getElementById('composer');
         const input = document.getElementById('input');
         const sendBtn = document.getElementById('sendBtn');
-        const stopBtn = document.getElementById('stopBtn');
         const statusEl = document.getElementById('status');
         const micBtn = document.getElementById('micBtn');
         const camBtn = document.getElementById('camBtn');
@@ -1227,6 +1226,10 @@ public sealed class WebChatServer : IDisposable
         let pendingImages = [];
         let controller = null;
         let running = false;
+        let hasMic = false;
+        let hasCam = false;
+        let micAvailable = false;
+        let camAvailable = false;
 
         function scrollBottom() { messagesEl.scrollTop = messagesEl.scrollHeight; }
 
@@ -1342,8 +1345,7 @@ public sealed class WebChatServer : IDisposable
             else emptyEl.textContent = stateText;
             input.disabled = !running && !controller;
             sendBtn.disabled = !running && !controller;
-            micBtn.disabled = !running && !controller;
-            camBtn.disabled = !running && !controller;
+            updateMediaButtonDisabled();
           } catch (e) {
             // App closed / page server unreachable: not started; keep retrying
             // on the next poll (the composer re-enables itself once status succeeds again).
@@ -1352,6 +1354,7 @@ public sealed class WebChatServer : IDisposable
             emptyEl.textContent = 'Begin service to start chatting.';
             input.disabled = !controller;
             sendBtn.disabled = !controller;
+            updateMediaButtonDisabled();
           }
         }
         setInterval(refreshStatus, 5000);
@@ -1406,23 +1409,57 @@ public sealed class WebChatServer : IDisposable
         let recogBase = '';
         function setMicState() {
           micBtn.classList.toggle('on', recognizing);
-          micBtn.title = recognizing ? 'Stop voice input' : 'Voice input (dictate a message)';
+          if (micAvailable) micBtn.title = recognizing ? 'Stop voice input' : 'Voice input (dictate a message)';
         }
-        if (!SR) {
-          micBtn.classList.add('unavailable');
-          micBtn.title = window.isSecureContext
-            ? 'Voice input is not supported in this browser (try Chrome or Edge)'
-            : 'Voice input needs HTTPS, enable Use HTTPS in Settings on the PC';
-        } else if (!window.isSecureContext) {
-          micBtn.title = 'Voice input needs HTTPS, enable Use HTTPS in Settings on the PC';
+        function updateMediaButtonDisabled() {
+          const gated = !running && !controller;
+          micBtn.disabled = gated || !micAvailable;
+          camBtn.disabled = gated || !camAvailable;
         }
-        micBtn.addEventListener('click', () => {
-          if (!SR) {
-            mediaHint.textContent = window.isSecureContext
-              ? 'Voice input is not supported in this browser (try Chrome or Edge)'
-              : 'Voice input needs HTTPS, enable Use HTTPS in Settings on the PC';
-            return;
+        async function refreshMediaAvailability() {
+          let audioInput = false;
+          let videoInput = false;
+          if (window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+            try {
+              const devices = await navigator.mediaDevices.enumerateDevices();
+              audioInput = devices.some((d) => d.kind === 'audioinput');
+              videoInput = devices.some((d) => d.kind === 'videoinput');
+            } catch (e) { /* no device list: treat as unavailable */ }
           }
+          hasMic = audioInput;
+          hasCam = videoInput;
+          micAvailable = !!SR && window.isSecureContext && hasMic;
+          camAvailable = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia) && window.isSecureContext && hasCam;
+
+          if (micAvailable) {
+            setMicState();
+          } else {
+            micBtn.classList.remove('on');
+            micBtn.title = !window.isSecureContext
+              ? 'Voice input needs HTTPS, enable Use HTTPS in Settings on the PC'
+              : !SR
+                ? 'Voice input is not supported in this browser (try Chrome or Edge)'
+                : 'No microphone detected';
+          }
+
+          if (camAvailable) {
+            camBtn.title = 'Take a photo with the camera and attach it';
+          } else {
+            camBtn.title = !window.isSecureContext
+              ? 'Camera needs HTTPS, enable Use HTTPS in Settings on the PC'
+              : (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+                ? 'Camera is not available in this browser'
+                : 'No camera detected';
+          }
+
+          updateMediaButtonDisabled();
+        }
+        if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+          navigator.mediaDevices.addEventListener('devicechange', refreshMediaAvailability);
+        }
+        refreshMediaAvailability();
+        micBtn.addEventListener('click', () => {
+          if (!micAvailable || !SR) return;
           if (controller) return;
           if (recognizing) { try { recognition.stop(); } catch (e) { /* ignore */ } return; }
           recogBase = input.value;
@@ -1442,7 +1479,14 @@ public sealed class WebChatServer : IDisposable
           };
           recognition.onerror = (ev) => {
             mediaHint.textContent = 'Voice input stopped (' + (ev.error || 'error') + ').' + (window.isSecureContext ? ' Check the microphone permission.' : ' Microphone access needs HTTPS.');
-            recognizing = false; setMicState();
+            if (ev.error === 'audio-capture') {
+              micAvailable = false;
+              micBtn.classList.remove('on');
+              micBtn.title = 'No microphone detected';
+              updateMediaButtonDisabled();
+            } else {
+              recognizing = false; setMicState();
+            }
           };
           recognition.onend = () => { recognizing = false; setMicState(); };
           try { recognition.start(); recognizing = true; setMicState(); input.focus(); }
@@ -1457,14 +1501,8 @@ public sealed class WebChatServer : IDisposable
           if (camStream) { camStream.getTracks().forEach((t) => t.stop()); camStream = null; }
           camOverlay.hidden = true;
         }
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-          camBtn.disabled = true;
-          camBtn.title = window.isSecureContext
-            ? 'Camera is not available in this browser'
-            : 'Camera needs HTTPS, enable Use HTTPS in Settings on the PC';
-        }
         camBtn.addEventListener('click', async () => {
-          if (controller) return;
+          if (!camAvailable || controller) return;
           if (pendingImages.length >= 2) { mediaHint.textContent = 'Up to 2 photos per message, remove one first.'; return; }
           try {
             camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
@@ -1472,7 +1510,12 @@ public sealed class WebChatServer : IDisposable
             camOverlay.hidden = false;
             mediaHint.textContent = '';
           } catch (e) {
-            mediaHint.textContent = 'Camera unavailable: ' + (e && e.message ? e.message : e) + (window.isSecureContext ? '' : ' (camera needs HTTPS in browser chat)');
+            if (e && (e.name === 'NotFoundError' || e.name === 'DevicesNotFoundError')) {
+              camAvailable = false;
+              camBtn.title = 'No camera detected';
+              updateMediaButtonDisabled();
+            }
+            mediaHint.textContent = 'Camera unavailable: ' + (e && e.message ? e.message : e) + (window.isSecureContext ? '' : ' (camera needs HTTPS in network chat)');
           }
         });
         document.getElementById('camCancel').addEventListener('click', stopCam);
@@ -1496,11 +1539,15 @@ public sealed class WebChatServer : IDisposable
           stopCam();
           input.focus();
         });
-        form.addEventListener('submit', (ev) => { ev.preventDefault(); send(); });
+        form.addEventListener('submit', (ev) => {
+          ev.preventDefault();
+          // While a reply runs the Send button reads "Stop" and aborts it.
+          if (controller) { stopSpeaking(); controller.abort(); return; }
+          send();
+        });
         input.addEventListener('keydown', (ev) => {
           if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); form.requestSubmit(); }
         });
-        stopBtn.addEventListener('click', () => { stopSpeaking(); if (controller) controller.abort(); });
         document.getElementById('clearBtn').addEventListener('click', () => {
           if (controller) return;
           stopSpeaking();
@@ -1529,8 +1576,9 @@ public sealed class WebChatServer : IDisposable
           const bubble = addBubble('assistant', '');
           showThinking(bubble);
           controller = new AbortController();
-          stopBtn.hidden = false;
-          sendBtn.disabled = true;
+          sendBtn.textContent = 'Stop';
+          sendBtn.classList.add('stop');
+          sendBtn.disabled = false;
           let full = '';
           try {
             const resp = await fetch('/api/chat', {
@@ -1576,7 +1624,8 @@ public sealed class WebChatServer : IDisposable
             }
           } finally {
             controller = null;
-            stopBtn.hidden = true;
+            sendBtn.textContent = 'Send';
+            sendBtn.classList.remove('stop');
             sendBtn.disabled = !running;
             input.focus();
             refreshStatus();

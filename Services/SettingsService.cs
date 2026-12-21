@@ -272,7 +272,7 @@ public sealed class SettingsService
             changed = true;
         }
 
-        // Browser chat port: must be usable and must not clash with the engine port.
+        // Network chat port: must be usable and must not clash with the engine port.
         if (settings.WebChatPort is < 1 or > 65535)
         {
             settings.WebChatPort = 8081;

@@ -1,4 +1,4 @@
-# Manual test: LAN browser chat read-only access to the Resources folder
+# Manual test: LAN network chat read-only access to the Resources folder
 
 Automated coverage for this flow lives in
 `LocalAiServer.Tests/BrowserChatResourceTests.cs` (tool definitions with
@@ -9,7 +9,7 @@ end-to-end through the LAN web API and browser UI.
 
 ## Setup
 
-1. Start LocalAiServer on the PC and make sure browser chat is enabled in
+1. Start LocalAiServer on the PC and make sure network chat is enabled in
    Settings (Web chat).
 2. Put at least one plain-text/Markdown file and optionally a PDF in the
    Resources folder (Settings > Resources folder). Include a fact that is not
@@ -33,8 +33,8 @@ end-to-end through the LAN web API and browser UI.
       file fact, and Resources are still consulted first.
 - [ ] Ask the chat to write/edit/delete a file, download something, open an
       application or URL, run a command, or click/type on the PC. The model
-      refuses (browser chat is read-only). If a tool call is somehow attempted,
-      the server returns `tool "..." is not available in browser chat` and no
+      refuses (network chat is read-only). If a tool call is somehow attempted,
+      the server returns `tool "..." is not available in network chat` and no
       file or desktop state changes.
 - [ ] With `AllowBrowserPcRead` off, requests contain only the Resources (and
       Online-mode web, if enabled) tool definitions - no `screenshot`,
@@ -47,7 +47,7 @@ end-to-end through the LAN web API and browser UI.
 - [ ] Delete or empty the Resources folder and reload/restart. Requests no
       longer offer `search_resources`/`read_resource`; the model says no
       reference material is loaded.
-- [ ] Desktop chat and browser chat return the same content for the same
+- [ ] Desktop chat and network chat return the same content for the same
       Resources question (they share one `ResourceStore` snapshot).
 
 ## Expected API-level result

@@ -5,7 +5,7 @@ namespace LocalAiServer.Services;
 
 /// <summary>
 /// Where a chat request actually goes: either the local engine on 127.0.0.1 or a remote
-/// OpenAI-compatible API. One shape for desktop chat, quick chat and browser chat.
+/// OpenAI-compatible API. One shape for desktop chat, quick chat and network chat.
 /// </summary>
 public sealed record ChatTarget(
     string BaseUrl,

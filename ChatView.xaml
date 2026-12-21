@@ -12,7 +12,7 @@
 
     <UserControl.Resources>
         <BooleanToVisibilityConverter x:Key="BoolVis" />
-        <!-- Full-colour emoji icons (same Segoe UI Emoji glyphs as the browser chat;
+        <!-- Full-colour emoji icons (same Segoe UI Emoji glyphs as the network chat;
              WPF renders colour emoji fonts monochrome, so they ship as PNGs). -->
         <BitmapImage x:Key="MicIcon" UriSource="/Assets/chat-mic.png" />
         <BitmapImage x:Key="CameraIcon" UriSource="/Assets/chat-camera.png" />
@@ -316,6 +316,8 @@
                                         Background="#D9161616"
                                         BorderThickness="0"
                                         Cursor="Hand"
+                                        Focusable="False"
+                                        IsTabStop="False"
                                         Click="RemoveAttachment_Click">
                                     <Button.Template>
                                         <ControlTemplate TargetType="Button">
@@ -354,7 +356,6 @@
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
-                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
                     <Grid Grid.Column="0">
@@ -378,7 +379,7 @@
                             Grid.Column="1"
                             ToolTip="Voice input (dictate a message)"
                             Style="{StaticResource BaseButton}"
-                            Opacity="0.45"
+                            IsEnabled="False"
                             Cursor="Hand"
                             MinWidth="44"
                             Margin="8,0,0,0"
@@ -394,6 +395,7 @@
                             Grid.Column="2"
                             ToolTip="Take a photo with the camera and attach it"
                             Style="{StaticResource BaseButton}"
+                            IsEnabled="False"
                             MinWidth="44"
                             Margin="8,0,0,0"
                             Click="Cam_Click">
@@ -418,22 +420,12 @@
                                RenderOptions.BitmapScalingMode="HighQuality" />
                     </Button>
 
-                    <!-- Stop while a reply (agent task) is running. -->
-                    <Button x:Name="StopBtn"
-                            Grid.Column="4"
-                            Content="Stop"
-                            Style="{StaticResource BaseButton}"
-                            MinWidth="60"
-                            Margin="8,0,0,0"
-                            Visibility="Collapsed"
-                            Click="Stop_Click" />
-
-                    <!-- Send normally. -->
+                    <!-- Send normally; becomes Stop while a reply (agent task) is running. -->
                     <Button x:Name="SendBtn"
-                            Grid.Column="5"
+                            Grid.Column="4"
                             Content="Send"
                             Style="{StaticResource AccentButton}"
-                            MinWidth="76"
+                            Width="84"
                             Margin="8,0,0,0"
                             Click="Send_Click" />
                 </Grid>

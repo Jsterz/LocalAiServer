@@ -47,10 +47,10 @@ public partial class MainWindow : Window
     private string? _lastLogKey;
     private int _dupLogCount;
 
-    // Queued log lines, drained to the log boxes in one batch on a timer (see FlushPendingLog).
+    // Queued log lines, drained to the log views in one batch on a timer (see FlushPendingLog).
     private readonly List<string> _pendingLog = [];
     private readonly DispatcherTimer _logTimer;
-    private int _logChars;
+    private string _logText = "";
     private int _logBigChars;
 
     private string _currentHotkey = HotkeyGesture.DefaultGesture;
@@ -90,7 +90,7 @@ public partial class MainWindow : Window
     private static readonly Regex LogTimestampRegex = new(@"^\d+(\.\d+){3}\s+[IEW]\s+", RegexOptions.Compiled);
     private static readonly Regex SplitPartRegex = new(@"-(\d{5})-of-\d{5}\.gguf$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private enum MenuPage { None, Settings, Status, About }
+    private enum MenuPage { None, Settings, Status, Ai, About }
 
     private MenuPage _activeMenuPage = MenuPage.None;
 
@@ -131,6 +131,7 @@ public partial class MainWindow : Window
         {
             case MenuPage.Settings: ShowSettingsPanel(); break;
             case MenuPage.Status: ShowStatusPanel(); break;
+            case MenuPage.Ai: ShowAiPanel(); break;
             case MenuPage.About: ShowAboutPanel(scrollToInstall: scrollToInstall); break;
         }
     }
@@ -150,8 +151,9 @@ public partial class MainWindow : Window
 
         _settingsService = settingsService;
         _server = server;
+        Topmost = settingsService.Settings.AlwaysOnTop;
 
-        // The browser chat server calls this from background threads, so it must
+        // The network chat server calls this from background threads, so it must
         // marshal the ModelCombo access to the UI thread (see GetModelNameForChat).
         Func<string> modelNameForChat = GetModelNameForChat;
 
@@ -167,7 +169,7 @@ public partial class MainWindow : Window
         MainChatView.Controller = _chatController;
         _chatController.PropertyChanged += ChatController_PropertyChanged;
 
-        // Browser chat on the LAN (page served while the app is open).
+        // Network chat on the LAN (page served while the app is open).
         _webChat = new WebChatServer(
             settingsProvider: () => _settingsService.Settings,
             stateProvider: () => _server.State,
@@ -188,8 +190,9 @@ public partial class MainWindow : Window
             chat: _chatController,
             resources: _resources,
             modelNameForChat: modelNameForChat);
-        _statusView.CloseRequested += () => { CancelPendingPanelShow(); HideStatusPanel(); };
+        _statusView.CloseRequested += CloseStatusPanel;
         _statusView.PopOutRequested += OpenStatusWindow;
+        _statusView.ExpandRequested += () => ExpandLog_Click(this, new RoutedEventArgs());
         StatusPanel.Child = _statusView;
 
         AboutVersionText.Text = AppInfo.VersionText;
@@ -270,7 +273,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            AppendLog("[app] Could not start the browser chat server: " + ex.Message);
+            AppendLog("[app] Could not start the network chat server: " + ex.Message);
         }
 
         if (_settingsService.Settings.IsRemoteMode)
@@ -302,25 +305,40 @@ public partial class MainWindow : Window
     private void MainWindow_Closing(object? sender, CancelEventArgs e)
     {
         if (_forceClose) return;
-        if (!_settingsService.Settings.MinimizeToTrayOnClose) return;
+
+        var settings = _settingsService.Settings;
+        if (!settings.MinimizeToTrayOnClose) return;
 
         e.Cancel = true;
-        Hide();
 
-        if (!_trayHintShown)
+        if (settings.MinimizeToTrayOnMinimize)
         {
-            _trayHintShown = true;
-            (System.Windows.Application.Current as App)?.Tray?
-                .ShowBalloon("Local AI Server", "Still running in the tray. Right-click the icon to exit.");
+            // Minimize to tray is also enabled, so closing hides to the tray as well.
+            Hide();
+            ShowTrayHintOnce();
+        }
+        else
+        {
+            // Only minimize-on-close is enabled: minimize normally to the taskbar.
+            WindowState = WindowState.Minimized;
         }
     }
 
     private void MainWindow_StateChanged(object? sender, EventArgs e)
     {
-        if (WindowState == WindowState.Minimized)
+        if (WindowState == WindowState.Minimized && _settingsService.Settings.MinimizeToTrayOnMinimize)
         {
             Hide();
+            ShowTrayHintOnce();
         }
+    }
+
+    private void ShowTrayHintOnce()
+    {
+        if (_trayHintShown) return;
+        _trayHintShown = true;
+        (System.Windows.Application.Current as App)?.Tray?
+            .ShowBalloon("Local AI Server", "Still running in the tray. Right-click the icon to exit.");
     }
 
     /// <summary>Restores the window from the tray.</summary>
@@ -330,8 +348,9 @@ public partial class MainWindow : Window
         Show();
         WindowState = WindowState.Normal;
         Activate();
+        // Briefly force the window forward, then keep the user's Always on top preference.
         Topmost = true;
-        Topmost = false;
+        Topmost = _settingsService.Settings.AlwaysOnTop;
         Focus();
         MainChatView.FocusInput();
         UpdateTaskTopmost();
@@ -396,11 +415,8 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Opening the menu slides it leftwards from the right edge, and (when there is
-        // room for the split layout) expands its first item (Settings) to the left. In a
-        // narrow window the menu itself is the page and a full-width Settings would cover
-        // it immediately.
-        ShowMenuPanel(onShown: IsSideBySideLayout ? ShowSettingsPanel : null);
+        // Opening the menu only slides the sidebar in; a tab opens when the user picks it.
+        ShowMenuPanel();
 
         UpdateMenuButtonState();
         UpdateMenuTabStates();
@@ -502,10 +518,19 @@ public partial class MainWindow : Window
     private void CloseMenuAndSettings()
     {
         CancelPendingPanelShow();
-        HideSettingsPanel(animate: false);
-        HideAboutPanel(animate: false);
-        HideStatusPanel(animate: false);
-        HideMenuPanel(animate: true);
+
+        // Two-tier retraction: when a page panel is expanded it slides closed first, and
+        // only once it has fully retracted does the menu itself slide away. With no page
+        // open the menu closes straight away.
+        Action closeMenu = () => HideMenuPanel(animate: true);
+        switch (_activeMenuPage)
+        {
+            case MenuPage.Settings: HideSettingsPanel(animate: true, onHidden: closeMenu); break;
+            case MenuPage.Status: HideStatusPanel(animate: true, onHidden: closeMenu); break;
+            case MenuPage.Ai: HideAiPanel(animate: true, onHidden: closeMenu); break;
+            case MenuPage.About: HideAboutPanel(animate: true, onHidden: closeMenu); break;
+            default: closeMenu(); break;
+        }
         UpdateMenuTabStates();
     }
 
@@ -522,9 +547,11 @@ public partial class MainWindow : Window
     /// <summary>Highlights the menu tab whose page is currently open.</summary>
     private void UpdateMenuTabStates()
     {
+        ApplyMenuTabState(StatusTab, _activeMenuPage == MenuPage.Status,
+            "TabStatusBrush", "TabStatusBorderBrush");
         ApplyMenuTabState(SettingsTab, _activeMenuPage == MenuPage.Settings,
             "TabSettingsBrush", "TabSettingsBorderBrush");
-        ApplyMenuTabState(StatusTab, _activeMenuPage == MenuPage.Status,
+        ApplyMenuTabState(AiTab, _activeMenuPage == MenuPage.Ai,
             "TabStatusBrush", "TabStatusBorderBrush");
         ApplyMenuTabState(AboutTab, _activeMenuPage == MenuPage.About,
             "TabAboutBrush", "TabAboutBorderBrush");
@@ -556,8 +583,12 @@ public partial class MainWindow : Window
 
     private void MenuSettings_Click(object sender, RoutedEventArgs e)
     {
-        // Tabs always select their page (never toggle it closed) so the menu keeps
-        // a visible active tab, like the reference layout.
+        if (IsMenuPageOpen(MenuPage.Settings))
+        {
+            CloseSettings_Click(sender, e);
+            return;
+        }
+
         ShowSettingsPanel();
     }
 
@@ -568,10 +599,51 @@ public partial class MainWindow : Window
         HideSettingsPanel();
     }
 
-    private void MenuStatus_Click(object sender, RoutedEventArgs e) => ShowStatusPanel();
+    private void MenuStatus_Click(object sender, RoutedEventArgs e)
+    {
+        if (IsMenuPageOpen(MenuPage.Status))
+        {
+            CloseStatusPanel();
+            return;
+        }
 
+        ShowStatusPanel();
+    }
 
-    private void MenuAbout_Click(object sender, RoutedEventArgs e) => ShowAboutPanel();
+    private void CloseStatusPanel()
+    {
+        CancelPendingPanelShow();
+        HideStatusPanel();
+    }
+
+    private void MenuAi_Click(object sender, RoutedEventArgs e)
+    {
+        if (IsMenuPageOpen(MenuPage.Ai))
+        {
+            CloseAi_Click(sender, e);
+            return;
+        }
+
+        ShowAiPanel();
+    }
+
+    /// <summary>✕ in the AI tab header: back to the menu (which stays open underneath).</summary>
+    private void CloseAi_Click(object sender, RoutedEventArgs e)
+    {
+        CancelPendingPanelShow();
+        HideAiPanel();
+    }
+
+    private void MenuAbout_Click(object sender, RoutedEventArgs e)
+    {
+        if (IsMenuPageOpen(MenuPage.About))
+        {
+            CloseAbout_Click(sender, e);
+            return;
+        }
+
+        ShowAboutPanel();
+    }
 
     /// <summary>✕ in the About tab header: back to the menu (which stays open underneath).</summary>
     private void CloseAbout_Click(object sender, RoutedEventArgs e)
@@ -579,6 +651,16 @@ public partial class MainWindow : Window
         CancelPendingPanelShow();
         HideAboutPanel();
     }
+
+    /// <summary>True when the menu item for <paramref name="page"/> is currently open.</summary>
+    private bool IsMenuPageOpen(MenuPage page) => page switch
+    {
+        MenuPage.Settings => _activeMenuPage == page || SettingsPanel.Visibility == Visibility.Visible,
+        MenuPage.Status => _activeMenuPage == page || StatusPanel.Visibility == Visibility.Visible,
+        MenuPage.Ai => _activeMenuPage == page || AiPanel.Visibility == Visibility.Visible,
+        MenuPage.About => _activeMenuPage == page || AboutPanel.Visibility == Visibility.Visible,
+        _ => false
+    };
 
     // Wheel over any card control (text box, combo box, ...) scrolls the page, so cards
     // below the fold are always reachable; a scrollable text box keeps its own wheel first.
@@ -797,7 +879,7 @@ public partial class MainWindow : Window
             _ => string.IsNullOrEmpty(modelName) ? "No model selected" : modelName
         };
 
-        // Same state messages as the chat hints and the browser chat page.
+        // Same state messages as the chat hints and the network chat page.
         _chatController.Subtitle = state switch
         {
             ServerState.Running => "Send a message to start chatting.",
@@ -812,11 +894,11 @@ public partial class MainWindow : Window
     }
 
     // ---------------------------------------------------------------------
-    // Browser chat (LAN page served while the app is open; chat needs the engine)
+    // Network chat (LAN page served while the app is open; chat needs the engine)
     // ---------------------------------------------------------------------
 
     /// <summary>
-    /// Model name for chat requests. Safe to call from any thread: the browser chat
+    /// Model name for chat requests. Safe to call from any thread: the network chat
     /// server asks from socket-handler threads, and ModelCombo (a DispatcherObject)
     /// throws when touched off the UI thread.
     /// </summary>
@@ -838,7 +920,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Keeps the browser page served whenever browser chat is enabled (the page itself
+    /// Keeps the browser page served whenever network chat is enabled (the page itself
     /// shows the shared state messages and refuses chat while the AI server is
     /// stopped/starting, then reconnects automatically once the server starts again).
     /// </summary>
@@ -872,12 +954,12 @@ public partial class MainWindow : Window
             return;
         }
 
-        WebChatText.Text = (settings.WebChatLoopbackOnly ? "Local browser chat: " : "Network chat: ") + url;
+        WebChatText.Text = (settings.WebChatLoopbackOnly ? "Local network chat: " : "Network chat: ") + url;
         WebChatText.Visibility = Visibility.Visible;
     }
 
     /// <summary>
-    /// One-time elevated helper: adds a Windows Firewall inbound rule for the browser-chat
+    /// One-time elevated helper: adds a Windows Firewall inbound rule for the network-chat
     /// port on Domain/Private networks, restricted to the local subnet. Needed because
     /// Windows Firewall blocks unsolicited inbound connections to a newly listening app
     /// by default (which is why the page works on this PC but not from other devices).
@@ -886,20 +968,20 @@ public partial class MainWindow : Window
     {
         if (_settingsService.Settings.WebChatLoopbackOnly)
         {
-            AppendLog("[app] Loopback-only browser chat is on, so no Windows Firewall rule is needed (only this PC can connect on 127.0.0.1).");
+            AppendLog("[app] Loopback-only network chat is on, so no Windows Firewall rule is needed (only this PC can connect on 127.0.0.1).");
             return;
         }
 
         var port = _settingsService.Settings.WebChatPort;
         var command =
-            "Get-NetFirewallRule -DisplayName 'LocalAiServer Browser Chat' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; " +
-            $"New-NetFirewallRule -DisplayName 'LocalAiServer Browser Chat' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -RemoteAddress LocalSubnet -Profile Domain,Private | Out-Null";
+            "Get-NetFirewallRule -DisplayName 'LocalAiServer Network Chat' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; " +
+            $"New-NetFirewallRule -DisplayName 'LocalAiServer Network Chat' -Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} -RemoteAddress LocalSubnet -Profile Domain,Private | Out-Null";
 
         try
         {
             StartElevatedPowerShell(command);
             AppendLog($"[app] Requested a Windows Firewall rule for network chat port {port} (approve the admin prompt). " +
-                      "Other devices on this network should then reach the browser chat page.");
+                      "Other devices on this network should then reach the network chat page.");
         }
         catch (Exception ex)
         {
@@ -926,7 +1008,7 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// Best-effort removal of every Windows Firewall permission granted to this
-    /// app: the named browser-chat rule added by <see cref="AllowFirewall_Click"/>
+    /// app: the named network-chat rule added by <see cref="AllowFirewall_Click"/>
     /// and the program rules Windows itself created for LocalAiServer.exe when
     /// the user allowed the app through its firewall prompt (one per profile,
     /// easily a pile over time). Runs elevated like the add helper; the caller
@@ -938,7 +1020,7 @@ public partial class MainWindow : Window
         var exe = Environment.ProcessPath ?? "";
         var exeLiteral = "'" + exe.Replace("'", "''") + "'";
         var command =
-            "Get-NetFirewallRule -DisplayName 'LocalAiServer Browser Chat','Local AI Server' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; " +
+            "Get-NetFirewallRule -DisplayName 'LocalAiServer Network Chat','Local AI Server' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; " +
             "Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | " +
             $"Where-Object {{ $_.Program -eq {exeLiteral} -or $_.Program -like '*\\LocalAiServer.exe' }} | " +
             "Get-NetFirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue";
@@ -1453,6 +1535,7 @@ public partial class MainWindow : Window
             SettingsPanel.Margin = menuOffset;
             AboutPanel.Margin = menuOffset;
             StatusPanel.Margin = menuOffset;
+            AiPanel.Margin = menuOffset;
         }
         else
         {
@@ -1460,11 +1543,13 @@ public partial class MainWindow : Window
             SettingsPanel.Margin = new Thickness(0);
             AboutPanel.Margin = new Thickness(0);
             StatusPanel.Margin = new Thickness(0);
+            AiPanel.Margin = new Thickness(0);
         }
 
         SettingsPanel.Width = _sidePanelWidth;
         AboutPanel.Width = _sidePanelWidth;
         StatusPanel.Width = _sidePanelWidth;
+        AiPanel.Width = _sidePanelWidth;
     }
 
     private void ShowSettingsPanel()
@@ -1485,10 +1570,17 @@ public partial class MainWindow : Window
             HideStatusPanel(animate: true, onHidden: ShowPendingPanel);
             return;
         }
+        if (_activeMenuPage == MenuPage.Ai)
+        {
+            _pendingMenuPage = MenuPage.Settings;
+            HideAiPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
         CancelPendingPanelShow();
 
         HideAboutPanel(animate: false);
         HideStatusPanel(animate: false);
+        HideAiPanel(animate: false);
         LoadSettingsIntoPanel();
 
         _activeMenuPage = MenuPage.Settings;
@@ -1573,10 +1665,18 @@ public partial class MainWindow : Window
             HideStatusPanel(animate: true, onHidden: ShowPendingPanel);
             return;
         }
+        if (_activeMenuPage == MenuPage.Ai)
+        {
+            _pendingMenuPage = MenuPage.About;
+            _pendingScrollToInstall = scrollToInstall;
+            HideAiPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
         CancelPendingPanelShow();
 
         HideSettingsPanel(animate: false);
         HideStatusPanel(animate: false);
+        HideAiPanel(animate: false);
 
         _activeMenuPage = MenuPage.About;
         UpdatePanelWidths();
@@ -1791,16 +1891,25 @@ public partial class MainWindow : Window
             HideAboutPanel(animate: true, onHidden: ShowPendingPanel);
             return;
         }
+        if (_activeMenuPage == MenuPage.Ai)
+        {
+            _pendingMenuPage = MenuPage.Status;
+            HideAiPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
         CancelPendingPanelShow();
 
         HideSettingsPanel(animate: false);
         HideAboutPanel(animate: false);
+        HideAiPanel(animate: false);
 
         _activeMenuPage = MenuPage.Status;
         UpdatePanelWidths();
 
         // Opens anchored to the menu's left edge and expands leftwards, like Settings.
         ShowMenuPanelIfHidden();
+        FlushPendingLog();
+        _statusView.SetLogText(_logText);
         StatusPanel.Visibility = Visibility.Visible;
         var showAnimation = new DoubleAnimation(0, _sidePanelWidth, TimeSpan.FromMilliseconds(180))
         {
@@ -1857,6 +1966,90 @@ public partial class MainWindow : Window
         StatusPanel.BeginAnimation(WidthProperty, animation);
     }
 
+    private void ShowAiPanel()
+    {
+        // Switching tabs: contract the currently open tab first (see ShowSettingsPanel).
+        if (_activeMenuPage == MenuPage.Settings)
+        {
+            _pendingMenuPage = MenuPage.Ai;
+            HideSettingsPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
+        if (_activeMenuPage == MenuPage.Status)
+        {
+            _pendingMenuPage = MenuPage.Ai;
+            HideStatusPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
+        if (_activeMenuPage == MenuPage.About)
+        {
+            _pendingMenuPage = MenuPage.Ai;
+            HideAboutPanel(animate: true, onHidden: ShowPendingPanel);
+            return;
+        }
+        CancelPendingPanelShow();
+
+        HideSettingsPanel(animate: false);
+        HideStatusPanel(animate: false);
+        HideAboutPanel(animate: false);
+        LoadSettingsIntoPanel();
+
+        _activeMenuPage = MenuPage.Ai;
+        UpdatePanelWidths();
+
+        // Opens anchored to the menu's left edge and expands leftwards, like Settings.
+        ShowMenuPanelIfHidden();
+        AiPanel.Visibility = Visibility.Visible;
+        var showAnimation = new DoubleAnimation(0, _sidePanelWidth, TimeSpan.FromMilliseconds(180))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+        };
+        showAnimation.Completed += (_, _) =>
+        {
+            AiPanel.BeginAnimation(WidthProperty, null);
+            AiPanel.Width = _sidePanelWidth;
+        };
+        AiPanel.BeginAnimation(WidthProperty, showAnimation);
+        UpdateMenuButtonState();
+        UpdateMenuTabStates();
+    }
+
+    private void HideAiPanel(bool animate = true, Action? onHidden = null)
+    {
+        if (_activeMenuPage == MenuPage.Ai)
+        {
+            _activeMenuPage = MenuPage.None;
+            UpdateMenuTabStates();
+        }
+
+        if (AiPanel.Visibility != Visibility.Visible)
+        {
+            onHidden?.Invoke();
+            return;
+        }
+
+        if (!animate)
+        {
+            AiPanel.BeginAnimation(WidthProperty, null);
+            AiPanel.Width = _sidePanelWidth;
+            AiPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var animation = new DoubleAnimation(AiPanel.ActualWidth, 0, TimeSpan.FromMilliseconds(150))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn }
+        };
+        animation.Completed += (_, _) =>
+        {
+            AiPanel.Visibility = Visibility.Collapsed;
+            AiPanel.BeginAnimation(WidthProperty, null);
+            AiPanel.Width = _sidePanelWidth;
+            onHidden?.Invoke();
+        };
+        AiPanel.BeginAnimation(WidthProperty, animation);
+    }
+
     /// <summary>Applies an action to the docked Status panel and, once created, the pop-out's Status view.</summary>
     private void ForEachStatusView(Action<StatusView> action)
     {
@@ -1897,7 +2090,7 @@ public partial class MainWindow : Window
         // Drain queued lines first, then seed from the main log (the pop-out only
         // receives live batches while visible, so re-seeding avoids gaps/dupes).
         FlushPendingLog();
-        _statusWindow.SetLogText(LogBox.Text);
+        _statusPopupView?.SetLogText(_logText);
 
         // Popping out takes over from the docked panel: close the main window's menu
         // (and with it the docked Status panel) behind the pop-out.
@@ -1959,8 +2152,6 @@ public partial class MainWindow : Window
         // (and is exactly what you need while installing one), so these stay available.
         RefreshModelsBtn.IsEnabled = true;
         OpenModelsFolderBtn.IsEnabled = true;
-        ExportLogBtn.IsEnabled = true;
-        ExpandLogBtn.IsEnabled = true;
 
         MainChatView.NoEngineInstalled = missing;
         _quickChat.NoEngineInstalled = missing;
@@ -2026,7 +2217,9 @@ public partial class MainWindow : Window
         SystemPromptBox.Text = settings.SystemPrompt;
 
         RunAtStartupCheck.IsChecked = settings.RunAtStartup;
-        MinimizeToTrayCheck.IsChecked = settings.MinimizeToTrayOnClose;
+        MinimizeToTrayCheck.IsChecked = settings.MinimizeToTrayOnMinimize;
+        MinimizeOnCloseCheck.IsChecked = settings.MinimizeToTrayOnClose;
+        AlwaysOnTopCheck.IsChecked = settings.AlwaysOnTop;
         OnlineModeCheck.IsChecked = settings.OnlineMode;
         KeepOnTopDuringTaskCheck.IsChecked = settings.KeepWindowOnTopDuringTask;
         BypassConfirmationsCheck.IsChecked = settings.BypassToolConfirmations;
@@ -2061,9 +2254,10 @@ public partial class MainWindow : Window
         {
             foreach (var preset in RemoteProviderCatalog.Presets) RemoteProviderCombo.Items.Add(preset.Name);
         }
+        var providerName = RemoteProviderCatalog.Find(settings.RemoteProvider)?.Name ?? settings.RemoteProvider;
         var providerIndex = RemoteProviderCatalog.Presets
             .ToList()
-            .FindIndex(p => string.Equals(p.Name, settings.RemoteProvider, StringComparison.OrdinalIgnoreCase));
+            .FindIndex(p => string.Equals(p.Name, providerName, StringComparison.OrdinalIgnoreCase));
         RemoteProviderCombo.SelectedIndex = providerIndex >= 0 ? providerIndex : 0;
 
         RemoteBaseUrlBox.Text = settings.RemoteBaseUrl ?? "";
@@ -2083,6 +2277,7 @@ public partial class MainWindow : Window
         ThemeManager.Apply(settings.Theme);
         UpdateAiSourceUi();
         UpdateRecommendationLabels();
+        UpdateTaskTopmost();
     }
 
     /// <summary>
@@ -2094,7 +2289,9 @@ public partial class MainWindow : Window
     private void UpdateAiSourceUi()
     {
         var remote = _settingsService.Settings.IsRemoteMode;
-        RemotePanel.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
+        var remoteVisibility = remote ? Visibility.Visible : Visibility.Collapsed;
+        RemotePanel.Visibility = remoteVisibility;
+        RemoteModelsPanel.Visibility = remoteVisibility;
         ToggleBtn.Visibility = remote ? Visibility.Collapsed : Visibility.Visible;
         var localVisibility = remote ? Visibility.Collapsed : Visibility.Visible;
         EngineLabel.Visibility = localVisibility;
@@ -2611,40 +2808,15 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RemoteDelete_Click(object sender, RoutedEventArgs e)
-    {
-        if (ConfirmDialog.Ask(this, "Delete remote profile",
-                "Clear the remote API key, the selected model and the cached model list?\n\n" +
-                "The provider and base URL are reset to that provider's preset. This cannot be undone.") != ConfirmResult.Approve)
-        {
-            return;
-        }
-
-        var settings = _settingsService.Settings;
-        settings.RemoteApiKeyProtected = "";
-        settings.RemoteModel = "";
-        settings.RemoteModelCache = new List<string>();
-        settings.RemoteBaseUrl = RemoteProviderCatalog.DefaultBaseUrl(settings.RemoteProvider);
-        _settingsService.Save();
-
-        RemoteApiKeyBox.Password = "";
-        RemoteApiKeyTextBox.Text = "";
-        RemoteBaseUrlBox.Text = settings.RemoteBaseUrl;
-        PopulateRemoteModelCombo(settings.RemoteModelCache, settings.RemoteModel);
-        RemoteStatusText.Text = "Profile cleared.";
-        AppendLog("[app] Remote profile cleared (API key, model and cached model list removed).");
-        _ = RefreshModelsAsync();
-        UpdateServerUi();
-        _chatController.RefreshAvailability();
-    }
-
     private void BehaviorCheck_Changed(object sender, RoutedEventArgs e)
     {
         if (_loadingSettings) return;
 
         var settings = _settingsService.Settings;
         settings.RunAtStartup = RunAtStartupCheck.IsChecked == true;
-        settings.MinimizeToTrayOnClose = MinimizeToTrayCheck.IsChecked == true;
+        settings.MinimizeToTrayOnMinimize = MinimizeToTrayCheck.IsChecked == true;
+        settings.MinimizeToTrayOnClose = MinimizeOnCloseCheck.IsChecked == true;
+        settings.AlwaysOnTop = AlwaysOnTopCheck.IsChecked == true;
         settings.OnlineMode = OnlineModeCheck.IsChecked == true;
         settings.KeepWindowOnTopDuringTask = KeepOnTopDuringTaskCheck.IsChecked == true;
         settings.BypassToolConfirmations = BypassConfirmationsCheck.IsChecked == true;
@@ -2654,7 +2826,7 @@ public partial class MainWindow : Window
         settings.AllowBrowserPcRead = AllowBrowserPcReadCheck.IsChecked == true;
 
         // Clicking Online mode rewrites the system prompt to match the new mode.
-        // Guarded by sender: this handler is shared by all GENERAL checkboxes.
+        // Guarded by sender: this handler is shared by all Settings checkboxes.
         if (ReferenceEquals(sender, OnlineModeCheck))
         {
             settings.SystemPrompt = AppSettings.DefaultSystemPrompt(settings.OnlineMode);
@@ -2664,8 +2836,8 @@ public partial class MainWindow : Window
         _settingsService.Save();
         StartupManager.Apply(settings.RunAtStartup);
         UpdateWebChatServer();
-        // Toggling "keep on top" applies (or stops applying) to a task already running.
-        if (ReferenceEquals(sender, KeepOnTopDuringTaskCheck)) UpdateTaskTopmost();
+        // Always on top and "keep on top while a task runs" apply immediately.
+        UpdateTaskTopmost();
     }
 
     private void ChatController_PropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -2683,9 +2855,11 @@ public partial class MainWindow : Window
     /// </summary>
     private void UpdateTaskTopmost()
     {
-        var wantMainTopmost = _settingsService.Settings.KeepWindowOnTopDuringTask
-                              && _chatController.IsStreaming
-                              && !_quickChat.IsVisible;
+        var settings = _settingsService.Settings;
+        var wantMainTopmost = settings.AlwaysOnTop
+                              || (settings.KeepWindowOnTopDuringTask
+                                  && _chatController.IsStreaming
+                                  && !_quickChat.IsVisible);
         if (Topmost != wantMainTopmost) Topmost = wantMainTopmost;
     }
 
@@ -2937,7 +3111,9 @@ public partial class MainWindow : Window
         settings.ChatHistoryMessageLimit = defaults.ChatHistoryMessageLimit;
         settings.SystemPrompt = defaults.SystemPrompt;
         settings.RunAtStartup = defaults.RunAtStartup;
+        settings.MinimizeToTrayOnMinimize = defaults.MinimizeToTrayOnMinimize;
         settings.MinimizeToTrayOnClose = defaults.MinimizeToTrayOnClose;
+        settings.AlwaysOnTop = defaults.AlwaysOnTop;
         settings.OnlineMode = defaults.OnlineMode;
         settings.KeepWindowOnTopDuringTask = defaults.KeepWindowOnTopDuringTask;
         settings.BypassToolConfirmations = defaults.BypassToolConfirmations;
@@ -2975,7 +3151,7 @@ public partial class MainWindow : Window
             catch (Exception ex)
             {
                 AppendLog("[app] Could not remove the Windows Firewall rules: " + ex.Message +
-                          " (if you cancelled the admin prompt, remove the 'LocalAiServer Browser Chat' / LocalAiServer.exe rules manually in Windows Firewall).");
+                          " (if you cancelled the admin prompt, remove the 'LocalAiServer Network Chat' / LocalAiServer.exe rules manually in Windows Firewall).");
             }
         }
 
@@ -3092,18 +3268,15 @@ public partial class MainWindow : Window
         _pendingLog.Clear();
 
         var text = batch.ToString();
-        LogBox.AppendText(text);
-        _logChars += text.Length;
-        if (_logChars > MaxLogLength)
-        {
-            var trimmed = TrimLogText(LogBox.Text);
-            LogBox.Text = trimmed;
-            _logChars = trimmed.Length;
-        }
-        LogBox.ScrollToEnd();
+        _logText += text;
+        if (_logText.Length > MaxLogLength) _logText = TrimLogText(_logText);
+
+        // Docked and pop-out Status logs receive the same live batches.
+        _statusView.AppendLogBatch(text);
+        _statusPopupView?.AppendLogBatch(text);
 
         // The expanded log is a second full buffer: only keep it in step while it
-        // is actually visible (ExpandLog_Click re-syncs it from LogBox when shown).
+        // is actually visible (ExpandLog_Click re-syncs it from _logText when shown).
         if (LogOverlay.Visibility == Visibility.Visible)
         {
             LogBoxBig.AppendText(text);
@@ -3116,9 +3289,6 @@ public partial class MainWindow : Window
             }
             LogBoxBig.ScrollToEnd();
         }
-
-        // Status pop-out log: same live-batch treatment (no-op while hidden; reopening re-seeds).
-        _statusWindow?.AppendLogBatch(text);
     }
 
     private static string TrimLogText(string text)
@@ -3145,11 +3315,11 @@ public partial class MainWindow : Window
 
     private void ExpandLog_Click(object sender, RoutedEventArgs e)
     {
-        // Drain any just-queued lines into LogBox first, then mirror it in one copy.
+        // Drain any just-queued lines first, then mirror the canonical log in one copy.
         FlushPendingLog();
         LogOverlay.Visibility = Visibility.Visible;
-        LogBoxBig.Text = LogBox.Text;
-        _logBigChars = _logChars;
+        LogBoxBig.Text = _logText;
+        _logBigChars = _logText.Length;
         LogBoxBig.ScrollToEnd();
         LogBoxBig.Focus();
     }
@@ -3170,7 +3340,7 @@ public partial class MainWindow : Window
         {
             // Include any lines batched in the last 120 ms, as before batching.
             FlushPendingLog();
-            File.WriteAllText(dialog.FileName, LogBox.Text);
+            File.WriteAllText(dialog.FileName, _logText);
             AppendLog($"[app] Log exported to {dialog.FileName}");
         }
         catch (Exception ex)
@@ -3186,10 +3356,51 @@ public partial class MainWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape && LogOverlay.Visibility == Visibility.Visible)
+        if (e.Key != Key.Escape) return;
+
+        // The quick-chat hotkey capture button handles its own Esc (cancels capture).
+        if (_capturingHotkey) return;
+
+        if (LogOverlay.Visibility == Visibility.Visible)
         {
             LogOverlay.Visibility = Visibility.Collapsed;
             e.Handled = true;
+            return;
+        }
+
+        // A dropdown consumes the first Esc to close itself before the page closes.
+        if (ThemeCombo.IsDropDownOpen || AiSourceCombo.IsDropDownOpen ||
+            RemoteProviderCombo.IsDropDownOpen || RemoteModelCombo.IsDropDownOpen ||
+            EngineCombo.IsDropDownOpen || ModelCombo.IsDropDownOpen)
+        {
+            return;
+        }
+
+        if (_activeMenuPage == MenuPage.None)
+        {
+            var hadPendingPage = _pendingMenuPage != MenuPage.None;
+            if (hadPendingPage) CancelPendingPanelShow();
+
+            if (MenuPanel.Visibility == Visibility.Visible && !_menuClosing)
+            {
+                CloseMenuAndSettings();
+                e.Handled = true;
+            }
+            else if (hadPendingPage)
+            {
+                e.Handled = true;
+            }
+
+            return;
+        }
+
+        e.Handled = true;
+        switch (_activeMenuPage)
+        {
+            case MenuPage.Settings: CloseSettings_Click(this, e); break;
+            case MenuPage.Status: CloseStatusPanel(); break;
+            case MenuPage.Ai: CloseAi_Click(this, e); break;
+            case MenuPage.About: CloseAbout_Click(this, e); break;
         }
     }
 

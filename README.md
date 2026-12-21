@@ -4,12 +4,12 @@ Local AI Server is a Windows desktop chat app for a local AI engine (Basalt,
 llama.cpp or Ollama) or a remote OpenAI-compatible API. It also lets the model
 use your PC for tasks, with confirmation.
 
-**v0.3 is a self-contained Windows x64 executable: no .NET SDK or .NET Desktop
+**v0.4 is a self-contained Windows x64 executable: no .NET SDK or .NET Desktop
 Runtime is required.** A local engine starts only when you press **Start**.
 
 ## Quick start
 
-Run `LocalAiServer.exe` (v0.3, Windows 10/11 x64) from its own folder; settings
+Run `LocalAiServer.exe` (v0.4, Windows 10/11 x64) from its own folder; settings
 and default folders live next to it.
 
 ### Local AI
@@ -24,17 +24,19 @@ and default folders live next to it.
    - **Ollama** — install [Ollama](https://ollama.com/download) and run
      `ollama pull llama3.1`.
 2. Press **Re-check** on the no-engine banner if needed, then pick the engine
-   and model in **Settings** (☰ menu). Full steps are in ☰ menu → **About**.
+   and model in **AI** (☰ menu). Full steps are in ☰ menu → **About**.
 3. Press **Start** (header or tray) to load the model, then chat. Basalt creates
    its Python `.venv` on first Start (one-time, needs network). For Ollama,
    Start adopts a running server; Stop leaves it running.
 
 ### Remote API
 
-1. **Settings** → **AI Engine** → **AI source** → **Remote API**.
-2. Choose a provider (Gemini, OpenAI, OpenRouter, Groq, Mistral, DeepSeek, xAI
-   or Custom), then enter the API key and model. Base URL is editable;
-   **Refresh** lists models or type one, and **Test connection** checks the key.
+1. ☰ menu → **AI** → **AI source** → **Remote API**.
+2. Choose a provider (Anthropic, Baseten, Cerebras, Cloudflare, DeepSeek,
+   Fireworks AI, Gemini, Groq, Mistral AI, Modal, Nvidia, OpenAI, OpenCode,
+   OpenRouter, SiliconFlow, Together AI, Tokenharbor, Z.ai or Custom), then
+   enter the API key and model. Base URL is editable; **Refresh** lists models
+   or type one, and **Test connection** checks the key.
 3. Chat immediately — no engine or Start needed. Status bar shows `Remote API`
    and `<provider> · <host> · <model>`.
 
@@ -47,7 +49,7 @@ and default folders live next to it.
   draft), or paste an image with Ctrl+V. Click to expand; right-click to copy.
 - **Quick Chat** — <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>&#96;</kbd> (or
   single-click the tray icon) toggles the popup. It shares the main conversation;
-  Esc or clicking away hides it. Change or clear the hotkey in Settings → General.
+  Esc or clicking away hides it. Change or clear the hotkey in Settings → Startup & Window.
 - **Confirmations** — PC actions (open apps/URLs, run PowerShell,
   read/write/delete/download files, click/type/scroll) ask Allow/Deny.
   Approving the first action covers the rest of that task; audio, fullscreen,
@@ -55,15 +57,16 @@ and default folders live next to it.
   is off by default and not recommended.
 - **Stop** unloads any models this app loaded into an Ollama server (via
   `keep_alive=0`) but leaves an external Ollama server process running.
-- **Tray** — minimizing hides to the tray; closing hides it only when
-  **Minimize to tray when closing the window** is on (otherwise it exits).
+- **Tray** — **Minimize to tray** hides to the tray when minimizing; **Minimize
+  on close** minimizes on close instead of exiting (to the tray when Minimize
+  to tray is also on). **Always on top** pins the window above others.
   Single-click toggles Quick Chat, double-click restores the main window, and
   right-click has **Open LocalAiServer**, **Quick chat**, **Start server** /
   **Stop server** and **Exit**.
-- **Logs and Status** — the live log has **Expand** (Esc closes) and **Export**
-  (default `LocalAiServer-system.log` on the Desktop). ☰ menu → **Status** shows
-  four live cards plus **Copy Diagnostics** and **Pop out** (with **Always on
-  top**).
+- **Logs and Status** — ☰ menu → **Status** shows four live cards with the
+  server log beneath them (**Expand** with Esc to close, **Copy**, **Export**
+  defaulting to `LocalAiServer-system.log` on the Desktop) plus **Copy
+  Diagnostics** and **Pop out** (with **Always on top**).
 - **Resources** — put reference documents in `Resources`; the model checks them
   first when answering.
 
@@ -81,18 +84,18 @@ and default folders live next to it.
 > re-enter it if you move to another PC or Windows account.
 
 > [!WARNING]
-> **LAN browser chat has no password.** While the app is open, chat is served
+> **LAN network chat has no password.** While the app is open, chat is served
 > at `http://<this PC's LAN IP>:8081` (clickable in the status bar). Anyone on
-> your network can chat. **Allow browser chat to READ this PC** is **on by
+> your network can chat. **Allow network chat to READ this PC** is **on by
 > default**: browsers can list and read files and take screenshots (read-only;
 > no write, delete, run, click or type tools). Turn it off on untrusted networks.
 
 - **Firewall and loopback** — other devices need Settings → Network Chat →
   **Allow through Windows Firewall…** (Domain/Private, local subnet, admin
-  prompt). **Allow browser chat on this PC only (127.0.0.1; no LAN access)** is
+  prompt). **Allow network chat on this PC only (127.0.0.1; no LAN access)** is
   off by default; when on, the page is only at `http://127.0.0.1:<port>`, other
   devices cannot connect, and no Windows Firewall rule is needed (the button is
-  disabled). **Use HTTPS (self-signed)** is optional. Local-mode browser chat
+  disabled). **Use HTTPS (self-signed)** is optional. Local-mode network chat
   needs the server running; Remote mode needs no Start.
 
 ## Troubleshooting and build

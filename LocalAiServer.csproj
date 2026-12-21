@@ -13,7 +13,7 @@
     <ApplicationManifest>app.manifest.xml</ApplicationManifest>
     <Product>Local AI Server</Product>
     <AssemblyTitle>Local AI Server</AssemblyTitle>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <NoWarn>$(NoWarn);WFO0003</NoWarn>
     <!-- Restore RID assets for both debug and release so Clean/Publish do not fail after switching configurations. -->

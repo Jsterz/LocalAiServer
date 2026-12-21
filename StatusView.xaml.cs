@@ -14,11 +14,12 @@ using System.Windows.Shapes;
 using System.Windows.Threading;
 using LocalAiServer.Models;
 using LocalAiServer.Services;
+using Microsoft.Win32;
 
 namespace LocalAiServer;
 
 /// <summary>
-/// The menu Status panel: live app/engine (or remote API) usage and LAN browser-chat
+/// The menu Status panel: live app/engine (or remote API) usage and LAN network-chat
 /// sessions, laid out as four cards (App Status, Engine / Remote API, Network Chat,
 /// PC Environment) with label/value pairs, pills and bars. Refreshes on a timer
 /// only while visible (see <see cref="SetActive"/>). The fuller counters that do not
@@ -26,6 +27,9 @@ namespace LocalAiServer;
 /// </summary>
 public partial class StatusView : UserControl
 {
+    private const int MaxLogLength = 200_000;
+    private const double MinLogHeight = 200;
+
     private static readonly Process CurrentProcess = Process.GetCurrentProcess();
 
     private readonly Func<AppSettings> _settingsProvider;
@@ -64,6 +68,7 @@ public partial class StatusView : UserControl
     private DateTime _gpuAt = DateTime.MinValue;
     private bool _gpuLoading;
     private bool _envLoading;
+    private int _logChars;
 
     public StatusView(
         Func<AppSettings> settingsProvider,
@@ -81,6 +86,40 @@ public partial class StatusView : UserControl
         _resources = resources;
         _modelNameForChat = modelNameForChat;
         _timer.Tick += (_, _) => Refresh();
+
+        // The page fills the viewport when it fits (the server log stretches to the
+        // bottom); when it does not fit, the page keeps its natural minimum height and
+        // the outer ScrollViewer provides the vertical scrollbar.
+        StatusPageScroll.SizeChanged += (_, _) => UpdateStatusPageHeight();
+        StatusCardsPanel.SizeChanged += (_, _) => UpdateStatusPageHeight();
+        Loaded += (_, _) => UpdateStatusPageHeight();
+    }
+
+    private bool _updatingStatusPageHeight;
+
+    private void UpdateStatusPageHeight()
+    {
+        if (_updatingStatusPageHeight || StatusPageScroll.ActualHeight <= 0) return;
+
+        var cardsHeight = StatusCardsPanel.DesiredSize.Height;
+        if (cardsHeight <= 0) return;
+
+        var rows = StatusRoot.RowDefinitions;
+        var minTotal = rows[0].ActualHeight + cardsHeight + rows[2].ActualHeight + MinLogHeight;
+        var viewport = Math.Max(0, StatusPageScroll.ActualHeight
+                                   - StatusRoot.Margin.Top - StatusRoot.Margin.Bottom);
+        var target = Math.Max(viewport, minTotal);
+        if (Math.Abs(StatusRoot.Height - target) <= 0.5) return;
+
+        _updatingStatusPageHeight = true;
+        try
+        {
+            StatusRoot.Height = target;
+        }
+        finally
+        {
+            _updatingStatusPageHeight = false;
+        }
     }
 
     /// <summary>Raised by the close button in the Status header (the main window hides this panel).</summary>
@@ -88,6 +127,9 @@ public partial class StatusView : UserControl
 
     /// <summary>Raised by the Pop out button in the Status header (the main window opens the Status pop-out window).</summary>
     public event Action? PopOutRequested;
+
+    /// <summary>Raised by the docked log's Expand button (the main window opens the full-window log overlay).</summary>
+    public event Action? ExpandRequested;
 
     /// <summary>
     /// Whether the "Status / Pop out / X" heading row shows. The docked panel shows it;
@@ -97,7 +139,12 @@ public partial class StatusView : UserControl
     public bool ShowHeader
     {
         get => HeaderGrid.Visibility == Visibility.Visible;
-        set => HeaderGrid.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+        set
+        {
+            HeaderGrid.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+            // Expand is only useful from the docked panel; the pop-out is already a window.
+            ExpandLogBtn.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+        }
     }
 
     /// <summary>Starts/stops live refreshing. Called when the panel shows/hides.</summary>
@@ -119,6 +166,61 @@ public partial class StatusView : UserControl
     private void Close_Click(object sender, RoutedEventArgs e) => CloseRequested?.Invoke();
 
     private void PopOut_Click(object sender, RoutedEventArgs e) => PopOutRequested?.Invoke();
+
+    private void ExpandLog_Click(object sender, RoutedEventArgs e) => ExpandRequested?.Invoke();
+
+    private void CopyLog_Click(object sender, RoutedEventArgs e)
+    {
+        try { Clipboard.SetText(LogBox.Text); } catch { /* clipboard busy: ignore */ }
+    }
+
+    private void ExportLog_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "Export server log",
+            Filter = "Log files|*.log|Text files|*.txt|All files|*.*",
+            FileName = AppInfo.SystemLogExportFileName,
+            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
+        };
+        var owner = Window.GetWindow(this);
+        if (dialog.ShowDialog(owner) != true) return;
+
+        try
+        {
+            File.WriteAllText(dialog.FileName, LogBox.Text);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(owner, ex.Message, "Export failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    /// <summary>Seeds the log box with the main window's current server log.</summary>
+    public void SetLogText(string text)
+    {
+        LogBox.Text = text ?? "";
+        _logChars = LogBox.Text.Length;
+        LogBox.ScrollToEnd();
+    }
+
+    /// <summary>Appends one flushed log batch (called by the main window for every batch).</summary>
+    public void AppendLogBatch(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+
+        LogBox.AppendText(text);
+        _logChars += text.Length;
+        if (_logChars > MaxLogLength)
+        {
+            var current = LogBox.Text;
+            var start = Math.Max(0, current.Length - 100_000);
+            if (start < current.Length && char.IsLowSurrogate(current[start])) start++;
+            LogBox.Text = current[start..];
+            _logChars = LogBox.Text.Length;
+        }
+        LogBox.ScrollToEnd();
+    }
 
     // Wheel over any card control scrolls the page, so cards below the fold stay reachable.
     private void PageScrollViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
@@ -676,14 +778,14 @@ public partial class StatusView : UserControl
         SetNetworkPill();
 
         var pcNote = settings.AllowBrowserPcRead
-            ? "Note: Browser clients can READ this PC (files/system info/screenshots) but never write, edit, delete, download, open, run or click (read-only)."
-            : "Note: Browser PC reads are off in Settings; browser clients get chat + web + resources only, no PC access.";
+            ? "Note: Network chat clients can READ this PC (files/system info/screenshots) but never write, edit, delete, download, open, run or click (read-only)."
+            : "Note: Network chat PC reads are off in Settings; network chat clients get chat + web + resources only, no PC access.";
         if (_webChat.IsRunning)
         {
             WebServingText.Text = $"Serving: {_webChat.Url ?? $"port {_webChat.Port}"} (Port {_webChat.Port}, {(settings.WebChatUseHttps ? "HTTPS" : "HTTP")})";
             WebNoteText.Text = string.IsNullOrWhiteSpace(_webChat.Url)
                 ? pcNote
-                : $"Browser clients connect at {_webChat.Url}. {pcNote}";
+                : $"Network chat clients connect at {_webChat.Url}. {pcNote}";
         }
         else
         {
@@ -737,10 +839,10 @@ public partial class StatusView : UserControl
             ? ResBrush("SuccessBrush", "#3DD68C")
             : ResBrush("LabelBrush", "#9E9E9E");
         WebStatusLineText.Text = sessions.Count == 0
-            ? "No browser clients connected yet."
+            ? "No network chat clients connected yet."
             : sessions.Count == 1
-                ? "1 browser client seen."
-                : $"{sessions.Count} browser clients seen.";
+                ? "1 network chat client seen."
+                : $"{sessions.Count} network chat clients seen.";
 
         var left = new StringBuilder();
         var right = new StringBuilder();
@@ -756,7 +858,7 @@ public partial class StatusView : UserControl
                 ? "Enabled in Settings but not listening right now (check the server log)."
                 : "Off (Settings, Network chat, enables it). The page is served only while the app is open.");
         }
-        left.AppendLine($"Browser clients seen: {sessions.Count}");
+        left.AppendLine($"Network chat clients seen: {sessions.Count}");
         right.AppendLine($"Active replies: {AppStatusService.WebActiveGenerations}");
         left.AppendLine($"Network chat this run: {AppStatusService.WebMessages} message(s), ~{AppStatusService.WebCharsStreamed:N0} chars streamed");
         _webTextFull = left + "\n" + right;

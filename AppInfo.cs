@@ -18,7 +18,7 @@ public static class AppInfo
     /// <summary>Default filename for exported app/server/system logs (main and status windows).</summary>
     public const string SystemLogExportFileName = "LocalAiServer-system.log";
 
-    /// <summary>Display version, e.g. "v0.3" for assembly version 0.3.0 (a non-zero third part is kept: "v0.2.1").</summary>
+    /// <summary>Display version, e.g. "v0.4" for assembly version 0.4.0 (a non-zero third part is kept: "v0.2.1").</summary>
     public static string VersionText { get; } = FormatVersion();
 
     private static string FormatVersion()

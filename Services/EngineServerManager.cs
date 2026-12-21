@@ -652,7 +652,7 @@ public sealed class EngineServerManager : IDisposable
         ResolveEffectiveContextTokens(settings, _adoptedServer);
 
     /// <summary>
-    /// Pure budgeting rule shared by desktop and browser chat: Remote → the configured
+    /// Pure budgeting rule shared by desktop and network chat: Remote → the configured
     /// profile size; an adopted Ollama server → its own 4096 default, clamped by the
     /// configured size; every other case (Basalt, llama.cpp, standalone Ollama) → the
     /// configured size the engine was launched with.

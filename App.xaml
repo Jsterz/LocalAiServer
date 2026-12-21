@@ -124,6 +124,9 @@
 
             <!-- Buttons -->
             <Style x:Key="BaseButton" TargetType="Button">
+                <!-- Buttons are mouse-only; keyboard Tab visits only text and dropdown entries. -->
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="IsTabStop" Value="False" />
                 <Setter Property="Background" Value="{DynamicResource CardHoverBrush}" />
                 <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
                 <Setter Property="BorderThickness" Value="0" />
@@ -172,6 +175,9 @@
             <!-- Menu tabs (Settings / Status / About). The active tab's background and
                  border are set from code so each page can keep its own accent colour. -->
             <Style x:Key="MenuTabButton" TargetType="Button">
+                <!-- Tabs are clicked with the mouse only: no focus, Tab, arrows or Enter navigation. -->
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="IsTabStop" Value="False" />
                 <Setter Property="Background" Value="{DynamicResource TabInactiveBrush}" />
                 <Setter Property="Foreground" Value="{DynamicResource LabelBrush}" />
                 <Setter Property="BorderBrush" Value="Transparent" />
@@ -292,6 +298,9 @@
 
             <!-- CheckBox (toggle switch) -->
             <Style TargetType="CheckBox">
+                <!-- Toggles are mouse-only, not Tab stops. -->
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="IsTabStop" Value="False" />
                 <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
                 <Setter Property="FontSize" Value="12.5" />
                 <Setter Property="Cursor" Value="Hand" />
@@ -427,6 +436,14 @@
                                          SelectionBrush="{DynamicResource SelectionBrush}"
                                          BorderThickness="0"
                                          Visibility="Collapsed" />
+                                <!-- Accent outline mirrors the TextBox focus border, including when
+                                     focus sits in the editable text box or the list is open. -->
+                                <Border x:Name="FocusRing"
+                                        BorderBrush="{DynamicResource AccentBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="8"
+                                        IsHitTestVisible="False"
+                                        Visibility="Collapsed" />
                                 <Popup x:Name="PART_Popup"
                                        IsOpen="{TemplateBinding IsDropDownOpen}"
                                        Placement="Bottom"
@@ -452,6 +469,12 @@
                                     <Setter TargetName="PART_EditableTextBox" Property="Visibility" Value="Visible" />
                                     <Setter TargetName="ContentSite" Property="Visibility" Value="Collapsed" />
                                 </Trigger>
+                                <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                    <Setter TargetName="FocusRing" Property="Visibility" Value="Visible" />
+                                </Trigger>
+                                <Trigger Property="IsDropDownOpen" Value="True">
+                                    <Setter TargetName="FocusRing" Property="Visibility" Value="Visible" />
+                                </Trigger>
                                 <Trigger Property="IsEnabled" Value="False">
                                     <Setter Property="Opacity" Value="0.5" />
                                 </Trigger>
@@ -463,7 +486,7 @@
 
             <!-- Multi-line text box (top-aligned, scrollable). -->
             <Style x:Key="MultilineTextBox" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
-                <Setter Property="VerticalContentAlignment" Value="Center" />
+                <Setter Property="VerticalContentAlignment" Value="Top" />
                 <Setter Property="AcceptsReturn" Value="True" />
                 <Setter Property="TextWrapping" Value="Wrap" />
                 <Setter Property="VerticalScrollBarVisibility" Value="Auto" />

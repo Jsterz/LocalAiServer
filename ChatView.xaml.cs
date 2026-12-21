@@ -31,6 +31,9 @@ public partial class ChatView : UserControl
     private bool _syncingInput;
     private bool _noEngineInstalled;
     private bool _scrollQueued;
+    private bool _mediaProbed;
+    private bool _hasMicrophone;
+    private bool _hasCamera;
     private readonly DispatcherTimer _agentDeadlineTimer;
     private readonly DispatcherTimer _mediaHintTimer;
 
@@ -41,6 +44,18 @@ public partial class ChatView : UserControl
         _agentDeadlineTimer.Tick += (_, _) => UpdateAgentDeadlineText();
         _mediaHintTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _mediaHintTimer.Tick += (_, _) => { MediaHint.Visibility = Visibility.Collapsed; _mediaHintTimer.Stop(); };
+        Loaded += ChatView_Loaded;
+    }
+
+    private async void ChatView_Loaded(object sender, RoutedEventArgs e)
+    {
+        if (_mediaProbed) return;
+        _mediaProbed = true;
+
+        var availability = await MediaDeviceProbe.ProbeAsync();
+        _hasMicrophone = availability.HasMicrophone;
+        _hasCamera = availability.HasCamera;
+        UpdateMediaButtons();
     }
 
     /// <summary>
@@ -237,9 +252,8 @@ public partial class ChatView : UserControl
 
     private void UpdateSendEnabled()
     {
-        var gated = IsComposerGated;
-        var streaming = _controller?.IsStreaming == true;
-        SendBtn.IsEnabled = !gated && !streaming;
+        // Send turns into Stop while streaming, so it stays clickable then.
+        SendBtn.IsEnabled = !IsComposerGated;
     }
 
     private void UpdateServerRunningUi()
@@ -252,17 +266,14 @@ public partial class ChatView : UserControl
         var showStoppedHint = gated && (starting || (_controller is null || _controller.Messages.Count == 0));
         ServerStoppedHint.Visibility = showStoppedHint ? Visibility.Visible : Visibility.Collapsed;
 
-        // Gate the individual composer controls instead of the whole border so the
-        // (dimmed but clickable) mic button stays usable even while gated.
+        // Gate the individual composer controls instead of the whole border.
         InputBox.IsEnabled = !gated;
         InputPlaceholder.Opacity = gated ? 0.5 : 1.0;
         AttachmentList.IsEnabled = !gated;
         // Read-replies-aloud toggle stays clickable even while the composer is
-        // gated, mirroring the browser chat speak button (default off).
+        // gated, mirroring the network chat speak button (default off).
         SpeakBtn.IsEnabled = true;
-        CamBtn.IsEnabled = !gated;
-        StopBtn.IsEnabled = !gated;
-        // MicBtn stays enabled (dimmed) by design.
+        UpdateMediaButtons();
         UpdateSendEnabled();
 
         // With no engine installed there is nothing to export or clear usefully.
@@ -295,23 +306,40 @@ public partial class ChatView : UserControl
         UpdateSpeakUi();
     }
 
-    private void Stop_Click(object sender, RoutedEventArgs e) => _controller?.Stop();
-
-    private void Mic_Click(object sender, RoutedEventArgs e)
+    /// <summary>Enables the voice/camera buttons only when the matching hardware exists and chat is usable.</summary>
+    private void UpdateMediaButtons()
     {
-        // Desktop dictation is not wired in this build; keep the button clickable
-        // but dimmed, with an explanatory hint so the layout matches browser chat.
-        MicBtn.ToolTip = "Voice input is available in browser chat (needs HTTPS).";
-        MediaHint.Text = MicBtn.ToolTip as string ?? string.Empty;
+        var gated = IsComposerGated;
+        MicBtn.IsEnabled = _hasMicrophone && !gated;
+        CamBtn.IsEnabled = _hasCamera && !gated;
+        MicBtn.ToolTip = _hasMicrophone
+            ? "Voice input (dictate a message)"
+            : "No microphone detected on this PC";
+        CamBtn.ToolTip = _hasCamera
+            ? "Take a photo with the camera and attach it"
+            : "No camera detected on this PC";
+    }
+
+    private void ShowMediaHint(string text)
+    {
+        MediaHint.Text = text;
         MediaHint.Visibility = Visibility.Visible;
         _mediaHintTimer.Stop();
         _mediaHintTimer.Start();
     }
 
+    private void Mic_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_hasMicrophone) return;
+        // Desktop dictation is not wired in this build; show an explanatory hint so
+        // the layout matches network chat.
+        ShowMediaHint("Voice input is available in network chat (needs HTTPS).");
+    }
+
     private void Cam_Click(object sender, RoutedEventArgs e)
     {
-        CamBtn.IsEnabled = false;
-        CamBtn.ToolTip = "Camera capture is available in browser chat (needs HTTPS).";
+        if (!_hasCamera) return;
+        ShowMediaHint("Camera capture is available in network chat (needs HTTPS).");
     }
 
     private void UpdateStreamingUi()
@@ -320,9 +348,10 @@ public partial class ChatView : UserControl
         // (it stays enabled during streaming so the task can be interrupted;
         // the composer border gating still disables it when the server is down).
         var streaming = _controller?.IsStreaming == true;
-        SendBtn.Content = "Send";
+        SendBtn.Content = streaming ? "Stop" : "Send";
+        SendBtn.Style = (Style)FindResource(streaming ? "BaseButton" : "AccentButton");
+        SendBtn.ToolTip = streaming ? "Stop the current reply or task" : null;
         UpdateSendEnabled();
-        StopBtn.Visibility = streaming ? Visibility.Visible : Visibility.Collapsed;
         UpdateAgentDeadlineUi();
     }
 

@@ -32,7 +32,7 @@ public sealed class NetworkSettingsUiTests
         var label = string.Join(" ",
             new[] { (string?)checkBox.Attribute("Content"), (string?)checkBox.Attribute("Text") }
                 .Concat(checkBox.Descendants().Select(element => (string?)element.Attribute("Text"))));
-        Assert.Contains("Allow browser chat on this PC only (127.0.0.1; no LAN access)", label);
+        Assert.Contains("Allow network chat on this PC only (127.0.0.1; no LAN access)", label);
 
         var tooltip = (string?)checkBox.Attribute("ToolTip") ?? "";
         Assert.Contains("Off by default", tooltip, StringComparison.OrdinalIgnoreCase);
@@ -66,7 +66,7 @@ public sealed class NetworkSettingsUiTests
         Assert.Contains("WebChatLoopbackCheck.IsChecked = settings.WebChatLoopbackOnly;", MainWindowCode);
         Assert.Contains("settings.WebChatLoopbackOnly = WebChatLoopbackCheck.IsChecked == true;", MainWindowCode);
         Assert.Contains("settings.WebChatLoopbackOnly = defaults.WebChatLoopbackOnly;", MainWindowCode);
-        Assert.Contains("\"Local browser chat: \"", MainWindowCode);
+        Assert.Contains("\"Local network chat: \"", MainWindowCode);
         Assert.Contains("\"Network chat: \"", MainWindowCode);
 
         // AllowFirewall_Click must bail out before elevation while loopback mode is active.
@@ -90,7 +90,7 @@ public sealed class NetworkSettingsUiTests
         Assert.Contains("off by default", normalized, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("no Windows Firewall rule is needed", normalized, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(
-            "Allow browser chat on this PC only (127.0.0.1; no LAN access)",
+            "Allow network chat on this PC only (127.0.0.1; no LAN access)",
             normalized);
     }
 

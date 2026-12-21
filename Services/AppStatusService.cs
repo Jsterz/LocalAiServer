@@ -4,7 +4,7 @@ using System.Linq;
 
 namespace LocalAiServer.Services;
 
-/// <summary>One LAN browser-chat client session (from the page's persistent client id).</summary>
+/// <summary>One LAN network-chat client session (from the page's persistent client id).</summary>
 public sealed class WebClientSession
 {
     public required string Id { get; init; }

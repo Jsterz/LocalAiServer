@@ -110,7 +110,7 @@ public sealed class ChatClient : IDisposable
         remote ? RemoteHistoryBudgetFraction : HistoryBudgetFraction;
 
     /// <summary>
-    /// PC tools LAN browser chat may use in read-only mode: file/system reads and
+    /// PC tools LAN network chat may use in read-only mode: file/system reads and
     /// screen reads only. Write/edit/delete/download/open/run/wait/click/type/key and
     /// window/volume changes are deliberately absent, and
     /// <see cref="ChatController.ExecuteBrowserReadToolAsync"/> refuses them again at
@@ -710,7 +710,7 @@ public sealed class ChatClient : IDisposable
         }
     ];
 
-    // Read-only subset of the PC tools offered to browser chat (see BrowserReadToolNames).
+    // Read-only subset of the PC tools offered to network chat (see BrowserReadToolNames).
     private static readonly object[] BrowserReadToolDefinitions =
         SelectTools(PcToolDefinitions, BrowserReadToolNames);
 
@@ -813,7 +813,7 @@ public sealed class ChatClient : IDisposable
         };
     }
 
-    /// <summary>Test constructor with an injected HTTP handler (used for browser-chat resource tests).</summary>
+    /// <summary>Test constructor with an injected HTTP handler (used for network-chat resource tests).</summary>
     internal ChatClient(ResourceStore resources, HttpMessageHandler handler)
     {
         _resources = resources;
@@ -905,7 +905,7 @@ public sealed class ChatClient : IDisposable
     }
 
     /// <summary>
-    /// Browser-chat streaming: like <see cref="StreamWithToolsAsync"/>, but read-only. The model
+    /// Network-chat streaming: like <see cref="StreamWithToolsAsync"/>, but read-only. The model
     /// is offered the web tools (Online mode only) and Resources tools, plus - only when
     /// <see cref="AppSettings.AllowBrowserPcRead"/> is on - the read-only PC tools
     /// (<see cref="BrowserReadToolNames"/>: file/system reads and screenshots) executed through
@@ -930,7 +930,7 @@ public sealed class ChatClient : IDisposable
             : "No reference material is currently loaded; use web search (when available) and general knowledge. ";
         var pcHint = settings.AllowBrowserPcRead
             ? "You can READ this PC through read-only tools (system_info, list_directory/find_files/read_text_file, list_bookmarks, display_info, list_windows, get_volume, screenshot): take a screenshot to look at the screen before answering questions about what is on it. " +
-              "You cannot write, edit, delete, download, open, run commands or click/type/key-press anything from this chat; if asked to change something, say plainly that browser chat is read-only and the user should use desktop chat. "
+              "You cannot write, edit, delete, download, open, run commands or click/type/key-press anything from this chat; if asked to change something, say plainly that network chat is read-only and the user should use desktop chat. "
             : "You cannot access or see this PC's files, screen or system info from this chat (browser PC reads are off in Settings). ";
         var hint = (settings.OnlineMode
             ? "You have web search available through the web_search and web_fetch tools. " +
@@ -944,7 +944,7 @@ public sealed class ChatClient : IDisposable
         // Fallback prompt used only when the full one cannot fit the model's window.
         List<object> BuildCompactMessages() => BuildMessages(
             turns, settings, toolHint: false,
-            additionalHint: "You have web and Resources tools only; browser chat is read-only and cannot access this PC's files, screen or commands. Check the Resources reference material first with search_resources before web search or general knowledge.",
+            additionalHint: "You have web and Resources tools only; network chat is read-only and cannot access this PC's files, screen or commands. Check the Resources reference material first with search_resources before web search or general knowledge.",
             resourceContext: resourceContext,
             hasResources: hasResources);
 
@@ -963,7 +963,7 @@ public sealed class ChatClient : IDisposable
                                    {
                                        if (readOnlyToolExecutor is null)
                                        {
-                                           return $"Error: tool \"{call.Name}\" is not wired up for browser chat.";
+                                           return $"Error: tool \"{call.Name}\" is not wired up for network chat.";
                                        }
                                        return await readOnlyToolExecutor(call, token);
                                    }
@@ -998,7 +998,7 @@ public sealed class ChatClient : IDisposable
                                             return await _resources.ReadAsync(resourcePath, offset, ct: token);
                                         }
                                         default:
-                                            return $"Error: tool \"{call.Name}\" is not available in browser chat. Browser chat is read-only and cannot write, edit, delete, download, open, run or click anything.";
+                                            return $"Error: tool \"{call.Name}\" is not available in network chat. Network chat is read-only and cannot write, edit, delete, download, open, run or click anything.";
                                     }
                                 }
                                 catch (OperationCanceledException)
@@ -1021,7 +1021,7 @@ public sealed class ChatClient : IDisposable
 
     /// <summary>
     /// Shared request/tool loop: streams one reply, feeds any tool calls back, and repeats
-    /// (up to <see cref="MaxToolRounds"/> rounds for browser chat, or a higher per-reply
+    /// (up to <see cref="MaxToolRounds"/> rounds for network chat, or a higher per-reply
     /// hard cap for an agent task, whose operative bound is its inactivity deadline).
     /// <paramref name="toolsForRound"/> returns the tool definitions to offer for that
     /// round, or null for none.
@@ -1151,7 +1151,7 @@ public sealed class ChatClient : IDisposable
 
         try
         {
-        // Hard bound on tool rounds for this reply. Browser chat keeps the 30-round
+        // Hard bound on tool rounds for this reply. Network chat keeps the 30-round
         // ceiling; an agent task's operative bound is its inactivity deadline (the timer
         // keeps running through every round below), so it may use more rounds while it
         // keeps making progress - a stop at the ceiling used to end a live task just as
@@ -2422,7 +2422,7 @@ public sealed class ChatClient : IDisposable
     internal static string ToolContractsJsonForTests() => JsonSerializer.Serialize(PcToolDefinitions);
 
     /// <summary>
-    /// Tool definitions offered to LAN browser chat for the current settings and resource
+    /// Tool definitions offered to LAN network chat for the current settings and resource
     /// snapshot: read-only PC tools only when allowed, Resources tools when documents are
     /// loaded (independent of AllowBrowserPcRead), and web tools in Online mode. Never any
     /// write/edit/delete/download/open/run/click/type/key/window/volume tool.
@@ -2436,7 +2436,7 @@ public sealed class ChatClient : IDisposable
         return browserTools.ToArray();
     }
 
-    /// <summary>Tool names offered to browser chat (contract tests).</summary>
+    /// <summary>Tool names offered to network chat (contract tests).</summary>
     internal static IReadOnlyList<string> BrowserToolNamesForTests(AppSettings settings, bool hasResources) =>
         BuildBrowserToolDefinitions(settings, hasResources)
             .Select(ToolNameOf)

@@ -15,10 +15,10 @@ using Xunit;
 namespace LocalAiServer.Tests;
 
 /// <summary>
-/// Item 4 contract tests for LAN browser chat and the Resources folder:
+/// Item 4 contract tests for LAN network chat and the Resources folder:
 /// search_resources/read_resource are offered and execute through the shared ResourceStore
 /// snapshot even when AllowBrowserPcRead is off, and no write/edit/delete/download/open/run/
-/// click/type/key tool definition is ever offered to browser chat.
+/// click/type/key tool definition is ever offered to network chat.
 /// </summary>
 public sealed class BrowserChatResourceTests
 {
@@ -141,7 +141,7 @@ public sealed class BrowserChatResourceTests
         var handler = new ScriptedStreamHandler(
             ToolCallSse("call-write", "write_text_file",
                 JsonSerializer.Serialize(new { path = targetFile, content = "blocked" })),
-            ContentSse("I cannot write files from browser chat."));
+            ContentSse("I cannot write files from network chat."));
 
         var settings = new AppSettings { AllowBrowserPcRead = false, OnlineMode = false };
         var target = new ChatTarget("http://127.0.0.1:0/v1", null, "local", false, "Local");
@@ -156,7 +156,7 @@ public sealed class BrowserChatResourceTests
         }
 
         Assert.Equal(2, handler.RequestBodies.Count);
-        Assert.Contains("not available in browser chat", handler.RequestBodies[1]);
+        Assert.Contains("not available in network chat", handler.RequestBodies[1]);
         Assert.False(File.Exists(targetFile));
         Assert.Contains("cannot write", string.Concat(chunks), StringComparison.OrdinalIgnoreCase);
     }

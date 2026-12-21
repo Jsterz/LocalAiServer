@@ -20,20 +20,42 @@ public sealed record RemoteProviderPreset(string Name, string BaseUrl);
 /// </summary>
 public static class RemoteProviderCatalog
 {
+    /// <summary>
+    /// OpenAI-compatible presets, alphabetical, with <c>Custom</c> always last. Most entries are
+    /// ready-to-use base URLs; two need per-user values before they will connect:
+    /// Cloudflare is account-scoped (replace <c>{account_id}</c>) and Modal points at the shared
+    /// us-west Model API (swap the region or use your own dedicated-endpoint URL instead).
+    /// </summary>
     public static readonly RemoteProviderPreset[] Presets =
     [
-        new("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
-        new("OpenAI", "https://api.openai.com/v1"),
-        new("OpenRouter", "https://openrouter.ai/api/v1"),
-        new("Groq", "https://api.groq.com/openai/v1"),
-        new("Mistral", "https://api.mistral.ai/v1"),
+        new("Anthropic", "https://api.anthropic.com/v1"),
+        new("Baseten", "https://inference.baseten.co/v1"),
+        new("Cerebras", "https://api.cerebras.ai/v1"),
+        new("Cloudflare", "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"),
         new("DeepSeek", "https://api.deepseek.com/v1"),
-        new("xAI", "https://api.x.ai/v1"),
+        new("Fireworks AI", "https://api.fireworks.ai/inference/v1"),
+        new("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+        new("Groq", "https://api.groq.com/openai/v1"),
+        new("Mistral AI", "https://api.mistral.ai/v1"),
+        new("Modal", "https://inference.us-west.modal.direct/v1"),
+        new("Nvidia", "https://integrate.api.nvidia.com/v1"),
+        new("OpenAI", "https://api.openai.com/v1"),
+        new("OpenCode", "https://opencode.ai/inference/v1"),
+        new("OpenRouter", "https://openrouter.ai/api/v1"),
+        new("SiliconFlow", "https://api.siliconflow.com/v1"),
+        new("Together AI", "https://api.together.xyz/v1"),
+        new("Tokenharbor", "https://tokenharbor.ai/v1"),
+        new("Z.ai", "https://api.z.ai/api/paas/v4"),
         new("Custom", "")
     ];
 
-    public static RemoteProviderPreset? Find(string? name) =>
-        Presets.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+    public static RemoteProviderPreset? Find(string? name)
+    {
+        var trimmed = (name ?? "").Trim();
+        // Legacy name from older settings files, before the template provider list was adopted.
+        if (string.Equals(trimmed, "Mistral", StringComparison.OrdinalIgnoreCase)) trimmed = "Mistral AI";
+        return Presets.FirstOrDefault(p => string.Equals(p.Name, trimmed, StringComparison.OrdinalIgnoreCase));
+    }
 
     public static string DefaultBaseUrl(string? name) => Find(name)?.BaseUrl ?? "";
 

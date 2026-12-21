@@ -199,7 +199,7 @@ public sealed class WebChatServerTests
         using var server = CreateServer(LocalSettings(port));
 
         Assert.False(server.TryStart(port, out var error));
-        Assert.Equal($"Invalid browser chat port {port}.", error);
+        Assert.Equal($"Invalid network chat port {port}.", error);
         Assert.False(server.IsRunning);
     }
 
