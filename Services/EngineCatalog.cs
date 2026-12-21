@@ -50,6 +50,19 @@ public static class EngineCatalog
     /// <summary>Ollama's default listen port (where the Ollama desktop app's server runs).</summary>
     public const int DefaultOllamaPort = 11434;
 
+    /// <summary>Measured Basalt KV bytes per token on this model class (Qwen4-35B-A3B): int8 / nvfp4.</summary>
+    internal const int BasaltKvBytesPerTokenInt8 = 12100;
+    internal const int BasaltKvBytesPerTokenNvfp4 = 7300;
+
+    /// <summary>Estimated KV-cache bytes for a full context window in the chosen Basalt KV format.</summary>
+    internal static long EstimateKvBytes(int contextTokens, string? kvFormat)
+    {
+        var bytesPerToken = string.Equals(kvFormat?.Trim(), AppSettings.BasaltKvNvfp4, StringComparison.OrdinalIgnoreCase)
+            ? BasaltKvBytesPerTokenNvfp4
+            : BasaltKvBytesPerTokenInt8;
+        return Math.Max(0, contextTokens) * (long)bytesPerToken;
+    }
+
     /// <summary>Process-lifetime client for Ollama /api/tags probes (reuses connections across refreshes).</summary>
     private static readonly HttpClient OllamaHttp = new() { Timeout = TimeSpan.FromMilliseconds(1500) };
 
@@ -86,7 +99,9 @@ public static class EngineCatalog
             args.Add("--max-context");
             args.Add(settings.ContextSize.ToString());
             args.Add("--kv");
-            args.Add("int8");
+            args.Add(string.Equals(settings.BasaltKvFormat, AppSettings.BasaltKvNvfp4, StringComparison.OrdinalIgnoreCase)
+                ? AppSettings.BasaltKvNvfp4
+                : AppSettings.BasaltKvInt8);
             args.Add("--vision");
             args.Add("dynamic");
 

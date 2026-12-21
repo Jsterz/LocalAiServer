@@ -255,6 +255,7 @@ public sealed class SettingsService
         }
 
         changed |= NormalizeQuickChatHotkey(settings);
+        changed |= NormalizeBasaltKvFormat(settings);
 
         var normalizedTheme = ThemeCatalog.Normalize(settings.Theme);
         if (!string.Equals(settings.Theme, normalizedTheme, StringComparison.Ordinal))
@@ -406,6 +407,61 @@ public sealed class SettingsService
     }
 
     /// <summary>
+    /// Canonicalizes the Basalt KV-cache format: "nvfp4" is kept, anything else
+    /// (missing, blank or unknown) falls back to "int8". Returns true iff it changed.
+    /// </summary>
+    internal static bool NormalizeBasaltKvFormat(AppSettings settings)
+    {
+        var normalized = string.Equals(settings.BasaltKvFormat?.Trim(), AppSettings.BasaltKvNvfp4,
+            StringComparison.OrdinalIgnoreCase)
+            ? AppSettings.BasaltKvNvfp4
+            : AppSettings.BasaltKvInt8;
+        if (string.Equals(settings.BasaltKvFormat, normalized, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        settings.BasaltKvFormat = normalized;
+        return true;
+    }
+
+    /// <summary>
+    /// Snaps a Max context value to the fixed 8K..256K dropdown choices: below 8K
+    /// becomes 8K, above 256K becomes 256K, and values in between go to the nearest
+    /// choice (ties pick the lower, more conservative option).
+    /// </summary>
+    internal static int SnapToSelectableContextOption(int value) =>
+        SnapToOption(value, AppSettings.SelectableContextOptions);
+
+    /// <summary>
+    /// Snaps a Max tokens value to the fixed 1K..16K dropdown choices (nearest, ties
+    /// lower). The legacy -1 ("unlimited") value maps to the largest fixed choice.
+    /// </summary>
+    internal static int SnapToSelectableMaxTokensOption(int value)
+    {
+        if (value == -1) return AppSettings.SelectableMaxTokensOptions[^1];
+        return SnapToOption(value, AppSettings.SelectableMaxTokensOptions);
+    }
+
+    private static int SnapToOption(int value, int[] options)
+    {
+        if (value <= options[0]) return options[0];
+        if (value >= options[^1]) return options[^1];
+
+        var best = options[0];
+        var bestDistance = Math.Abs(value - best);
+        for (var i = 1; i < options.Length; i++)
+        {
+            var distance = Math.Abs(value - options[i]);
+            if (distance >= bestDistance) continue;
+            best = options[i];
+            bestDistance = distance;
+        }
+
+        return best;
+    }
+
+    /// <summary>
     /// Clamps/fixes out-of-range numeric settings in place and returns true iff
     /// any value changed, so load-time corrections are persisted by Save().
     /// </summary>
@@ -413,9 +469,10 @@ public sealed class SettingsService
     {
         var changed = false;
 
-        if (settings.ContextSize < 512)
+        var context = SnapToSelectableContextOption(settings.ContextSize);
+        if (settings.ContextSize != context)
         {
-            settings.ContextSize = 32768;
+            settings.ContextSize = context;
             changed = true;
         }
 
@@ -425,9 +482,10 @@ public sealed class SettingsService
             changed = true;
         }
 
-        if (settings.MaxTokens == 0 || settings.MaxTokens < -1)
+        var maxTokens = SnapToSelectableMaxTokensOption(settings.MaxTokens);
+        if (settings.MaxTokens != maxTokens)
         {
-            settings.MaxTokens = 16384;
+            settings.MaxTokens = maxTokens;
             changed = true;
         }
 

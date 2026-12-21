@@ -80,9 +80,9 @@ public sealed class ChatController : INotifyPropertyChanged
 
     // Live agent plan (set_plan/update_plan) for the reply being generated. Rendered
     // into the assistant bubble's Activity line. Displayed live, not stored as history:
-    // a carried plan restored into the current epoch is rendered again, and BuildHistory
-    // may prepend that Activity to the assistant turn (a failed task closes the epoch and
-    // only its one-shot continuation summary + carried plan survive).
+    // a carried plan restored into the current reply is rendered again, and BuildHistory
+    // may prepend that Activity to the assistant turn (a failed task closes its task
+    // context and keeps its one-shot continuation summary, carried plan and compact result).
     private ChatMessage? _currentAssistant;
     private string _planGoal = "";
     private readonly List<string> _planSteps = [];
@@ -94,19 +94,56 @@ public sealed class ChatController : INotifyPropertyChanged
     // attempt never makes a fresh answer look incomplete (see HasUnfinishedTouchedPlan).
     private bool _planTouchedThisReply;
 
-    // One-shot retry state of a failed/incomplete agent task: instead of resending the
-    // whole transcript, the next request carries a compact summary of the attempt (plus
-    // its plan checklist) exactly once. See BuildContinuationSummary / SendAsync.
+    // One-shot retry state of a failed/incomplete agent task: an explicit continuation
+    // (for example "continue") carries a compact summary of the attempt plus its plan
+    // checklist exactly once. Any other message automatically ends that task and drops
+    // this state so no stale goal, plan or summary leaks into the new request.
+    // See BuildContinuationSummary / PrepareContinuationForSend / SendAsync.
     private const int MaxContinuationSummaryChars = 1600;
     private string? _continuationSummary;
     private PlanCarry? _carriedPlan;
 
-    /// <summary>Plan state of a failed attempt, restored into the next reply so it can continue it.</summary>
-    private sealed record PlanCarry(
+    /// <summary>Plan state of a failed attempt, restored into an explicit continuation reply.</summary>
+    internal sealed record PlanCarry(
         string Goal,
         List<string> Steps,
         Dictionary<int, string> Statuses,
         Dictionary<int, string> Notes);
+
+    /// <summary>Whether a failed/paused task placed a one-shot continuation summary or plan.</summary>
+    internal bool HasContinuationState => _continuationSummary is not null || _carriedPlan is not null;
+
+    /// <summary>Current one-shot continuation summary (diagnostics/tests).</summary>
+    internal string? ContinuationSummary => _continuationSummary;
+
+    /// <summary>Current carried plan (diagnostics/tests).</summary>
+    internal PlanCarry? CarriedPlan => _carriedPlan;
+
+    /// <summary>Stores the continuation state of a failed/paused task for an explicit resume.</summary>
+    internal void RememberContinuation(string? summary, PlanCarry? plan)
+    {
+        _continuationSummary = summary;
+        _carriedPlan = plan;
+    }
+
+    /// <summary>
+    /// Decides what happens to a failed/paused task when the next message arrives. An
+    /// explicit continuation ("continue", "try again", ...) keeps the one-shot summary,
+    /// carried plan and task tab. Any other message ends that task automatically: its
+    /// continuation summary and carried plan are cleared so the fresh request cannot show
+    /// remnants of the old goal, plan checklist or reply.
+    /// </summary>
+    internal bool PrepareContinuationForSend(string text)
+    {
+        if (!LooksLikeContinuation(text))
+        {
+            _continuationSummary = null;
+            _carriedPlan = null;
+            return false;
+        }
+
+        return _continuationSummary is not null || _carriedPlan is not null;
+    }
 
     // Region/monitor of the most recent screenshot (screenshot tool, or one attached
     // to a wait/click/scroll result) in the current reply. click_at/scroll_at/wait
@@ -114,14 +151,20 @@ public sealed class ChatController : INotifyPropertyChanged
     // monitor, so coordinates aimed from a monitor-2 screenshot cannot land on primary.
     private string? _lastScreenshotRegion;
 
-    // Task epoch: only messages in the current epoch are sent to the model. A reply
-    // that used tools (an agent task) closes the epoch whether it finished or failed, so
-    // the next task starts with a fresh, small prompt instead of resending every previous
-    // task's text/screenshots. A failed task hands over a compact one-shot summary of what
-    // was attempted (see _continuationSummary) rather than its transcript.
-    // Plain conversation keeps the epoch (and a rolling trimmed history) so follow-ups work.
+    // Task epoch: advanced when a tool task ends or the chat is cleared. It drives
+    // old image-data release and bookkeeping; ordinary conversation is carried across
+    // epochs, while task bubbles are excluded and replaced by a compact result record.
+    // Plain conversation keeps a rolling trimmed history so follow-ups work.
     private int _epoch;
     private bool _replyUsedTools;
+
+    // Compact results of finished tool tasks (one per task; process steps and tool
+    // transcripts are never stored). Bounded, sent ahead of the carried conversation by
+    // BuildHistory, trimmed to the history budget, and wiped by Clear().
+    private const int MaxRememberedTasks = 50;
+    private const int MaxTaskGoalChars = 200;
+    private const int MaxTaskReplyChars = 500;
+    private readonly List<string> _rememberedTasks = [];
 
     // Desktop text-to-speech (Speak replies). The synthesizer is created on the
     // speech task's thread; CancelSpeech reaches it via this field.
@@ -312,9 +355,16 @@ public sealed class ChatController : INotifyPropertyChanged
 
         CancelSpeech();
 
-        // A new request gets its own dedicated browser tab; an explicit resume/retry of a
-        // paused/failed task keeps the tab it was already working in (see _carriedPlan below).
-        PcTools.BeginAgentTask(continuing: _carriedPlan is not null && LooksLikeContinuation(text));
+        // A new request gets its own dedicated browser tab; only an explicit resume/retry
+        // of a paused/failed task keeps the tab it was already working in. Any other
+        // message ends that task: its stale summary/plan are dropped here so they cannot
+        // leak into this reply.
+        var resumePreviousTask = PrepareContinuationForSend(text);
+        PcTools.BeginAgentTask(continuing: resumePreviousTask);
+
+        // Epoch at send time: if Clear() runs while this reply is ending, the epoch moves
+        // and the finally must not add a remembered task outcome back after Clear wiped it.
+        var sendEpoch = _epoch;
 
         var userMessage = new ChatMessage(ChatRole.User, text, _epoch);
         foreach (var attachment in Attachments.ToList())
@@ -330,10 +380,10 @@ public sealed class ChatController : INotifyPropertyChanged
         var assistant = new ChatMessage(ChatRole.Assistant, "", _epoch, isThinking: true);
         _currentAssistant = assistant;
 
-        // A carried plan (the failed attempt this reply continues) is restored so the
-        // checklist and the plan-incomplete nudge work on the real plan; otherwise the
-        // plan starts empty.
-        if (_carriedPlan is { } carried)
+        // A carried plan (the failed attempt this reply explicitly continues) is restored
+        // so the checklist and the plan-incomplete nudge work on the real plan; otherwise
+        // the plan starts empty.
+        if (resumePreviousTask && _carriedPlan is { } carried)
         {
             _planGoal = carried.Goal;
             _planSteps.Clear();
@@ -346,6 +396,7 @@ public sealed class ChatController : INotifyPropertyChanged
         }
         else
         {
+            _carriedPlan = null;
             _planGoal = "";
             _planSteps.Clear();
             _planStatuses.Clear();
@@ -369,9 +420,13 @@ public sealed class ChatController : INotifyPropertyChanged
         string? failureReason = null;
 
         // True when the engine rejected the request for context size (see the catch below).
-        // Kept outside the catch so the finally can close the epoch even for a plain
-        // (tool-free) oversized message, which has no transcript worth resending.
+        // Kept outside the catch so the finally can exclude even a plain (tool-free)
+        // oversized message, which has no transcript worth resending.
         bool overflowed = false;
+
+        // True when the user pressed Stop for this reply; kept so a stopped tool task is
+        // remembered as stopped/paused rather than reported as succeeded.
+        bool wasStopped = false;
 
         try
         {
@@ -383,28 +438,30 @@ public sealed class ChatController : INotifyPropertyChanged
             // inject the excerpts most relevant to this conversation into the system prompt.
             await _resources.EnsureLoadedAsync(currentSettings.ResourcesFolder, _log);
             var resourceQuery = string.Join("\n", Messages
-                .Where(m => m.Epoch == _epoch && !ReferenceEquals(m, assistant) && !m.IsError)
+                .Where(m => !ReferenceEquals(m, assistant) && !m.IsError && !m.IsTaskBubble && !m.IsNotice)
                 .TakeLast(4)
                 .Select(m => m.Text));
             var resourceContext = await _resources.BuildPromptContextAsync(
                 resourceQuery, Math.Clamp(EffectiveContextTokens() / 2, 1500, 8000), cancellation.Token);
             // The continuation summary is inserted after trimming and is not trimmed itself,
             // so reserve its tokens up front: the transcript is trimmed to the normal budget
-            // minus the summary, and the prompt as sent still fits.
-            var summaryReserve = string.IsNullOrEmpty(_continuationSummary)
+            // minus the summary, and the prompt as sent still fits. Only an explicit
+            // continuation carries it; an unrelated message never sees the old task's summary.
+            var continuationSummary = resumePreviousTask ? _continuationSummary : null;
+            var summaryReserve = string.IsNullOrEmpty(continuationSummary)
                 ? 0
-                : ChatClient.EstimateTurnTokens(_continuationSummary.Length, 0);
+                : ChatClient.EstimateTurnTokens(continuationSummary.Length, 0);
             TrimHistory(history, summaryReserve);
 
-            // A failed attempt's compact summary rides on top of the trimmed history for
-            // exactly one request (so a retry knows what was tried without resending the
-            // transcript). Inserted after trimming so it can never be dropped, and
-            // consumed only once the request is actually under way (see below): an
+            // A failed/paused attempt's compact summary rides on top of the trimmed history
+            // for exactly one explicit continuation (so a retry knows what was tried without
+            // resending the transcript). Inserted after trimming so it can never be dropped,
+            // and consumed only once the request is actually under way (see below): an
             // exception during target resolution or the environment probe leaves it for
             // the next send.
-            if (!string.IsNullOrEmpty(_continuationSummary))
+            if (!string.IsNullOrEmpty(continuationSummary))
             {
-                history.Insert(0, new ChatTurn("user", _continuationSummary, new List<string>()));
+                history.Insert(0, new ChatTurn("user", continuationSummary, new List<string>()));
             }
 
             LogContextSize(history, summaryReserve);
@@ -445,14 +502,14 @@ public sealed class ChatController : INotifyPropertyChanged
             await foreach (var chunk in stream)
             {
                 if (chunk.Length == 0) continue;
-                builder.Append(chunk);
+                builder.Append(NormalizeDashCharacters(chunk));
                 if (lastPaint.ElapsedMilliseconds < 50) continue;   // ~20 fps max
-                assistant.Text = builder.ToString();
+                assistant.Text = FormatAssistantDisplay(builder.ToString());
                 RequestScroll();
                 lastPaint.Restart();
             }
 
-            assistant.Text = builder.ToString();                     // final paint
+            assistant.Text = FormatAssistantDisplay(builder.ToString());   // final paint
             RequestScroll();
 
             if (builder.Length == 0)
@@ -461,16 +518,18 @@ public sealed class ChatController : INotifyPropertyChanged
             }
             else if (SpeakReplies)
             {
-                SpeakAssistantText(builder.ToString());
+                SpeakAssistantText(assistant.Text);
             }
         }
         catch (OperationCanceledException)
         {
+            wasStopped = true;
+
             // Flush any coalesced tail that had not reached the 50 ms paint yet,
             // so stopping keeps everything received so far (as per-token publishing did).
             if (builder.Length > 0)
             {
-                assistant.Text = builder.ToString();
+                assistant.Text = FormatAssistantDisplay(builder.ToString());
             }
 
             assistant.Text = string.IsNullOrEmpty(assistant.Text)
@@ -549,13 +608,23 @@ public sealed class ChatController : INotifyPropertyChanged
                     new List<string>(_planSteps),
                     new Dictionary<int, string>(_planStatuses),
                     new Dictionary<int, string>(_planNotes));
-                _continuationSummary = BuildContinuationSummary(assistant, text, failureSummaryReason);
+                RememberContinuation(BuildContinuationSummary(assistant, text, failureSummaryReason), _carriedPlan);
+            }
+
+            // One compact result record for this tool task, built while the plan/status
+            // still exist. The task's own bubbles leave model history; ordinary chat stays.
+            string? taskRecord = null;
+            if (_replyUsedTools && _epoch == sendEpoch)
+            {
+                var outcome = hardFailed ? "failed"
+                    : incompleteTask ? "paused"
+                    : wasStopped ? "stopped"
+                    : "succeeded";
+                taskRecord = BuildTaskOutcomeRecord(assistant, text, outcome);
             }
 
             // A paused task gets a non-error info bubble instead of a red "failed" banner.
-            // It is stamped with the CURRENT epoch here, before the bump below closes it,
-            // so it stays visible but can never leak into the next request's history
-            // (BuildHistory skips other epochs - and this bubble is not IsError).
+            // It is flagged IsNotice so BuildHistory never sends it to the model.
             if (incompleteTask)
             {
                 AddInfoMessage(
@@ -604,7 +673,6 @@ public sealed class ChatController : INotifyPropertyChanged
             // Task bookkeeping is per-reply: drop it now (the plan checklist stays visible
             // as text on the finished bubble, and a failure kept its own copy above) so no
             // screenshot region/approval leaks into the next task.
-            var finishedAgentTask = _replyUsedTools && !hardFailed && !incompleteTask;
             _agentActionsApproved = false;
             _planGoal = "";
             _planSteps.Clear();
@@ -613,22 +681,28 @@ public sealed class ChatController : INotifyPropertyChanged
             _planTouchedThisReply = false;
             _lastScreenshotRegion = null;
 
-            if ((_replyUsedTools && (finishedAgentTask || hardFailed || incompleteTask)) || overflowed)
+            if (_replyUsedTools || overflowed)
             {
-                // An agent task ended, finished or not: the next user message starts a fresh
-                // epoch, so this task's detailed context (tool text, screenshots) is no longer
-                // resent to the model. A failed/paused task continues from
-                // _continuationSummary / _carriedPlan instead of its transcript. A plain
-                // message the engine rejected as too large closes the epoch too, so the
-                // oversized turn is not re-sent on the next attempt (there is no summary for
-                // it: nothing worth carrying).
-                // The bubbles stay on screen until Clear/pruning, but they leave the model's
-                // context.
+                // A tool task (finished or not) or an oversized turn the engine rejected:
+                // its prompt/reply stay visible but are flagged off the model history. For a
+                // tool task the compact result record above is remembered instead; a
+                // failed/paused task still continues from _continuationSummary / _carriedPlan.
+                userMessage.IsTaskBubble = true;
+                assistant.IsTaskBubble = true;
+
+                if (taskRecord is not null && _epoch == sendEpoch)
+                {
+                    AddRememberedTask(taskRecord);
+                    _log($"[app] memory: task outcome kept ({taskRecord.Length} chars), " +
+                         $"{_rememberedTasks.Count} record(s) retained");
+                }
+
                 _epoch++;
 
-                // Old-epoch bubbles are never sent again, so their base64 image data can be
-                // released right away. The thumbnails stay (the bubble keeps showing and
-                // exporting its image count), only the heavy data URI is dropped.
+                // Old-epoch bubbles' base64 image data is no longer sent (only the newest
+                // user turn keeps images), so release it right away. The thumbnails stay
+                // (the bubble keeps showing and exporting its image count), only the heavy
+                // data URI is dropped.
                 foreach (var message in Messages)
                 {
                     if (message.Epoch == _epoch) continue;
@@ -645,7 +719,7 @@ public sealed class ChatController : INotifyPropertyChanged
 
             if (hardFailed)
             {
-                _log($"[app] task failed: compact summary kept ({failureSummaryReason}); context reset");
+                _log($"[app] task failed: compact summary kept ({failureSummaryReason}); task context closed");
                 _log($"[app] continuation: {_continuationSummary?.Length ?? 0} chars, " +
                      $"plan {carriedPlanDone}/{carriedPlanTotal} done");
 
@@ -656,21 +730,22 @@ public sealed class ChatController : INotifyPropertyChanged
                 if (!assistant.IsError)
                 {
                     AddSystemMessage(
-                        "This task didn't finish. I kept a compact summary of the goal, plan and last verified " +
-                        "step, so your next message continues from it without resending the whole task. " +
-                        "Clear starts a fresh conversation.");
+                        "This task failed and was stopped. A compact summary of the goal, plan and last verified " +
+                        "step was kept for an explicit retry: type \"continue\" (or \"try again\") to retry from it, " +
+                        "or send a new request. Clear starts a fresh conversation.");
                 }
                 else if (!assistant.Text.Contains("summary", StringComparison.OrdinalIgnoreCase))
                 {
                     assistant.Text +=
-                        "\n\nI kept a compact summary of this attempt; your next message continues from it.";
+                        "\n\nI kept a compact summary of this attempt; type \"continue\" to retry from it, " +
+                        "or send a new request.";
                 }
             }
             else if (incompleteTask)
             {
                 // Not a failure: no red banner. The info bubble above already explains how to
                 // resume; only the log records that a summary was carried.
-                _log("[app] task incomplete: compact summary kept (plan steps unfinished); context reset");
+                _log("[app] task incomplete: compact summary kept (plan steps unfinished); task context closed");
                 _log($"[app] continuation: {_continuationSummary?.Length ?? 0} chars, " +
                      $"plan {carriedPlanDone}/{carriedPlanTotal} done");
             }
@@ -754,9 +829,11 @@ public sealed class ChatController : INotifyPropertyChanged
         _continuationSummary = null;
         _carriedPlan = null;
         _lastScreenshotRegion = null;
+        _rememberedTasks.Clear();
 
         // The next conversation must not steer its browser into this conversation's task tab.
         PcTools.ForgetTaskTab();
+        PcTools.ForgetLastOpenedTaskTab();
         PcTools.ResetTaskPageHistory();
         // Clear stops the reply; still put back any browser layout the stopped task changed.
         _ = PcTools.RestoreTaskLayoutAsync();
@@ -830,14 +907,12 @@ public sealed class ChatController : INotifyPropertyChanged
 
     /// <summary>
     /// Informational (non-error, not red) assistant bubble, e.g. the "task paused" notice.
-    /// Unlike <see cref="AddSystemMessage"/> it stays in the visible transcript AND would be
-    /// sent to the model, so callers only use it for a reply that closes its epoch right
-    /// after: the epoch bump then excludes the bubble from the next request's history while
-    /// the bubble stays on screen.
+    /// Unlike <see cref="AddSystemMessage"/> it stays in the visible transcript, but it is
+    /// flagged <see cref="ChatMessage.IsNotice"/> so BuildHistory never sends it to the model.
     /// </summary>
     public void AddInfoMessage(string text)
     {
-        Messages.Add(new ChatMessage(ChatRole.Assistant, text, _epoch));
+        Messages.Add(new ChatMessage(ChatRole.Assistant, text, _epoch) { IsNotice = true });
         PruneOldMessages();
         RequestScroll();
     }
@@ -914,7 +989,7 @@ public sealed class ChatController : INotifyPropertyChanged
     /// <paramref name="reserveTokens"/> is room kept for a turn inserted after trimming
     /// (the one-shot continuation summary), so the final prompt still fits the budget.
     /// </summary>
-    private void TrimHistory(List<ChatTurn> turns, int reserveTokens = 0)
+    internal void TrimHistory(List<ChatTurn> turns, int reserveTokens = 0)
     {
         var budget = Math.Max(2000,
             (int)(EffectiveContextTokens() * ChatClient.HistoryBudgetFractionFor(IsRemoteMode)) - reserveTokens);
@@ -1091,14 +1166,153 @@ public sealed class ChatController : INotifyPropertyChanged
             : summary[..MaxContinuationSummaryChars].TrimEnd() + "…";
     }
 
-    private List<ChatTurn> BuildHistory(ChatMessage pendingAssistant)
+    /// <summary>Compact result record for one finished tool task, using the plan state still in memory.</summary>
+    private string BuildTaskOutcomeRecord(ChatMessage assistant, string userText, string outcome)
+    {
+        var goal = string.IsNullOrWhiteSpace(_planGoal) ? userText : _planGoal;
+        var planDone = _planStatuses.Values.Count(status => status == "done");
+        var planTotal = _planSteps.Count;
+        return FormatTaskOutcomeRecord(goal, outcome, assistant.Text, planDone, planTotal);
+    }
+
+    /// <summary>
+    /// Formats one remembered task result: goal (200 chars max), outcome, final reply
+    /// (500 chars max) and optional plan progress, single-line and plain text.
+    /// </summary>
+    internal static string FormatTaskOutcomeRecord(
+        string? goal, string outcome, string? reply, int planDone, int planTotal)
+    {
+        var cleanGoal = CollapseWhitespace(goal);
+        if (cleanGoal.Length == 0) cleanGoal = "(not recorded)";
+        if (cleanGoal.Length > MaxTaskGoalChars) cleanGoal = cleanGoal[..MaxTaskGoalChars].TrimEnd() + "…";
+
+        var cleanReply = CollapseWhitespace(reply);
+        if (cleanReply.Length == 0) cleanReply = "(no reply text)";
+        if (cleanReply.Length > MaxTaskReplyChars) cleanReply = cleanReply[..MaxTaskReplyChars].TrimEnd() + "…";
+
+        var plan = planTotal > 0
+            ? $" (plan {Math.Clamp(planDone, 0, planTotal)}/{planTotal} done)"
+            : "";
+        return $"Task: \"{cleanGoal}\" - Result: {outcome} - {cleanReply}{plan}";
+    }
+
+    internal void AddRememberedTask(string record)
+    {
+        if (string.IsNullOrWhiteSpace(record)) return;
+        _rememberedTasks.Add(record);
+        while (_rememberedTasks.Count > MaxRememberedTasks) _rememberedTasks.RemoveAt(0);
+    }
+
+    /// <summary>Display text for the running reply: plain chat is shown as streamed; a
+    /// tool task shows only its latest two sentences so step-by-step narration cannot grow.</summary>
+    private string FormatAssistantDisplay(string text) =>
+        _replyUsedTools ? TrimToLatestSentences(text) : text;
+
+    /// <summary>Replaces em/en dash characters with plain hyphens; model replies never show them.</summary>
+    internal static string NormalizeDashCharacters(string? text) =>
+        string.IsNullOrEmpty(text) ? "" : text.Replace('\u2014', '-').Replace('\u2013', '-');
+
+    /// <summary>
+    /// Keeps only the newest <paramref name="maxSentences"/> sentences of a streaming
+    /// reply (including the still-incomplete final sentence). Paragraph breaks also count
+    /// as sentence boundaries. Used while a tool task narrates its rounds.
+    /// </summary>
+    internal static string TrimToLatestSentences(string? text, int maxSentences = 2)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        if (maxSentences < 1) maxSentences = 1;
+        var trimmed = text.Trim();
+        if (trimmed.Length == 0) return "";
+
+        var starts = new List<int> { 0 };
+        var lastStart = 0;
+        var i = 0;
+        while (i < trimmed.Length)
+        {
+            var ch = trimmed[i];
+            if (ch is '.' or '!' or '?' or '…')
+            {
+                var j = i + 1;
+                while (j < trimmed.Length &&
+                       trimmed[j] is '.' or '!' or '?' or '…' or '"' or '\'' or '”' or '’' or ')' or ']' or '}')
+                {
+                    j++;
+                }
+
+                if (j >= trimmed.Length || char.IsWhiteSpace(trimmed[j]))
+                {
+                    var next = j;
+                    while (next < trimmed.Length && char.IsWhiteSpace(trimmed[next])) next++;
+                    if (next < trimmed.Length && next > lastStart)
+                    {
+                        starts.Add(next);
+                        lastStart = next;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            else if (ch == '\n')
+            {
+                // A blank line (paragraph break) starts a new sentence even without punctuation.
+                var j = i + 1;
+                while (j < trimmed.Length && trimmed[j] != '\n' && char.IsWhiteSpace(trimmed[j])) j++;
+                if (j < trimmed.Length && trimmed[j] == '\n')
+                {
+                    while (j < trimmed.Length && char.IsWhiteSpace(trimmed[j])) j++;
+                    if (j < trimmed.Length && j > lastStart)
+                    {
+                        starts.Add(j);
+                        lastStart = j;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+
+            i++;
+        }
+
+        if (starts.Count <= maxSentences) return trimmed;
+        return trimmed[starts[starts.Count - maxSentences]..].Trim();
+    }
+
+    private static string CollapseWhitespace(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var sb = new StringBuilder(text.Length);
+        var pendingSpace = false;
+        foreach (var ch in text.Trim())
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                pendingSpace = true;
+                continue;
+            }
+
+            if (pendingSpace && sb.Length > 0) sb.Append(' ');
+            pendingSpace = false;
+            sb.Append(ch);
+        }
+
+        return sb.ToString();
+    }
+
+    internal List<ChatTurn> BuildHistory(ChatMessage? pendingAssistant)
     {
         var turns = new List<ChatTurn>();
 
+        // Compact outcomes of earlier tool tasks ride ahead of the carried conversation;
+        // their process (tool calls, screenshots, narration) is never stored.
+        foreach (var record in _rememberedTasks)
+        {
+            turns.Add(new ChatTurn("user", record, new List<string>()));
+        }
+
         foreach (var message in Messages)
         {
-            if (message.Epoch != _epoch) continue; // completed agent tasks are not resent
-            if (ReferenceEquals(message, pendingAssistant)) continue;
+            if (message.IsTaskBubble || message.IsNotice) continue; // task process / app notices
+            if (pendingAssistant is not null && ReferenceEquals(message, pendingAssistant)) continue;
             if (message.IsError) continue;
             if (message.Role == ChatRole.User && string.IsNullOrWhiteSpace(message.Text) && message.Images.Count == 0) continue;
 
@@ -1107,9 +1321,7 @@ public sealed class ChatController : INotifyPropertyChanged
             // itself (_carriedPlan). A carried plan restored into the current epoch is
             // rendered into this bubble's Activity line, and its done/failed/blocked state
             // tells the next attempt which methods were already tried; so BuildHistory may
-            // prepend that Activity here. (Assistant bubbles with an activity line in the
-            // current epoch belong to such a task; a completed task would have closed the
-            // epoch.)
+            // prepend that Activity here.
             var text = message.Text;
             if (message.Role == ChatRole.Assistant && !string.IsNullOrWhiteSpace(message.Activity))
             {
@@ -1236,7 +1448,7 @@ public sealed class ChatController : INotifyPropertyChanged
     {
         var assistant = _currentAssistant;
         if (assistant is null) return;
-        var bounded = Shorten(status);
+        var bounded = Shorten(NormalizeDashCharacters(status));
         if (assistant.Status == bounded) return;
         assistant.Status = bounded;
         RequestScroll();
@@ -1248,6 +1460,56 @@ public sealed class ChatController : INotifyPropertyChanged
     {
         SetActionStatus(overrideStatus ?? DescribeActionStatus(tool, result));
         return result;
+    }
+
+    /// <summary>
+    /// Like <see cref="WithStatus"/> for browser actions: the status line is derived from
+    /// the action result itself, then the task's page/candidate history is prepended to
+    /// the text shown to the model (so it survives truncation and lists what was tried).
+    /// </summary>
+    private ToolResult WithStatusAndPageHistory(string tool, ToolResult result, string? overrideStatus = null)
+    {
+        SetActionStatus(overrideStatus ?? DescribeActionStatus(tool, result));
+        // Error/refused results must stay recognizable to the loop guards (they start
+        // with "Error"/"Refused"), so only successful browser action results get the
+        // page/candidate history prepended.
+        return ChatClient.IsErrorText(result.Text)
+            ? result
+            : result with { Text = PcTools.PrependTaskPageHistory(result.Text) };
+    }
+
+    /// <summary>
+    /// Load gate for browser click/key/submit actions: if the task tab still reports
+    /// loading after about-1-second checks (extended while loading up to a bounded wait),
+    /// the action is NOT sent (pressing/clicking a moving page could mis-click); a fresh
+    /// screenshot is returned so the model waits and re-aims from the new view_id.
+    /// Returns null when it is safe to act.
+    /// </summary>
+    private async Task<ToolResult?> BrowserLoadingGateAsync(
+        string tool, string? region, CancellationToken cancellationToken)
+    {
+        var block = await PcTools.BrowserLoadingBlockAsync(cancellationToken);
+        if (block is null) return null;
+
+        _log($"[app] {tool} deferred: task tab still loading");
+        string? image = null;
+        string? viewId = null;
+        try
+        {
+            var shot = await PcTools.TakeScreenshotAsync(region);
+            image = shot.ImageDataUri;
+            viewId = shot.ViewId;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { /* the block message still explains */ }
+
+        var text = block + (image is not null
+            ? $" A fresh screenshot of the page now is attached (view_id=\"{viewId}\"); wait until it reports loaded, then re-aim from this image."
+            : "");
+        var result = new ToolResult(text, image, ViewId: viewId,
+            Dispatched: false, InputApplied: false, Settled: false);
+        RememberScreenshotRegion(region, result);
+        return WithStatus(tool, result, $"⚠ {tool}: page still loading - action not sent (wait first)");
     }
 
     /// <summary>
@@ -1388,6 +1650,12 @@ public sealed class ChatController : INotifyPropertyChanged
                 return $"… {tool}: result could not be observed — verify";
             }
             case "wait":
+                if (text.Contains("STILL reports loading", StringComparison.Ordinal))
+                    return "⚠ wait: browser still loading - do not click or press yet";
+                if (text.Contains("loading finished", StringComparison.OrdinalIgnoreCase))
+                    return "✓ wait: browser loaded";
+                if (text.Contains("extended by", StringComparison.OrdinalIgnoreCase))
+                    return "✓ wait: extended while loading, screen settled";
                 if (result.ScreenChanged == true) return "✓ wait: screen changed/settled";
                 if (result.ScreenChanged == false) return "✓ wait: screen already stable";
                 return "… wait: could not observe the screen";
@@ -1410,7 +1678,7 @@ public sealed class ChatController : INotifyPropertyChanged
     /// True for a short resume request after a paused/failed task, which keeps that task's
     /// browser tab. Any other message is a fresh request and starts a fresh task tab.
     /// </summary>
-    private static bool LooksLikeContinuation(string text)
+    internal static bool LooksLikeContinuation(string text)
     {
         var value = (text ?? "").Trim().ToLowerInvariant();
         if (value.Length == 0) return false;
@@ -1492,7 +1760,12 @@ public sealed class ChatController : INotifyPropertyChanged
 
         // Any tool call marks this reply as an agent task: when it finishes the epoch
         // closes (see SendAsync) so its context is not carried into the next task.
+        var wasReplyUsingTools = _replyUsedTools;
         _replyUsedTools = true;
+        if (!wasReplyUsingTools && _currentAssistant is not null)
+        {
+            _currentAssistant.Text = TrimToLatestSentences(_currentAssistant.Text);
+        }
 
         try
         {
@@ -1640,14 +1913,21 @@ public sealed class ChatController : INotifyPropertyChanged
                         _log($"[app] open_url: located window on monitor {openedUrl.Region}");
                     }
                     LogActionOutcome(call, openedUrl.Result);
-                    return WithStatus("open_url", openedUrl.Result);
+                    return WithStatusAndPageHistory("open_url", openedUrl.Result);
                 }
                 case "run_command":
                 {
                     var command = GetStringArg(call.Arguments, "command");
+                    var browserCloseConflict = PcTools.BrowserCloseCommandConflict(command);
+                    if (browserCloseConflict is not null)
+                    {
+                        _log("[app] run_command refused: browser window/tab close script");
+                        return WithStatus("run_command", browserCloseConflict,
+                            "? run_command: refused - use key_press ctrl+w for the task tab");
+                    }
                     if (!await ConfirmToolAsync("Run command", Truncate(command, 4000)))
                     {
-                        _log($"[app] run_command (denied): {Truncate(command, 200)}");
+                        _log("[app] run_command (denied): {Truncate(command, 200)}");
                         return ToolDenied(call.Name);
                     }
 
@@ -1667,9 +1947,11 @@ public sealed class ChatController : INotifyPropertyChanged
                     // cancelled mid-sleep and look like a failed task instead of progress.
                     var effectiveSeconds = seconds;
                     string? capNote = null;
+                    double? hardCapSeconds = null;
                     if (_agentDeadline is { HasLimit: true } && seconds > 0)
                     {
                         var budget = Math.Max(0, _agentDeadline.Remaining.TotalSeconds - 2);
+                        hardCapSeconds = budget;
                         if (seconds > budget)
                         {
                             effectiveSeconds = budget;
@@ -1680,7 +1962,11 @@ public sealed class ChatController : INotifyPropertyChanged
                     _log($"[app] wait: {effectiveSeconds:0.#} seconds (polling {NormalizeRegion(region)} screen)" +
                          (capNote is null ? "" : $" (requested {seconds:0.#}, capped to the inactivity budget)"));
                     SetActionStatus($"… wait: {effectiveSeconds:0.#}s");
-                    var waitResult = await PcTools.WaitAsync(effectiveSeconds, region, cancellationToken);
+                    // The wait polls about once per second and extends by another second
+                    // while the browser still reports loading, bounded by the remaining
+                    // inactivity budget (never past it).
+                    var waitResult = await PcTools.WaitAsync(
+                        effectiveSeconds, region, cancellationToken, hardCapSeconds);
                     if (capNote is not null) waitResult = waitResult with { Text = waitResult.Text + capNote };
                     RememberScreenshotRegion(region, waitResult);
                     return WithStatus("wait", waitResult);
@@ -1854,6 +2140,12 @@ public sealed class ChatController : INotifyPropertyChanged
                     var region = clickView.Region;
                     var effectiveCrop = clickView.Crop;
 
+                    // Do not click a page that still reports loading: the layout can shift
+                    // under the aimed coordinates. The gate checks about once per second
+                    // and, if still loading, returns a fresh screenshot instead of pressing.
+                    var clickLoadingBlock = await BrowserLoadingGateAsync("click_at", region, cancellationToken);
+                    if (clickLoadingBlock is not null) return clickLoadingBlock;
+
                     // Input lands in whatever window is foreground: never let it reach the
                     // user's browser tab, and never click the browser's own chrome (tab strip,
                     // bookmarks/address bar). Stale crop coordinates mapped to the top of the
@@ -1950,15 +2242,12 @@ public sealed class ChatController : INotifyPropertyChanged
                     RememberScreenshotRegion(region, clickResult);
                     LogActionOutcome(call, clickResult);
                     var popupNote = WindowTools.NewWindowNote(windowsBefore);
-                    // A real task lost count of which result cards it had already tried
-                    // ("1st", then "2nd", then back to "1st"). Lead with the bounded factual
-                    // list of pages this task already opened so it survives tool-result
-                    // truncation and the model can pick a different card.
-                    var attemptsNote = PcTools.DescribeTaskPageAttempts();
-                    var attemptsPrefix = attemptsNote.Length == 0 ? "" : attemptsNote + "\n\n";
-                    return WithStatus("click_at", clickResult with
+                    // Lead with the bounded factual list of pages/candidates this task already
+                    // tried so it survives tool-result truncation and the model picks the next
+                    // untried candidate instead of clicking the same one again.
+                    return WithStatusAndPageHistory("click_at", clickResult with
                     {
-                        Text = attemptsPrefix + clickResult.Text + popupNote
+                        Text = clickResult.Text + popupNote
                     });
                 }
                 case "type_text":
@@ -2018,6 +2307,17 @@ public sealed class ChatController : INotifyPropertyChanged
                         ? $"Press: {text.Trim()} (keyboard shortcut - sent as a key press, not typed as text)"
                         : $"Type at the current cursor position:\n\n{Truncate(text, 2000)}";
                     if (submit && !shortcutText) typeDetail += "\nThen press Enter to submit.";
+                    // Typing into a page field or submitting Enter while the page still
+                    // reports loading can land in the wrong place: gate it like a press.
+                    var typeRegionForGate = ResolveRegion(GetStringArg(call.Arguments, "region"));
+                    var typeNeedsLoadGate = submit ||
+                        (shortcutText && PcTools.NeedsBrowserLoadGateForKeys(text)) ||
+                        (!shortcutText && typingTarget != BrowserTypingTarget.AddressBar);
+                    if (typeNeedsLoadGate)
+                    {
+                        var typeLoadingBlock = await BrowserLoadingGateAsync("type_text", typeRegionForGate, cancellationToken);
+                        if (typeLoadingBlock is not null) return typeLoadingBlock;
+                    }
                     // Capture the intended target BEFORE the modal confirmation: closing
                     // the dialog can leave the chat/owner window foreground.
                     var intendedTypeHandle = PcTools.ResolveIntendedInputHandle(WindowTools.ForegroundHandle());
@@ -2061,7 +2361,7 @@ public sealed class ChatController : INotifyPropertyChanged
                         WindowTools.ForegroundHandle(), cancellationToken);
                     RememberScreenshotRegion(typeRegion, typeResult);
                     LogActionOutcome(call, typeResult);
-                    return WithStatus("type_text", typeResult, typeStatusOverride);
+                    return WithStatusAndPageHistory("type_text", typeResult, typeStatusOverride);
                 }
                 case "key_press":
                 case "browser_back":
@@ -2074,6 +2374,33 @@ public sealed class ChatController : INotifyPropertyChanged
                         "browser_forward" => "alt+right",
                         _ => GetStringArg(call.Arguments, "keys")
                     };
+                    // A follow-up like "close the tab" starts a fresh request, so no
+                    // current task tab exists even though the assistant opened one in the
+                    // previous task. Close ONLY that remembered exact tab by identity;
+                    // never fall through to the user's active tab or to PowerShell.
+                    var closesLastOpenedTab = !isHistoryTool &&
+                        PcTools.IsTabCloseShortcut(keys) &&
+                        !PcTools.HasLiveTaskTab() &&
+                        PcTools.HasLastOpenedTaskTab;
+                    if (closesLastOpenedTab)
+                    {
+                        if (!await ConfirmToolAsync("Close task tab",
+                                "Close ONLY the tab this assistant opened earlier (pinpointed by exact tab identity). Other tabs and windows stay open."))
+                        {
+                            _log($"[app] {call.Name} denied: {keys} (remembered task tab)");
+                            return ToolDenied(call.Name);
+                        }
+
+                        _log($"[app] {call.Name}: {keys} (closing the exact previously opened task tab) " +
+                             PcTools.DescribeTaskTargetForDiagnostics());
+                        var closedLastTab = await PcTools.CloseLastOpenedTaskTabAsync(cancellationToken);
+                        if (!string.IsNullOrEmpty(closedLastTab.Region))
+                        {
+                            RememberScreenshotRegion(closedLastTab.Region, closedLastTab.Result);
+                        }
+                        LogActionOutcome(call, closedLastTab.Result);
+                        return WithStatus(call.Name, closedLastTab.Result);
+                    }
                     if (isHistoryTool && !PcTools.HasLiveTaskTab())
                     {
                         _log($"[app] {call.Name} refused: no task browser tab");
@@ -2099,6 +2426,16 @@ public sealed class ChatController : INotifyPropertyChanged
                         _log($"[app] {call.Name} refused: task tab already exists");
                         return WithStatus(call.Name,
                             "Refused: the task already has its own browser tab. Reuse it (open_url) or activate its window instead of opening another tab.");
+                    }
+                    // Confirm the task tab finished loading before a press that acts on the
+                    // page (Enter submit, reload, back/forward): pressing mid-load can hit
+                    // the wrong thing. If still loading, no key is sent and a fresh
+                    // screenshot is returned so the model waits and re-aims.
+                    if (PcTools.NeedsBrowserLoadGateForKeys(keys))
+                    {
+                        var keyRegionForGate = ResolveRegion(GetStringArg(call.Arguments, "region"));
+                        var keyLoadingBlock = await BrowserLoadingGateAsync(call.Name, keyRegionForGate, cancellationToken);
+                        if (keyLoadingBlock is not null) return keyLoadingBlock;
                     }
                     // Capture the intended target BEFORE the modal confirmation so closing
                     // the dialog cannot leave keys going to the chat/owner window.
@@ -2144,8 +2481,13 @@ public sealed class ChatController : INotifyPropertyChanged
                     {
                         PcTools.NoteLayoutToggle(keys, keyForeground);
                     }
+                    var keyIsHistoryNavigation = isHistoryTool ||
+                        keys.Replace(" ", "").ToLowerInvariant() is "alt+left" or "alt+right";
                     await PcTools.NoteTaskTabAddressAsync(
-                        WindowTools.ForegroundHandle(), cancellationToken);
+                        WindowTools.ForegroundHandle(), cancellationToken,
+                        // Going back/forward returns to the list page; updating the task URI
+                        // must not count the list itself as a newly tried candidate.
+                        recordPageAttempt: !keyIsHistoryNavigation);
                     RememberScreenshotRegion(keyRegion, keyResult);
                     LogActionOutcome(call, keyResult);
                     var popupNote = WindowTools.NewWindowNote(windowsBefore);
@@ -2153,7 +2495,9 @@ public sealed class ChatController : INotifyPropertyChanged
                     var keyStatusOverride = IsAddressBarFocusKey(keys)
                         ? "… key_press: address bar focused — use type_text target=\"address_bar\" for a deliberate web search/URL, then press Enter once (or use open_url)"
                         : null;
-                    return WithStatus(call.Name, popupNote.Length == 0 ? keyResult : keyResult with { Text = keyResult.Text + popupNote }, keyStatusOverride);
+                    return WithStatusAndPageHistory(call.Name,
+                        popupNote.Length == 0 ? keyResult : keyResult with { Text = keyResult.Text + popupNote },
+                        keyStatusOverride);
                 }
                 case "scroll_at":
                 {
@@ -2229,7 +2573,7 @@ public sealed class ChatController : INotifyPropertyChanged
                         sx, sy, delta, region, cancellationToken, effectiveCrop, scrollView.Bounds);
                     RememberScreenshotRegion(region, scrollResult);
                     LogActionOutcome(call, scrollResult);
-                    return WithStatus("scroll_at", scrollResult);
+                    return WithStatusAndPageHistory("scroll_at", scrollResult);
                 }
                 case "search_resources":
                 {

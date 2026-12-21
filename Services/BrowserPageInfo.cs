@@ -853,6 +853,173 @@ internal static class BrowserPageInfo
     internal readonly record struct BrowserTab(
         string Name, int[] RuntimeId, bool Selected, int Index, double Left);
 
+    /// <summary>Best-effort browser page load state for wait readiness checks.</summary>
+    internal enum BrowserLoadState
+    {
+        /// <summary>The browser chrome did not expose a recognizable stop/reload state.</summary>
+        Unknown,
+        /// <summary>A visible stop/cancel-loading control or busy tab was found.</summary>
+        Loading,
+        /// <summary>A visible reload control was found (the page is not loading).</summary>
+        Loaded
+    }
+
+    /// <summary>
+    /// Best-effort UIA read of whether the browser window <paramref name="hwnd"/> is still
+    /// loading its page. Firefox/Chrome/Edge swap the reload toolbar button for a stop
+    /// button while loading; tab items may also expose a busy/loading ItemStatus. Never
+    /// throws; bounded by <paramref name="timeout"/>; Unknown when no reliable signal exists
+    /// (the wait loop then falls back to screen stability).
+    /// </summary>
+    internal static async Task<BrowserLoadState> TryGetLoadStateAsync(
+        IntPtr hwnd, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        if (hwnd == IntPtr.Zero) return BrowserLoadState.Unknown;
+        try
+        {
+            return await Task.Run(() => ReadLoadState(hwnd, cancellationToken))
+                .WaitAsync(timeout).ConfigureAwait(false);
+        }
+        catch
+        {
+            return BrowserLoadState.Unknown;
+        }
+    }
+
+    private static BrowserLoadState ReadLoadState(IntPtr hwnd, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested) return BrowserLoadState.Unknown;
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root is null) return BrowserLoadState.Unknown;
+
+            System.Windows.Rect windowRect;
+            try { windowRect = root.Current.BoundingRectangle; }
+            catch { return BrowserLoadState.Unknown; }
+            if (windowRect.IsEmpty || windowRect.Width <= 0 || windowRect.Height <= 0)
+            {
+                return BrowserLoadState.Unknown;
+            }
+
+            var chromeBandBottom = windowRect.Top + Math.Min(100, windowRect.Height * 0.20);
+            var foundReload = false;
+
+            AutomationElementCollection toolbars;
+            try
+            {
+                toolbars = root.FindAll(
+                    TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ToolBar));
+            }
+            catch { return BrowserLoadState.Unknown; }
+
+            foreach (AutomationElement toolbar in toolbars)
+            {
+                if (cancellationToken.IsCancellationRequested) return BrowserLoadState.Unknown;
+                System.Windows.Rect toolbarRect;
+                try { toolbarRect = toolbar.Current.BoundingRectangle; }
+                catch { continue; }
+                if (toolbarRect.IsEmpty || toolbarRect.Width <= 0 || toolbarRect.Height <= 0) continue;
+                if (toolbarRect.Top < windowRect.Top - 2 || toolbarRect.Top > chromeBandBottom) continue;
+                // Browser navigation toolbars are short rows (about 36-48 px); a taller
+                // region in the top band is page content (a site header), never chrome.
+                if (toolbarRect.Height > 64) continue;
+                // Page toolbars (site headers/navigation) are narrower/lower; browser chrome
+                // rows span most of the window in the very top band.
+                if (toolbarRect.Width < windowRect.Width * 0.5) continue;
+
+                AutomationElementCollection buttons;
+                try
+                {
+                    buttons = toolbar.FindAll(
+                        TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                }
+                catch { continue; }
+
+                var scanned = 0;
+                foreach (AutomationElement button in buttons)
+                {
+                    if (cancellationToken.IsCancellationRequested) return BrowserLoadState.Unknown;
+                    if (++scanned > 80) break;
+
+                    bool offscreen;
+                    try { offscreen = button.Current.IsOffscreen; }
+                    catch { continue; }
+                    if (offscreen) continue;
+
+                    System.Windows.Rect rect;
+                    try { rect = button.Current.BoundingRectangle; }
+                    catch { continue; }
+                    if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0) continue;
+                    if (rect.Top < windowRect.Top - 2 || rect.Top > chromeBandBottom) continue;
+
+                    string name, id, help;
+                    try { name = button.Current.Name ?? ""; } catch { name = ""; }
+                    try { id = button.Current.AutomationId ?? ""; } catch { id = ""; }
+                    try { help = button.Current.HelpText ?? ""; } catch { help = ""; }
+                    var lowerName = name.Trim().ToLowerInvariant();
+                    var lowerId = id.Trim().ToLowerInvariant();
+                    var combined = $"{lowerName} {lowerId} {help.ToLowerInvariant()}";
+
+                    // Require an explicit stop-loading signal: a bare "Stop" button can
+                    // be in a page header toolbar, so only the well-known browser stop
+                    // button ids/names (or "stop loading"/"cancel loading" text) count.
+                    if (lowerId is "stop-button" or "stop" || lowerId.Contains("stop-loading") ||
+                        lowerName is "stop loading" || lowerName == "stop loading this page" ||
+                        combined.Contains("stop loading") ||
+                        combined.Contains("cancel loading"))
+                    {
+                        return BrowserLoadState.Loading;
+                    }
+                    if (lowerId is "reload-button" or "reload" ||
+                        lowerName is "reload" or "reload this page" or "reload page" ||
+                        lowerId.Contains("reload"))
+                    {
+                        foundReload = true;
+                    }
+                }
+            }
+
+            // Some browsers expose a busy/loading state on the tab item instead.
+            AutomationElementCollection tabs;
+            try
+            {
+                tabs = root.FindAll(
+                    TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem));
+            }
+            catch { tabs = null!; }
+            if (tabs is not null)
+            {
+                foreach (AutomationElement tab in tabs)
+                {
+                    if (cancellationToken.IsCancellationRequested) return BrowserLoadState.Unknown;
+                    System.Windows.Rect rect;
+                    try { rect = tab.Current.BoundingRectangle; }
+                    catch { continue; }
+                    if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0) continue;
+                    if (rect.Top < windowRect.Top - 2 || rect.Top > windowRect.Top + 96) continue;
+
+                    string status;
+                    try { status = (tab.Current.ItemStatus ?? "").ToLowerInvariant(); }
+                    catch { status = ""; }
+                    if (status.Contains("load") || status.Contains("busy"))
+                    {
+                        return BrowserLoadState.Loading;
+                    }
+                }
+            }
+
+            return foundReload ? BrowserLoadState.Loaded : BrowserLoadState.Unknown;
+        }
+        catch
+        {
+            return BrowserLoadState.Unknown;
+        }
+    }
+
     /// <summary>
     /// Best-effort UIA enumeration of the browser tab strip of <paramref name="hwnd"/>, in
     /// left-to-right order. Only tab items in the browser chrome (top ~100 px of the window)

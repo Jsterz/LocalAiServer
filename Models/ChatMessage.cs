@@ -47,12 +47,25 @@ public sealed class ChatMessage : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// Task/conversation epoch this bubble belongs to. Only messages in the controller's
-    /// current epoch are sent to the model, so once an agent task has ended (finished or
-    /// failed) the epoch advances and its detailed context no longer inflates later
-    /// prompts; a failed task hands over a compact summary instead of its transcript.
+    /// Task/conversation epoch this bubble belongs to. The epoch advances when a tool
+    /// task ends (finished, failed or paused) or the chat is cleared; it drives old
+    /// image-data release and bookkeeping. Ordinary conversation is still carried across
+    /// epochs by BuildHistory, while task and notice bubbles are excluded explicitly.
     /// </summary>
     public int Epoch { get; }
+
+    /// <summary>
+    /// True for a tool task's prompt/reply (or an oversized turn the engine rejected):
+    /// the bubble stays visible on screen and in exports, but is never sent back to the
+    /// model. A task's outcome is remembered separately as one compact result record.
+    /// </summary>
+    public bool IsTaskBubble { get; set; }
+
+    /// <summary>
+    /// True for informational app notices (e.g. the "task paused" bubble): visible on
+    /// screen, but never part of the model's conversation history.
+    /// </summary>
+    public bool IsNotice { get; set; }
 
     public ChatRole Role { get; }
 
@@ -118,7 +131,7 @@ public sealed class ChatMessage : INotifyPropertyChanged
 
     /// <summary>
     /// Live agent activity for this bubble (the set_plan/update_plan checklist, e.g.
-    /// "Step 2/5 · Opening YouTube…"). Shown live; for a current-epoch assistant bubble the
+    /// "Step 2/5 · Opening YouTube…"). Shown live; for a non-task assistant bubble the
     /// model history may prepend it as "Plan status from the previous attempt" (see
     /// ChatController.BuildHistory).
     /// </summary>

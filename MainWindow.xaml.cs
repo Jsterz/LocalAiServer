@@ -1311,8 +1311,8 @@ public partial class MainWindow : Window
             _loadingSettings = true;
             try
             {
-                ContextBox.Text = context.ToString(CultureInfo.InvariantCulture);
-                MaxTokensBox.Text = tokens.ToString(CultureInfo.InvariantCulture);
+                SelectContextOption(ContextCombo, context);
+                SelectMaxTokensOption(MaxTokensCombo, tokens);
             }
             finally
             {
@@ -1398,8 +1398,8 @@ public partial class MainWindow : Window
             _loadingSettings = true;
             try
             {
-                ContextBox.Text = context.ToString(CultureInfo.InvariantCulture);
-                MaxTokensBox.Text = tokens.ToString(CultureInfo.InvariantCulture);
+                SelectContextOption(ContextCombo, context);
+                SelectMaxTokensOption(MaxTokensCombo, tokens);
             }
             finally
             {
@@ -1744,7 +1744,7 @@ public partial class MainWindow : Window
         if (_cachedSpecs is null)
         {
             ContextLabel.Text = "Max context";
-            MaxTokensLabel.Text = "Max tokens (-1 = as much as fits)";
+            MaxTokensLabel.Text = "Max tokens";
             ContextRecommendationText.Text = "Checking PC…";
             MaxTokensRecommendationText.Text = "Checking PC…";
             ContextRecommendationText.Foreground = (Brush)FindResource("MutedBrush");
@@ -1759,22 +1759,42 @@ public partial class MainWindow : Window
 
         var (recommendedContext, recommendedTokens, basis) = RecommendContextTokens(_cachedSpecs);
 
-        ContextLabel.Text = $"Max context (recommended ≤ {recommendedContext:N0})";
+        ContextLabel.Text = "Max context";
         var contextOver = settings.ContextSize > recommendedContext;
-        ContextRecommendationText.Text = contextOver
-            ? $"⚠ Too high for this PC ({basis}), use ≤ {recommendedContext:N0}."
+        var showKvEstimate = !settings.IsRemoteMode && settings.EngineKindValue == EngineKind.Basalt;
+        var kvText = showKvEstimate
+            ? $"Full-context KV = {FormatKvSize(EngineCatalog.EstimateKvBytes(settings.ContextSize, settings.BasaltKvFormat))}."
             : "";
-        ContextRecommendationText.Foreground = (Brush)FindResource(contextOver ? "DangerBrush" : "MutedBrush");
+        if (contextOver)
+        {
+            ContextRecommendationText.Text =
+                $"⚠ Above the comfortable limit for this PC ({basis}), recommended ≤ {recommendedContext:N0}." +
+                (showKvEstimate ? $" {kvText} Long contexts borrow from the expert cache and slow generation." : "");
+            ContextRecommendationText.Foreground = (Brush)FindResource("WarningBrush");
+        }
+        else if (showKvEstimate)
+        {
+            ContextRecommendationText.Text = $"{kvText} KV is elastic: it grows only with the conversation.";
+            ContextRecommendationText.Foreground = (Brush)FindResource("MutedBrush");
+        }
+        else
+        {
+            ContextRecommendationText.Text = "";
+            ContextRecommendationText.Foreground = (Brush)FindResource("MutedBrush");
+        }
 
-        MaxTokensLabel.Text = $"Max tokens (upper bound; recommended ≤ {recommendedTokens:N0})";
+        MaxTokensLabel.Text = "Max tokens";
         var tokensOver = settings.MaxTokens > recommendedTokens;
-        MaxTokensRecommendationText.Text = settings.MaxTokens < 0
-            ? $"Replies use all the room left; recommended ≤ {recommendedTokens:N0}."
-            : tokensOver
-                ? $"⚠ Too high for this PC ({basis}), use ≤ {recommendedTokens:N0}."
-                : "";
-        MaxTokensRecommendationText.Foreground = (Brush)FindResource(
-            settings.MaxTokens < 0 ? "WarningBrush" : tokensOver ? "DangerBrush" : "MutedBrush");
+        MaxTokensRecommendationText.Text = tokensOver
+            ? $"⚠ Too high for this PC ({basis}), use ≤ {recommendedTokens:N0}."
+            : "";
+        MaxTokensRecommendationText.Foreground = (Brush)FindResource(tokensOver ? "DangerBrush" : "MutedBrush");
+    }
+
+    private static string FormatKvSize(long bytes)
+    {
+        var mib = bytes / (1024d * 1024d);
+        return mib >= 1024 ? $"{mib / 1024:0.0} GiB" : $"{mib:0} MiB";
     }
 
     /// <summary>
@@ -1787,10 +1807,12 @@ public partial class MainWindow : Window
         var (ramGb, vramGb, hasGpu) = ParsePcMemoryGb(specs);
 
         var effectiveGb = vramGb + ramGb * 0.5;
-        var (context, tokens) = effectiveGb >= 24 ? (32768, 16384)
+        var (rawContext, rawTokens) = effectiveGb >= 24 ? (32768, 16384)
             : effectiveGb >= 12 ? (16384, 8192)
             : effectiveGb >= 6 ? (8192, 4096)
             : (4096, 2048);
+        var context = SettingsService.SnapToSelectableContextOption(rawContext);
+        var tokens = SettingsService.SnapToSelectableMaxTokensOption(rawTokens);
 
         var basis = ramGb > 0 ? $"{ramGb:0.#} GB RAM" : "RAM unknown";
         basis += vramGb > 0
@@ -2210,9 +2232,26 @@ public partial class MainWindow : Window
         ModelsFolderBox.Text = SettingsService.DisplayPath(settings.ModelsFolder);
         ResourcesFolderBox.Text = SettingsService.DisplayPath(settings.ResourcesFolder);
         PortBox.Text = EffectivePort(settings).ToString(CultureInfo.InvariantCulture);
-        ContextBox.Text = settings.ContextSize.ToString(CultureInfo.InvariantCulture);
+
+        if (ContextCombo.Items.Count == 0 && MaxTokensCombo.Items.Count == 0)
+        {
+            foreach (var option in AppSettings.SelectableContextOptions)
+                ContextCombo.Items.Add(FormatTokenOption(option));
+            foreach (var option in AppSettings.SelectableMaxTokensOptions)
+                MaxTokensCombo.Items.Add(FormatTokenOption(option));
+        }
+        SelectContextOption(ContextCombo, settings.ContextSize);
+        SelectMaxTokensOption(MaxTokensCombo, settings.MaxTokens);
+
+        if (KvFormatCombo.Items.Count == 0)
+        {
+            KvFormatCombo.Items.Add(AppSettings.BasaltKvInt8);
+            KvFormatCombo.Items.Add(AppSettings.BasaltKvNvfp4);
+        }
+        KvFormatCombo.SelectedIndex = string.Equals(settings.BasaltKvFormat, AppSettings.BasaltKvNvfp4,
+            StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+
         TempBox.Text = settings.Temperature.ToString(CultureInfo.CurrentCulture);
-        MaxTokensBox.Text = settings.MaxTokens.ToString(CultureInfo.InvariantCulture);
         AgentTimeLimitBox.Text = settings.AgentTaskTimeLimitSeconds.ToString(CultureInfo.InvariantCulture);
         SystemPromptBox.Text = settings.SystemPrompt;
 
@@ -2309,13 +2348,15 @@ public partial class MainWindow : Window
         PortBox.Visibility = localVisibility;
         // Max context and Max tokens (prompt budget) apply in Remote mode too.
         ContextLabel.Visibility = Visibility.Visible;
-        ContextBox.Visibility = Visibility.Visible;
+        ContextCombo.Visibility = Visibility.Visible;
         ContextRecommendationText.Visibility = Visibility.Visible;
         TempLabel.Visibility = localVisibility;
         TempBox.Visibility = localVisibility;
         MaxTokensLabel.Visibility = Visibility.Visible;
-        MaxTokensBox.Visibility = Visibility.Visible;
+        MaxTokensCombo.Visibility = Visibility.Visible;
         MaxTokensRecommendationText.Visibility = Visibility.Visible;
+        UpdateKvFormatUi();
+        UpdateRecommendationLabels();
         // Auto button lives in EngineGrid above; no extra status text to avoid layout shift.
         // The Resources folder reloads immediately (no restart) and is used in both
         // modes, so it stays editable even in Remote mode / while the server runs.
@@ -2343,10 +2384,16 @@ public partial class MainWindow : Window
         AiSourceCombo.IsEnabled = !locked;
         ModelsFolderBox.IsEnabled = !remote && !locked;
         ModelsBrowseBtn.IsEnabled = !remote && !locked;
-        ContextBox.IsEnabled = !locked;
+        ContextCombo.IsEnabled = !locked;
+        KvFormatCombo.IsEnabled = !locked;
 
         EngineCombo.ToolTip = locked ? "Stop the server to change the AI engine." : null;
-        ContextBox.ToolTip = locked ? "Max context is set when the server starts: stop the server to change it." : null;
+        ContextCombo.ToolTip = locked
+            ? "Max context is set when the server starts: stop the server to change it."
+            : "Applied when the server starts. KV is elastic: longer context only uses more memory as the conversation grows.";
+        KvFormatCombo.ToolTip = locked
+            ? "KV cache format is set when the server starts: stop the server to change it."
+            : "Applied when the server starts. int8 is the default; nvfp4 uses about 40% less KV memory, leaving more GPU memory for experts at long context.";
 
         const string autoToolTip = "Pick the best model for this PC and set max context / max tokens to the recommended values for its RAM and VRAM.";
         AutoEngineBtn.IsEnabled = !remote && !locked;
@@ -2575,8 +2622,79 @@ public partial class MainWindow : Window
         settings.Port = EngineCatalog.Get(settings.EngineKindValue).DefaultPort;
         _settingsService.Save();
 
+        UpdateKvFormatUi();
+        UpdateRecommendationLabels();
         _ = RefreshModelsAsync();
         AppendLog("[app] Engine changed. Restart the server to apply.");
+    }
+
+    private void ContextCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        if (ContextCombo.SelectedIndex < 0 ||
+            ContextCombo.SelectedIndex >= AppSettings.SelectableContextOptions.Length) return;
+
+        var settings = _settingsService.Settings;
+        var value = AppSettings.SelectableContextOptions[ContextCombo.SelectedIndex];
+        if (settings.ContextSize == value) return;
+
+        settings.ContextSize = value;
+        _settingsService.Save();
+        UpdateRecommendationLabels();
+    }
+
+    private void MaxTokensCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        if (MaxTokensCombo.SelectedIndex < 0 ||
+            MaxTokensCombo.SelectedIndex >= AppSettings.SelectableMaxTokensOptions.Length) return;
+
+        var settings = _settingsService.Settings;
+        var value = AppSettings.SelectableMaxTokensOptions[MaxTokensCombo.SelectedIndex];
+        if (settings.MaxTokens == value) return;
+
+        settings.MaxTokens = value;
+        _settingsService.Save();
+        UpdateRecommendationLabels();
+    }
+
+    private void KvFormatCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        if (KvFormatCombo.SelectedIndex < 0) return;
+
+        var settings = _settingsService.Settings;
+        var format = KvFormatCombo.SelectedIndex == 1 ? AppSettings.BasaltKvNvfp4 : AppSettings.BasaltKvInt8;
+        if (string.Equals(settings.BasaltKvFormat, format, StringComparison.Ordinal)) return;
+
+        settings.BasaltKvFormat = format;
+        _settingsService.Save();
+        AppendLog("[app] KV cache format changed. Restart the server to apply.");
+        UpdateRecommendationLabels();
+    }
+
+    private static string FormatTokenOption(int tokens) => $"{tokens / 1024}K";
+
+    /// <summary>Selects the Max context dropdown entry matching (or nearest to) a value.</summary>
+    private static void SelectContextOption(ComboBox combo, int value)
+    {
+        var snapped = SettingsService.SnapToSelectableContextOption(value);
+        combo.SelectedIndex = Array.IndexOf(AppSettings.SelectableContextOptions, snapped);
+    }
+
+    /// <summary>Selects the Max tokens dropdown entry matching (or nearest to) a value.</summary>
+    private static void SelectMaxTokensOption(ComboBox combo, int value)
+    {
+        var snapped = SettingsService.SnapToSelectableMaxTokensOption(value);
+        combo.SelectedIndex = Array.IndexOf(AppSettings.SelectableMaxTokensOptions, snapped);
+    }
+
+    /// <summary>Shows the Basalt KV-cache choice only when a local Basalt engine is selected.</summary>
+    private void UpdateKvFormatUi()
+    {
+        var settings = _settingsService.Settings;
+        var show = !settings.IsRemoteMode && settings.EngineKindValue == EngineKind.Basalt;
+        KvFormatPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
     }
 
     // ---------------------------------------------------------------------
@@ -2884,22 +3002,6 @@ public partial class MainWindow : Window
 
         switch (box.Name)
         {
-            case nameof(ContextBox):
-                if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var context) && context >= 512)
-                {
-                    if (settings.ContextSize != context)
-                    {
-                        settings.ContextSize = context;
-                        _settingsService.Save();
-                    }
-
-                    UpdateRecommendationLabels();
-                    return true;
-                }
-
-                if (revertIfInvalid) box.Text = settings.ContextSize.ToString(CultureInfo.InvariantCulture);
-                return false;
-
             case nameof(TempBox):
                 if (TryParseSettingsDouble(box.Text, out var temperature) && temperature is >= 0 and <= 2)
                 {
@@ -2913,22 +3015,6 @@ public partial class MainWindow : Window
                 }
 
                 if (revertIfInvalid) box.Text = settings.Temperature.ToString(CultureInfo.CurrentCulture);
-                return false;
-
-            case nameof(MaxTokensBox):
-                if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var maxTokens) && maxTokens >= -1)
-                {
-                    if (settings.MaxTokens != maxTokens)
-                    {
-                        settings.MaxTokens = maxTokens;
-                        _settingsService.Save();
-                    }
-
-                    UpdateRecommendationLabels();
-                    return true;
-                }
-
-                if (revertIfInvalid) box.Text = settings.MaxTokens.ToString(CultureInfo.InvariantCulture);
                 return false;
 
             case nameof(AgentTimeLimitBox):
@@ -3107,6 +3193,7 @@ public partial class MainWindow : Window
         settings.Temperature = defaults.Temperature;
         settings.MaxTokens = defaults.MaxTokens;
         settings.BasaltResidentBudgetGb = defaults.BasaltResidentBudgetGb;
+        settings.BasaltKvFormat = defaults.BasaltKvFormat;
         settings.AgentTaskTimeLimitSeconds = defaults.AgentTaskTimeLimitSeconds;
         settings.ChatHistoryMessageLimit = defaults.ChatHistoryMessageLimit;
         settings.SystemPrompt = defaults.SystemPrompt;

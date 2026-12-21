@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using LocalAiServer.Models;
 using LocalAiServer.Services;
 using Xunit;
 
@@ -67,5 +68,41 @@ public sealed class EngineCatalogTests
     public void ParseOllamaTagsJson_MissingOrInvalidModels_ReturnsNull(string json)
     {
         Assert.Null(EngineCatalog.ParseOllamaTagsJson(json));
+    }
+
+    [Theory]
+    [InlineData("int8", "int8")]
+    [InlineData("nvfp4", "nvfp4")]
+    [InlineData("bogus", "int8")]
+    public void BasaltStartInfo_PassesSelectedContextAndKvFormat(string configuredKv, string expectedKv)
+    {
+        var settings = new AppSettings
+        {
+            ContextSize = 131072,
+            BasaltKvFormat = configuredKv,
+            BasaltResidentBudgetGb = 4
+        };
+
+        var startInfo = EngineCatalog.Get(EngineKind.Basalt)
+            .BuildStartInfo(@"C:\fake\bin\basalt.exe", settings, @"C:\fake\model.basalt");
+
+        var args = new List<string>(startInfo.ArgumentList);
+        var contextIndex = args.IndexOf("--max-context");
+        Assert.True(contextIndex >= 0);
+        Assert.Equal("131072", args[contextIndex + 1]);
+        var kvIndex = args.IndexOf("--kv");
+        Assert.True(kvIndex >= 0);
+        Assert.Equal(expectedKv, args[kvIndex + 1]);
+    }
+
+    [Theory]
+    [InlineData(8192, "int8", 8192L * 12100)]
+    [InlineData(131072, "int8", 131072L * 12100)]
+    [InlineData(131072, "nvfp4", 131072L * 7300)]
+    [InlineData(131072, "NVFP4", 131072L * 7300)]
+    [InlineData(0, "int8", 0)]
+    public void EstimateKvBytes_UsesFormatSpecificBytesPerToken(int context, string kv, long expected)
+    {
+        Assert.Equal(expected, EngineCatalog.EstimateKvBytes(context, kv));
     }
 }

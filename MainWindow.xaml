@@ -779,15 +779,13 @@
                                     </Grid.RowDefinitions>
 
                                     <TextBlock x:Name="ContextLabel" Text="Max context" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="0" Margin="2,0,10,5" />
-                                    <TextBlock x:Name="MaxTokensLabel" Text="Max tokens (-1 = unlimited)" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" Margin="2,0,0,5" />
+                                    <TextBlock x:Name="MaxTokensLabel" Text="Max tokens" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" Margin="2,0,0,5" />
 
-                                    <TextBox x:Name="ContextBox" Grid.Row="1" Grid.Column="0" Margin="0,0,10,0"
-                                             TextChanged="NumericSetting_TextChanged"
-                                             LostFocus="NumericSetting_LostFocus" />
-                                    <TextBox x:Name="MaxTokensBox" Grid.Row="1" Grid.Column="1" Margin="0"
-                                             TextChanged="NumericSetting_TextChanged"
-                                             LostFocus="NumericSetting_LostFocus"
-                                             ToolTip="An upper bound, not a fixed value: each request automatically uses only what is left after the prompt, so a long agent task never exceeds the Max context window (which would be rejected). -1 = as much as fits." />
+                                    <ComboBox x:Name="ContextCombo" Grid.Row="1" Grid.Column="0" Margin="0,0,10,0"
+                                              SelectionChanged="ContextCombo_SelectionChanged"
+                                              ToolTip="Applied when the server starts: stop the server to change it." />
+                                    <ComboBox x:Name="MaxTokensCombo" Grid.Row="1" Grid.Column="1" Margin="0"
+                                              SelectionChanged="MaxTokensCombo_SelectionChanged" />
                                     <TextBlock x:Name="ContextRecommendationText" Grid.Row="2" Grid.Column="0"
                                                FontSize="10.5" TextWrapping="Wrap"
                                                Foreground="{DynamicResource MutedBrush}"
@@ -802,6 +800,17 @@
                                 <TextBox x:Name="TempBox"
                                          TextChanged="NumericSetting_TextChanged"
                                          LostFocus="NumericSetting_LostFocus" />
+
+                                <StackPanel x:Name="KvFormatPanel" Margin="0,12,0,0">
+                                    <TextBlock Text="KV cache format (Basalt)" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
+                                    <ComboBox x:Name="KvFormatCombo"
+                                              SelectionChanged="KvFormatCombo_SelectionChanged"
+                                              ToolTip="Applied when the server starts. int8 is the default; nvfp4 uses about 40% less KV memory, leaving more GPU memory for experts at long context." />
+                                    <TextBlock FontSize="10.5" TextWrapping="Wrap"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               Margin="2,6,0,0"
+                                               Text="int8 = default; nvfp4 = smaller KV cache, more experts stay on the GPU at long context." />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 

@@ -17,7 +17,7 @@ public sealed class SettingsServiceTests
     {
         ContextSize = 32768,
         Temperature = 0.7,
-        MaxTokens = 16384,
+        MaxTokens = 8192,
         BasaltResidentBudgetGb = 0,
         AgentTaskTimeLimitSeconds = 60,
     };
@@ -32,21 +32,43 @@ public sealed class SettingsServiceTests
         Assert.False(changed);
         Assert.Equal(32768, settings.ContextSize);
         Assert.Equal(0.7, settings.Temperature);
-        Assert.Equal(16384, settings.MaxTokens);
+        Assert.Equal(8192, settings.MaxTokens);
         Assert.Equal(0, settings.BasaltResidentBudgetGb);
         Assert.Equal(60, settings.AgentTaskTimeLimitSeconds);
     }
 
+    [Fact]
+    public void AppSettings_Defaults_Use32KContextAnd8KMaxTokens()
+    {
+        var settings = new AppSettings();
+
+        Assert.Equal(32768, settings.ContextSize);
+        Assert.Equal(8192, settings.MaxTokens);
+        Assert.Equal([8192, 16384, 32768, 65536, 131072, 262144], AppSettings.SelectableContextOptions);
+        Assert.Equal([1024, 2048, 4096, 8192, 16384], AppSettings.SelectableMaxTokensOptions);
+    }
+
     [Theory]
-    [InlineData(511, 32768)]
-    [InlineData(1, 32768)]
-    [InlineData(0, 32768)]
-    [InlineData(-100, 32768)]
-    [InlineData(512, 512)]
-    [InlineData(1024, 1024)]
+    [InlineData(511, 8192)]
+    [InlineData(1, 8192)]
+    [InlineData(0, 8192)]
+    [InlineData(-100, 8192)]
+    [InlineData(512, 8192)]
+    [InlineData(4096, 8192)]
+    [InlineData(8192, 8192)]
+    [InlineData(12000, 8192)]
+    [InlineData(12288, 8192)]
+    [InlineData(12289, 16384)]
+    [InlineData(16384, 16384)]
     [InlineData(32768, 32768)]
-    [InlineData(1_000_000, 1_000_000)]
-    public void Normalize_ContextSize_ClampsLowerBoundOnly(int input, int expected)
+    [InlineData(50000, 65536)]
+    [InlineData(65536, 65536)]
+    [InlineData(131072, 131072)]
+    [InlineData(196608, 131072)]
+    [InlineData(200000, 262144)]
+    [InlineData(262144, 262144)]
+    [InlineData(1_000_000, 262144)]
+    public void Normalize_ContextSize_SnapsToSelectableOptions(int input, int expected)
     {
         var settings = ValidSettings();
         settings.ContextSize = input;
@@ -59,14 +81,23 @@ public sealed class SettingsServiceTests
     }
 
     [Theory]
-    [InlineData(0, 16384)]
-    [InlineData(-2, 16384)]
-    [InlineData(-100, 16384)]
-    [InlineData(-1, -1)]
-    [InlineData(1, 1)]
+    [InlineData(0, 1024)]
+    [InlineData(-2, 1024)]
+    [InlineData(-100, 1024)]
+    [InlineData(-1, 16384)]
+    [InlineData(1, 1024)]
+    [InlineData(512, 1024)]
+    [InlineData(1024, 1024)]
+    [InlineData(1500, 1024)]
+    [InlineData(2048, 2048)]
+    [InlineData(3072, 2048)]
+    [InlineData(4096, 4096)]
+    [InlineData(6144, 4096)]
+    [InlineData(8192, 8192)]
+    [InlineData(12288, 8192)]
     [InlineData(16384, 16384)]
-    [InlineData(65536, 65536)]
-    public void Normalize_MaxTokens_ResetsZeroAndBelowMinusOne(int input, int expected)
+    [InlineData(65536, 16384)]
+    public void Normalize_MaxTokens_SnapsToSelectableOptions(int input, int expected)
     {
         var settings = ValidSettings();
         settings.MaxTokens = input;
@@ -76,6 +107,51 @@ public sealed class SettingsServiceTests
         Assert.Equal(expected, settings.MaxTokens);
         Assert.Equal(input != expected, changed);
         Assert.False(SettingsService.NormalizeNumericSettings(settings));
+    }
+
+    [Theory]
+    [InlineData("int8", "int8", false)]
+    [InlineData("nvfp4", "nvfp4", false)]
+    [InlineData("NVFP4", "nvfp4", true)]
+    [InlineData(" nvfp4 ", "nvfp4", true)]
+    [InlineData("bad", "int8", true)]
+    [InlineData("", "int8", true)]
+    [InlineData(null, "int8", true)]
+    public void Normalize_BasaltKvFormat_AllowsInt8AndNvfp4Only(string? input, string expected, bool expectChanged)
+    {
+        var settings = ValidSettings();
+        settings.BasaltKvFormat = input!;
+
+        var changed = SettingsService.NormalizeBasaltKvFormat(settings);
+
+        Assert.Equal(expected, settings.BasaltKvFormat);
+        Assert.Equal(expectChanged, changed);
+        Assert.False(SettingsService.NormalizeBasaltKvFormat(settings));
+    }
+
+    [Fact]
+    public void DefaultSystemPrompts_UseNewWordingAndMigrateOldStockPrompts()
+    {
+        Assert.Contains("Brevity rules:", AppSettings.DefaultSystemPromptOnline, StringComparison.Ordinal);
+        Assert.Contains("live web search", AppSettings.DefaultSystemPromptOnline, StringComparison.Ordinal);
+        Assert.Contains("Do NOT use em dashes or en dashes", AppSettings.DefaultSystemPromptOnline, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u2014", AppSettings.DefaultSystemPromptOnline, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u2013", AppSettings.DefaultSystemPromptOnline, StringComparison.Ordinal);
+        Assert.DoesNotContain("live web search", AppSettings.DefaultSystemPromptOffline, StringComparison.Ordinal);
+        Assert.Contains("Do NOT use em dashes or en dashes", AppSettings.DefaultSystemPromptOffline, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u2014", AppSettings.DefaultSystemPromptOffline, StringComparison.Ordinal);
+        Assert.Contains("report only the outcome (pass/fail)", AppSettings.DefaultSystemPromptOffline, StringComparison.Ordinal);
+
+        var migrated = ValidSettings();
+        migrated.SystemPrompt = AppSettings.PriorBriefSystemPromptOnline;
+        Assert.True(migrated.SystemPromptIsDefault);
+        migrated.SystemPrompt = AppSettings.PriorBriefSystemPromptOffline;
+        Assert.True(migrated.SystemPromptIsDefault);
+        migrated.SystemPrompt = AppSettings.LegacyDetailedSystemPromptOnline;
+        Assert.True(migrated.SystemPromptIsDefault);
+
+        migrated.SystemPrompt = "My own custom prompt.";
+        Assert.False(migrated.SystemPromptIsDefault);
     }
 
     [Theory]

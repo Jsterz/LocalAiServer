@@ -31,6 +31,18 @@ public static partial class PcTools
     private static int[]? _taskTabRuntimeId;
     internal static readonly BrowserViewRegistry Views = new();
 
+    // The exact tab the assistant opened in a previous completed task, remembered by
+    // window handle + UIA runtime id + last URL/title. A follow-up like "close the tab"
+    // has no current task tab yet, so key_press ctrl+w uses this record to select and
+    // close ONLY that tab (verified by identity) instead of the model falling back to
+    // PowerShell that closes whole browser windows or every tab. Cleared by Clear or
+    // after the tab is closed; replaced when a newer task opens its own tab.
+    private static readonly object LastOpenedTabLock = new();
+    private static TaskTabReference? _lastOpenedTaskTab;
+
+    internal sealed record TaskTabReference(
+        IntPtr WindowHandle, string ProcessName, int[] RuntimeId, Uri? Uri, string Title);
+
     // Hosts this task actually loaded in its own tab. A page can redirect itself after the
     // address bar was read (a search URL becomes a browse/filter URL, a site sends the
     // canonical URL) or change path in place; such a page is still the task tab, not a tab
@@ -58,7 +70,8 @@ public static partial class PcTools
     private static readonly object TaskPageAttemptsLock = new();
     private static int _nextTaskPageAttemptId = 1;
     private const int MaxTaskPageAttempts = 32;
-    private readonly record struct TaskPageAttempt(int Id, string Title, string Url, int Count);
+    private const int MaxTaskPageHistoryChars = 560;
+    internal readonly record struct TaskPageAttempt(int Id, string Title, string Url, int Count);
 
     // Known browser window process names (without ".exe", lower case). Chromium/Firefox
     // derivatives are included so the minimized-window protection and the "existing tab"
@@ -77,9 +90,63 @@ public static partial class PcTools
     public static void BeginAgentTask(bool continuing)
     {
         if (continuing) return;
+        // Before clearing the current task's ownership, keep a precise reference to the
+        // tab it opened: a later closed-tab follow-up closes that exact tab, never all tabs.
+        RememberCurrentTaskTabAsLastOpened();
         ForgetTaskTab();
         ForgetLayoutToggles();
         ResetTaskPageHistory();
+    }
+
+    /// <summary>Whether an earlier task's opened tab is remembered for a precise close.</summary>
+    internal static bool HasLastOpenedTaskTab
+    {
+        get
+        {
+            lock (LastOpenedTabLock) return _lastOpenedTaskTab is not null;
+        }
+    }
+
+    /// <summary>Snapshot of the earlier task's opened tab (diagnostics/tests).</summary>
+    internal static TaskTabReference? LastOpenedTaskTab
+    {
+        get
+        {
+            lock (LastOpenedTabLock) return _lastOpenedTaskTab;
+        }
+    }
+
+    /// <summary>Forgets the remembered earlier-task tab (Clear).</summary>
+    public static void ForgetLastOpenedTaskTab()
+    {
+        lock (LastOpenedTabLock) _lastOpenedTaskTab = null;
+    }
+
+    /// <summary>
+    /// Tests/diagnostics helper: seeds the remembered earlier-task tab without a live
+    /// task tab, so the exact-close selection logic can be exercised.
+    /// </summary>
+    internal static void RememberLastOpenedTaskTabForTests(TaskTabReference? tab)
+    {
+        lock (LastOpenedTabLock) _lastOpenedTaskTab = tab;
+    }
+
+    private static void RememberCurrentTaskTabAsLastOpened()
+    {
+        if (!_taskTabOwned || _taskBrowserHandle == IntPtr.Zero) return;
+        if (_taskTabRuntimeId is null || _taskTabRuntimeId.Length == 0) return;
+        var window = WindowTools.FindWindowByHandle(_taskBrowserHandle);
+        if (window is null) return;
+        var uri = _taskTabUri;
+        var title = (window.Title ?? "").Trim();
+        if (title.Length == 0) title = uri?.AbsoluteUri ?? "";
+        var reference = new TaskTabReference(
+            _taskBrowserHandle,
+            _taskBrowserProcess ?? window.ProcessName,
+            _taskTabRuntimeId.ToArray(),
+            uri,
+            title);
+        lock (LastOpenedTabLock) _lastOpenedTaskTab = reference;
     }
 
     /// <summary>Clears the task's page history (Clear button or a brand-new task session).</summary>
@@ -281,6 +348,273 @@ public static partial class PcTools
         }
 
         return closed;
+    }
+
+    /// <summary>True when the key notation is Ctrl+W (close the task's own tab).</summary>
+    internal static bool IsTabCloseShortcut(string? keys) => NormalizeKeyCombo(keys) == "ctrl+w";
+
+    /// <summary>
+    /// Exact tab lookup by UIA runtime id. Deliberately has no name/index fallback:
+    /// closing a remembered tab must match the exact tab the assistant opened, never a
+    /// user tab that happens to have a similar title or position.
+    /// </summary>
+    internal static int FindTabByRuntimeId(
+        IReadOnlyList<BrowserPageInfo.BrowserTab> tabs, int[] runtimeId)
+    {
+        if (runtimeId is null || runtimeId.Length == 0) return -1;
+        for (var i = 0; i < tabs.Count; i++)
+        {
+            var candidate = tabs[i].RuntimeId;
+            if (candidate is { Length: > 0 } && candidate.SequenceEqual(runtimeId)) return i;
+        }
+        return -1;
+    }
+
+    private static bool SameRuntimeId(BrowserPageInfo.BrowserTab tab, int[] runtimeId) =>
+        runtimeId.Length > 0 && tab.RuntimeId.Length > 0 && tab.RuntimeId.SequenceEqual(runtimeId);
+
+    /// <summary>
+    /// Closes ONLY the exact tab the assistant opened in an earlier task (remembered by
+    /// window handle + UIA runtime id). Used by key_press ctrl+w when a follow-up request
+    /// has no current task tab. The tab is found by exact identity, selected, verified as
+    /// selected, then closed with Ctrl+W and verified gone; the previous selected tab is
+    /// restored and no other tab/window is touched. Refuses rather than guessing when the
+    /// tab strip or identity cannot be verified.
+    /// </summary>
+    public static async Task<(ToolResult Result, string? Region)> CloseLastOpenedTaskTabAsync(
+        CancellationToken cancellationToken = default)
+    {
+        TaskTabReference? reference;
+        lock (LastOpenedTabLock) reference = _lastOpenedTaskTab;
+        if (reference is null)
+        {
+            return (new ToolResult(
+                "Refused: there is no remembered tab from an earlier task to close.",
+                Dispatched: false), null);
+        }
+
+        void ClearIfMatching()
+        {
+            lock (LastOpenedTabLock)
+            {
+                if (_lastOpenedTaskTab is { } current &&
+                    current.WindowHandle == reference.WindowHandle &&
+                    current.RuntimeId.Length == reference.RuntimeId.Length &&
+                    current.RuntimeId.SequenceEqual(reference.RuntimeId))
+                {
+                    _lastOpenedTaskTab = null;
+                }
+            }
+        }
+
+        var window = WindowTools.FindWindowByHandle(reference.WindowHandle);
+        if (window is null)
+        {
+            ClearIfMatching();
+            return (new ToolResult(
+                "The tab this assistant opened earlier is already closed (its browser window no longer exists). " +
+                "No other tab or window was closed.", Dispatched: false), null);
+        }
+        if (!ProcessNameMatches(window.ProcessName, reference.ProcessName) || !IsBrowserWindow(window))
+        {
+            return (new ToolResult(
+                "Refused: the window that held the tab this assistant opened earlier is no longer a matching browser window. " +
+                "No tab was closed; use list_windows to inspect the browser if needed.", Dispatched: false), null);
+        }
+
+        var tabs = await BrowserPageInfo.TryGetTabsAsync(
+            window.Handle, TimeSpan.FromSeconds(2), cancellationToken);
+        if (tabs is null)
+        {
+            return (new ToolResult(
+                "Error: could not read the browser tab strip to identify the tab this assistant opened earlier. " +
+                "No tab was closed and no other tab was touched.", Dispatched: false), null);
+        }
+        if (tabs.Count == 0)
+        {
+            return (new ToolResult(
+                "Error: the browser did not expose its tab strip, so the tab this assistant opened earlier could not be pinpointed. " +
+                "No tab was closed.", Dispatched: false), null);
+        }
+
+        var targetIndex = FindTabByRuntimeId(tabs, reference.RuntimeId);
+        if (targetIndex < 0)
+        {
+            ClearIfMatching();
+            var label = reference.Title.Length > 0 ? reference.Title : reference.Uri?.AbsoluteUri ?? "untitled";
+            return (new ToolResult(
+                $"The tab this assistant opened earlier (\"{label}\") is already closed; it is not among the window's open tabs. " +
+                "No other tab was closed.", Dispatched: false), null);
+        }
+
+        var target = tabs[targetIndex];
+        var originalSelected = tabs.FirstOrDefault(t => t.Selected);
+        var hasOriginalSelected = tabs.Any(t => t.Selected);
+        var originalForeground = WindowTools.ForegroundHandle();
+        var titleBefore = WindowTools.TitleByHandle(window.Handle);
+        var region = window.Region;
+        var activation = WindowTools.ActivateWindowByHandle(window.Handle);
+        if (activation.StartsWith("Error", StringComparison.Ordinal) ||
+            activation.Contains("kept focus elsewhere", StringComparison.OrdinalIgnoreCase))
+        {
+            return (new ToolResult(
+                "Error: could not bring the browser window containing the remembered tab to the foreground, so no key was sent. " +
+                "No tab was closed.", Dispatched: false), region);
+        }
+
+        await Task.Delay(180, cancellationToken);
+        if (WindowTools.ForegroundHandle() != window.Handle)
+        {
+            return (new ToolResult(
+                "Error: the browser window containing the remembered tab lost the foreground before the close could be sent. " +
+                "No tab was closed.", Dispatched: false), region);
+        }
+
+        if (!target.Selected)
+        {
+            var selected = await BrowserPageInfo.TrySelectTabAsync(
+                window.Handle, target, TimeSpan.FromSeconds(2), cancellationToken);
+            if (!selected)
+            {
+                return (new ToolResult(
+                    "Error: could not select the exact tab this assistant opened earlier (by tab identity), so no key was sent. " +
+                    "No tab was closed.", Dispatched: false), region);
+            }
+            await Task.Delay(200, cancellationToken);
+        }
+
+        // Verify the selected tab is EXACTLY the remembered tab before sending Ctrl+W.
+        var verifiedTabs = await BrowserPageInfo.TryGetTabsAsync(
+            window.Handle, TimeSpan.FromSeconds(2), cancellationToken);
+        var selectedNow = verifiedTabs?.FirstOrDefault(t => t.Selected);
+        if (selectedNow is null || !SameRuntimeId(selectedNow.Value, reference.RuntimeId))
+        {
+            if (hasOriginalSelected && !SameRuntimeId(originalSelected, reference.RuntimeId))
+            {
+                await BrowserPageInfo.TrySelectTabAsync(
+                    window.Handle, originalSelected, TimeSpan.FromSeconds(2), cancellationToken);
+            }
+            return (new ToolResult(
+                "Error: the selected tab could not be verified as exactly the tab this assistant opened earlier, so no key was sent. " +
+                "No tab was closed.", Dispatched: false), region);
+        }
+
+        if (WindowTools.ForegroundHandle() != window.Handle)
+        {
+            return (new ToolResult(
+                "Error: the browser window lost the foreground immediately before the close key. No tab was closed.",
+                Dispatched: false), region);
+        }
+
+        var keyResult = KeyPress("ctrl+w");
+        if (keyResult.StartsWith("Error", StringComparison.Ordinal))
+        {
+            return (new ToolResult(
+                $"Error: sending Ctrl+W to the verified remembered tab failed ({keyResult}). No other tab was touched.",
+                Dispatched: false), region);
+        }
+
+        // Verify the exact tab disappeared (or its window closed) instead of trusting the key.
+        var closed = false;
+        var windowGone = false;
+        for (var attempt = 0; attempt < 8 && !closed && !windowGone; attempt++)
+        {
+            await Task.Delay(200, cancellationToken);
+            if (WindowTools.FindWindowByHandle(window.Handle) is null)
+            {
+                windowGone = true;
+                break;
+            }
+            var afterTabs = await BrowserPageInfo.TryGetTabsAsync(
+                window.Handle, TimeSpan.FromSeconds(2), cancellationToken);
+            if (afterTabs is not null && FindTabByRuntimeId(afterTabs, reference.RuntimeId) < 0)
+            {
+                closed = true;
+                if (hasOriginalSelected && !SameRuntimeId(originalSelected, reference.RuntimeId))
+                {
+                    await BrowserPageInfo.TrySelectTabAsync(
+                        window.Handle, originalSelected, TimeSpan.FromSeconds(2), cancellationToken);
+                }
+            }
+        }
+
+        if (!closed && !windowGone)
+        {
+            return (new ToolResult(
+                "Error: Ctrl+W was sent to the exact remembered tab, but the tab is still listed in the browser window. " +
+                "No other tab was touched; verify with a screenshot before retrying.",
+                Dispatched: true, InputApplied: true), region);
+        }
+
+        ClearIfMatching();
+        var labelTitle = reference.Title.Length > 0 ? reference.Title : target.Name;
+        var labelUrl = reference.Uri is not null ? $" - {reference.Uri}" : "";
+        var windowTitle = string.IsNullOrWhiteSpace(titleBefore) ? window.ProcessName : titleBefore;
+        var successText = windowGone
+            ? $"Closed the exact tab this assistant opened earlier (\"{labelTitle}\"{labelUrl}) in the {window.ProcessName} window \"{windowTitle}\"; that was the last tab in the window, so the window closed too. No other tabs or windows were touched."
+            : $"Closed the exact tab this assistant opened earlier (\"{labelTitle}\"{labelUrl}) in the {window.ProcessName} window \"{windowTitle}\". The other tabs and windows were left open and untouched.";
+
+        ToolResult result;
+        try
+        {
+            result = await SettleAndScreenshotAsync(
+                successText, region, baseline: null, cancellationToken,
+                titleBefore: titleBefore, navigationPossible: false, reportNoChange: false,
+                semantics: new ToolResult("", Dispatched: true, InputApplied: true));
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            result = new ToolResult(successText, Dispatched: true, InputApplied: true);
+        }
+
+        // Restore the app/window that had focus before the close (e.g. the chat window).
+        if (originalForeground != IntPtr.Zero &&
+            originalForeground != WindowTools.ForegroundHandle() &&
+            WindowTools.FindWindowByHandle(originalForeground) is not null)
+        {
+            WindowTools.ActivateWindowByHandle(originalForeground);
+        }
+
+        return (result, region);
+    }
+
+    /// <summary>
+    /// Refusal for run_command scripts that try to close browser windows/tabs with
+    /// PowerShell/P-Invoke (Stop-Process, taskkill, CloseMainWindow, WM_CLOSE, SendKeys,
+    /// UI Automation). Closing the assistant's own tab must go through key_press ctrl+w,
+    /// which pinpoints that exact tab; killing a browser process or closing a window can
+    /// close every user tab. Non-closing commands that merely mention a browser are allowed.
+    /// </summary>
+    internal static string? BrowserCloseCommandConflict(string? command)
+    {
+        if (string.IsNullOrWhiteSpace(command)) return null;
+        var lower = command.ToLowerInvariant().Replace("`", "");
+        var mentionsBrowser = BrowserProcessNames.Any(name => lower.Contains(name));
+        if (!mentionsBrowser) return null;
+
+        var destructive =
+            lower.Contains("stop-process") ||
+            lower.Contains("taskkill") ||
+            lower.Contains("closemainwindow") ||
+            lower.Contains("destroywindow") ||
+            lower.Contains("wm_close") ||
+            lower.Contains("postmessage") ||
+            lower.Contains("sendmessage") ||
+            lower.Contains("sendkeys") ||
+            lower.Contains("sendwait") ||
+            lower.Contains("keybd_event") ||
+            lower.Contains("sendinput") ||
+            lower.Contains("ctrl+w") ||
+            lower.Contains("^w") ||
+            (lower.Contains("automationelement") && (lower.Contains("tabitem") || lower.Contains("invoke"))) ||
+            (lower.Contains("enumwindows") && lower.Contains("close"));
+        if (!destructive) return null;
+
+        return "Refused: do not close browser windows or tabs with run_command (Stop-Process, taskkill, " +
+               "CloseMainWindow, WM_CLOSE, SendKeys or UI Automation). To close the tab the assistant opened, " +
+               "call key_press 'ctrl+w' when this request has no task tab: that selects and closes only the exact " +
+               "remembered tab by identity, leaving every other tab and window open.";
     }
 
     private static bool SameTab(BrowserPageInfo.BrowserTab left, BrowserPageInfo.BrowserTab right)
@@ -619,7 +953,7 @@ public static partial class PcTools
     /// foreground window is recorded, and only when it is the task tab.
     /// </summary>
     public static async Task NoteTaskTabAddressAsync(
-        IntPtr foregroundHandle, CancellationToken cancellationToken = default)
+        IntPtr foregroundHandle, CancellationToken cancellationToken = default, bool recordPageAttempt = true)
     {
         if (!_taskTabOwned || _taskBrowserHandle == IntPtr.Zero || _taskBrowserHandle != foregroundHandle) return;
         var taskEpoch = _taskTabEpoch;
@@ -654,7 +988,7 @@ public static partial class PcTools
             _taskTabUri, address, title, IsBlockedTaskPageAttempt, IsTaskPageAddress);
         if (!update.AcceptedAsTaskPage || update.UpdatedUri is null) return;
 
-        if (update.ShouldRecordPageAttempt) RecordTaskPageAttempt(title, update.UpdatedUri);
+        if (recordPageAttempt && update.ShouldRecordPageAttempt) RecordTaskPageAttempt(title, update.UpdatedUri);
         _taskTabUri = update.UpdatedUri;
         NoteVisitedHost(update.UpdatedUri);
     }
@@ -1304,21 +1638,31 @@ public static partial class PcTools
         // exit early on an unchanged screen: only the 6s budget (and the settle itself) end it.
         // The reuse path passes a frame captured BEFORE the navigation as the baseline, so a
         // page load is seen as a change instead of being measured against the already-drawn page.
-        var (settleElapsed, settled, sawChange) = await WaitForPageSettleAsync(
-            located.Region, TimeSpan.FromSeconds(6), cancellationToken, unchangedExitAfter: null, baseline: baseline);
-        if (!settled)
+        var firstPoll = await WaitForPageSettleAsync(
+            located.Region, TimeSpan.FromSeconds(6), cancellationToken, unchangedExitAfter: null,
+            baseline: baseline, targetHandle: located.Handle, maxExtension: TimeSpan.FromSeconds(9));
+        var settleElapsed = firstPoll.Elapsed;
+        var settled = firstPoll.SettledEarly;
+        bool? sawChange = firstPoll.SawChange;
+        var settleLoadState = firstPoll.LoadState;
+        var loadingExtensions = firstPoll.LoadingExtensions;
+        if (!settled && settleLoadState != BrowserPageInfo.BrowserLoadState.Loading)
         {
             // One bounded extra settle poll for a slow first paint. Exactly one retry, and
             // never a navigation retry: the open itself is not repeated (that would leave
             // two tabs loading). Elapsed accumulates so the report stays factual.
-            var (extraElapsed, extraSettled, extraSawChange) = await WaitForPageSettleAsync(
-                located.Region, TimeSpan.FromSeconds(3), cancellationToken, unchangedExitAfter: null, baseline: baseline);
-            settleElapsed += extraElapsed;
-            settled = extraSettled;
+            var extraPoll = await WaitForPageSettleAsync(
+                located.Region, TimeSpan.FromSeconds(3), cancellationToken, unchangedExitAfter: null,
+                baseline: baseline, targetHandle: located.Handle, maxExtension: TimeSpan.FromSeconds(4));
+            settleElapsed += extraPoll.Elapsed;
+            settled = extraPoll.SettledEarly;
+            settleLoadState = extraPoll.LoadState;
+            loadingExtensions += extraPoll.LoadingExtensions;
             // Combine, do not overwrite: evidence from either poll counts as a visible change.
-            if (extraSawChange == true || sawChange == true) sawChange = true;
-            else if (sawChange is null) sawChange = extraSawChange;
+            if (extraPoll.SawChange == true || sawChange == true) sawChange = true;
+            else if (sawChange is null) sawChange = extraPoll.SawChange;
         }
+        settled = settled && settleLoadState != BrowserPageInfo.BrowserLoadState.Loading;
         // A closed window must not read as a navigation: the handle can be reused and the
         // foreground title / screen then belong to another app. Report it as unverified
         // with no title/navigation evidence instead of guessing.
@@ -1368,13 +1712,18 @@ public static partial class PcTools
         // settled and that it is still loading. It is built from settled AND the observed
         // screen change, so "already stable" and "could not be observed" never read as a
         // successful load.
-        var settleClause = sawChange == false
-            ? $"the screen stayed stable after {seconds}s (no visible change)"
-            : sawChange is null
-                ? $"the screen could not be observed after {seconds}s (check the screenshot)"
-                : settled
-                    ? $"the screen stopped changing after {seconds}s"
-                    : $"the screen was still changing after {seconds}s (it may still be loading - wait before reading results)";
+        var extensionClause = loadingExtensions > 0
+            ? $" (the wait checked about once per second and was extended by {loadingExtensions} second(s) while the browser still reported loading)"
+            : "";
+        var settleClause = settleLoadState == BrowserPageInfo.BrowserLoadState.Loading
+            ? $"the browser tab still reports loading after {seconds}s{extensionClause} (wait before reading results)"
+            : sawChange == false
+                ? $"the screen stayed stable after {seconds}s (no visible change){extensionClause}"
+                : sawChange is null
+                    ? $"the screen could not be observed after {seconds}s (check the screenshot){extensionClause}"
+                    : settled
+                        ? $"the screen stopped changing after {seconds}s{extensionClause}"
+                        : $"the screen was still changing after {seconds}s{extensionClause} (it may still be loading - wait before reading results)";
 
         // Unknown/unreadable address is never optimistic, and the requested URL is never
         // substituted for an unreadable observed URI. Redirects are only accepted from the
@@ -1494,19 +1843,17 @@ public static partial class PcTools
 
         // Pages opened/navigated through open_url belong in the same attempted-page ledger
         // as pages reached by clicking a card. Record only a verified observed URI, never
-        // an unreadable/unknown readback or the requested URL substituted for it.
-        string pageHistory = "";
+        // an unreadable/unknown readback or the requested URL substituted for it. The
+        // caller prepends the ledger to the returned text so it also survives truncation.
         if (taskUri is not null &&
             (adoptedTaskTab || (reusedTab && addressVerified)) &&
             (taskEpoch < 0 || taskEpoch == _taskTabEpoch))
         {
             RecordTaskPageAttempt(titleAfter, taskUri);
-            var historyText = DescribeTaskPageAttempts();
-            if (historyText.Length > 0) pageHistory = "\n\n" + historyText;
         }
 
         return (new ToolResult(
-            text + pageHistory, image,
+            text, image,
             ScreenChanged: sawChange,
             Navigated: navigatedHint,
             PageTitle: titleAfter,
@@ -1708,18 +2055,33 @@ public static partial class PcTools
             attempts = TaskPageAttempts.ToArray();
         }
 
+        return FormatTaskPageAttempts(attempts);
+    }
+
+    /// <summary>
+    /// Formats the task's tried-page/candidate ledger. Entries keep their stable #ordinal
+    /// (the order the task tried them) and a repeated page is explicitly marked as already
+    /// tried so the model returns with browser_back and picks the next untried candidate
+    /// instead of clicking the same one again.
+    /// </summary>
+    internal static string FormatTaskPageAttempts(IReadOnlyList<TaskPageAttempt> attempts)
+    {
+        if (attempts.Count == 0) return "";
+
         static string Format(TaskPageAttempt attempt)
         {
             var label = attempt.Title.Length > 0 ? attempt.Title : attempt.Url;
             if (label.Length > 52) label = label[..49] + "...";
-            if (attempt.Count > 1) label += $" (opened {attempt.Count}x)";
+            if (attempt.Count > 1) label += $" (opened {attempt.Count}x - ALREADY TRIED, do not reopen)";
             return $"#{attempt.Id} {label}";
         }
 
-        const string prefix = "Task page history (already opened, oldest first; do not retry a listed page): ";
+        const string prefix =
+            "Task page history (oldest first; #numbers are the order you tried pages; never retry a listed candidate - " +
+            "use browser_back to return to the list and pick the next untried candidate): ";
         var parts = attempts.Select(Format).ToArray();
         var full = prefix + string.Join(" | ", parts);
-        if (full.Length <= 420) return full;
+        if (full.Length <= MaxTaskPageHistoryChars) return full;
 
         // Preserve the earliest pages and the most recent ones; the stable ids make the gap
         // explicit instead of silently renumbering the entries the model already saw.
@@ -1730,7 +2092,19 @@ public static partial class PcTools
             .Concat(parts.Skip(Math.Max(headCount, parts.Length - tailCount)))
             .ToArray();
         var bounded = prefix + string.Join(" | ", selected);
-        return bounded.Length <= 420 ? bounded : bounded[..417] + "...";
+        return bounded.Length <= MaxTaskPageHistoryChars
+            ? bounded
+            : bounded[..(MaxTaskPageHistoryChars - 3)] + "...";
+    }
+
+    /// <summary>
+    /// Prepends the task's page/candidate history to a browser action result. Placed first
+    /// so it survives tool-result truncation on long rounds.
+    /// </summary>
+    internal static string PrependTaskPageHistory(string text)
+    {
+        var history = DescribeTaskPageAttempts();
+        return history.Length == 0 ? text : history + "\n\n" + text;
     }
 
     /// <summary>

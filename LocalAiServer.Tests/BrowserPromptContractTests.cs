@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using LocalAiServer.Models;
 using LocalAiServer.Services;
 using Xunit;
@@ -99,6 +100,57 @@ public sealed class BrowserPromptContractTests
         Assert.Contains("browser_back", hint);
         Assert.Contains("browser_forward", hint);
         Assert.Contains("mouse_move", hint);
+    }
+
+    [Fact]
+    public void CandidateLists_AreTriedInOrderWithBackNavigationNotByPosition()
+    {
+        var hint = Hint();
+        var tools = Tools();
+
+        Assert.Contains("CANDIDATE LISTS", hint);
+        Assert.Contains("Never assume the list is ordered left-to-right", hint);
+        Assert.Contains("leftmost or first item", hint);
+        Assert.Contains("try the 1st candidate", hint);
+        Assert.Contains("try the 2nd candidate", hint);
+        Assert.Contains("browser_back once to return to the list", hint);
+        Assert.Contains("next untried candidate", hint);
+        Assert.Contains("ALREADY TRIED", hint);
+        Assert.Contains("never click an already tried candidate again", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("never assume left-to-right order", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("ALREADY TRIED", tools);
+        Assert.Contains("try the next untried candidate", tools, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void TaskPageHistory_ListsTriedPagesInOrderAndMarksRepeats()
+    {
+        var attempts = new List<PcTools.TaskPageAttempt>
+        {
+            new(1, "Mushoku Tensei Season 3", "https://hianime.de.com/season-3", 1),
+            new(2, "Mushoku Tensei Season 1", "https://hianime.de.com/season-1", 2)
+        };
+
+        var text = PcTools.FormatTaskPageAttempts(attempts);
+
+        Assert.StartsWith("Task page history", text);
+        Assert.Contains("#1 Mushoku Tensei Season 3", text);
+        Assert.Contains("#2 Mushoku Tensei Season 1 (opened 2x - ALREADY TRIED, do not reopen)", text);
+        Assert.Contains("browser_back", text);
+        Assert.Contains("next untried candidate", text);
+        Assert.True(text.Length <= 560);
+
+        var many = new List<PcTools.TaskPageAttempt>();
+        for (var i = 1; i <= 30; i++)
+        {
+            many.Add(new PcTools.TaskPageAttempt(i, $"Candidate {i}", $"https://example.test/c/{i}", 1));
+        }
+        var bounded = PcTools.FormatTaskPageAttempts(many);
+        Assert.True(bounded.Length <= 560);
+        Assert.Contains("#1 Candidate 1", bounded);
+        Assert.Contains("#30 Candidate 30", bounded);
+
+        Assert.Equal("", PcTools.FormatTaskPageAttempts(Array.Empty<PcTools.TaskPageAttempt>()));
     }
 
     [Fact]

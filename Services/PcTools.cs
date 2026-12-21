@@ -529,15 +529,140 @@ public static partial class PcTools
         return $"Exit code {process.ExitCode}\n{combined}";
     }
 
+    // Load-aware wait/settle polling: checks about once per second; when the browser
+    // still reports loading at the end of the current allowance, the poll grants one
+    // more second (bounded by the extension cap) instead of returning "settled" and
+    // letting the model press/click too early.
+    internal static readonly TimeSpan LoadPollInterval = TimeSpan.FromSeconds(1);
+    internal static readonly TimeSpan LoadExtensionStep = TimeSpan.FromSeconds(1);
+    internal const double WaitMaxExtensionSeconds = 15;
+    internal const double SettleMaxExtensionSeconds = 12;
+
     /// <summary>
-    /// Waits before the next agent step (e.g. letting an app or page load), polling the
-    /// screen every 250 ms instead of sleeping blindly: once the screen has changed and
-    /// then stopped changing for two polls, it returns early rather than burning the
-    /// full requested seconds. A screenshot of the settled screen is attached to the
+    /// Clock-free time allowance for the load-aware polls: starts at the requested
+    /// seconds and extends by one <see cref="ExtensionStep"/> whenever a poll still
+    /// finds the browser loading (or one confirmation second after loading finished),
+    /// never past requested + max extension. Pure arithmetic so it can be tested.
+    /// </summary>
+    internal sealed class LoadWaitBudget
+    {
+        public TimeSpan Deadline { get; private set; }
+        public TimeSpan HardCap { get; }
+        public TimeSpan ExtensionStep { get; }
+        public int LoadingExtensions { get; private set; }
+        public int ConfirmationExtensions { get; private set; }
+
+        public LoadWaitBudget(TimeSpan requested, TimeSpan maxExtension, TimeSpan? extensionStep = null)
+        {
+            Deadline = requested < TimeSpan.Zero ? TimeSpan.Zero : requested;
+            HardCap = Deadline + (maxExtension < TimeSpan.Zero ? TimeSpan.Zero : maxExtension);
+            ExtensionStep = extensionStep is { } step && step > TimeSpan.Zero ? step : LoadExtensionStep;
+        }
+
+        /// <summary>
+        /// A poll at <paramref name="elapsed"/> found the browser still loading: if the
+        /// current deadline would end by now, grant one more second (capped at HardCap).
+        /// Returns true when the deadline moved.
+        /// </summary>
+        public bool ExtendWhileLoading(TimeSpan elapsed)
+        {
+            if (elapsed >= HardCap)
+            {
+                Deadline = HardCap;
+                return false;
+            }
+            var proposed = elapsed + ExtensionStep;
+            if (proposed > HardCap) proposed = HardCap;
+            if (proposed <= Deadline) return false;
+            Deadline = proposed;
+            LoadingExtensions++;
+            return true;
+        }
+
+        /// <summary>One extra confirmation second after loading finished, bounded by HardCap.</summary>
+        public bool ExtendForConfirmation(TimeSpan elapsed)
+        {
+            if (elapsed >= HardCap)
+            {
+                Deadline = HardCap;
+                return false;
+            }
+            var proposed = elapsed + ExtensionStep;
+            if (proposed > HardCap) proposed = HardCap;
+            if (proposed <= Deadline) return false;
+            Deadline = proposed;
+            ConfirmationExtensions++;
+            return true;
+        }
+
+        /// <summary>Moves the deadline later (for a detected navigation), capped at HardCap.</summary>
+        public bool EnsureDeadline(TimeSpan target)
+        {
+            if (target <= Deadline) return false;
+            Deadline = target > HardCap ? HardCap : target;
+            return true;
+        }
+
+        public bool Expired(TimeSpan elapsed) => elapsed >= Deadline;
+        public bool AtHardCap(TimeSpan elapsed) => elapsed >= HardCap;
+        public TimeSpan DelayUntilNextPoll(TimeSpan elapsed, TimeSpan pollInterval)
+        {
+            var remaining = Deadline - elapsed;
+            if (remaining <= TimeSpan.Zero) return TimeSpan.Zero;
+            return pollInterval < remaining ? pollInterval : remaining;
+        }
+    }
+
+    private sealed record SettlePollResult(
+        TimeSpan Elapsed, bool SettledEarly, bool? SawChange, bool Navigated, string? TitleAfter,
+        BrowserPageInfo.BrowserLoadState LoadState, int LoadingExtensions);
+
+    /// <summary>
+    /// Browser window whose loading state a wait/settle poll checks: the explicit
+    /// target window (when it is a browser), else the live task tab's window, else the
+    /// foreground window when it is a browser. Zero when there is no browser to check.
+    /// </summary>
+    private static IntPtr BrowserLoadCheckHandle(IntPtr preferred = default)
+    {
+        if (preferred != IntPtr.Zero)
+        {
+            var preferredWindow = WindowTools.FindWindowByHandle(preferred);
+            return preferredWindow is not null && IsBrowserWindow(preferredWindow) ? preferred : IntPtr.Zero;
+        }
+        if (HasLiveTaskTab() && _taskBrowserHandle != IntPtr.Zero) return _taskBrowserHandle;
+        var foreground = WindowTools.FindWindowByHandle(WindowTools.ForegroundHandle());
+        return foreground is not null && IsBrowserWindow(foreground) ? foreground.Handle : IntPtr.Zero;
+    }
+
+    private static async Task<BrowserPageInfo.BrowserLoadState> ProbeBrowserLoadStateAsync(
+        IntPtr handle, CancellationToken cancellationToken)
+    {
+        if (handle == IntPtr.Zero) return BrowserPageInfo.BrowserLoadState.Unknown;
+        try
+        {
+            return await BrowserPageInfo.TryGetLoadStateAsync(
+                handle, TimeSpan.FromMilliseconds(800), cancellationToken);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            return BrowserPageInfo.BrowserLoadState.Unknown;
+        }
+    }
+
+    /// <summary>
+    /// Waits before the next agent step (e.g. letting an app or page load), polling about
+    /// once per second instead of sleeping blindly. When the browser still reports loading
+    /// at the end of the requested seconds, the wait is EXTENDED by another second at a
+    /// time (bounded) and keeps checking, instead of returning while the page is still
+    /// loading and inviting a premature press/click. It returns early once the page is
+    /// loaded and the screen is stable. A screenshot of the screen is attached to the
     /// result, so the model does not need a separate screenshot round to check.
     /// Capped per call; a screen that never settles (video, animation) waits in full.
     /// </summary>
-    public static async Task<ToolResult> WaitAsync(double seconds, string? region = null, CancellationToken cancellationToken = default)
+    public static async Task<ToolResult> WaitAsync(
+        double seconds, string? region = null, CancellationToken cancellationToken = default,
+        double? maxTotalSeconds = null)
     {
         if (double.IsNaN(seconds) || seconds < 0) return "Error: seconds must be a number >= 0.";
 
@@ -548,15 +673,55 @@ public static partial class PcTools
         var settledEarlyAny = false;
         if (clamped > 0)
         {
-            var (elapsed, settledEarly, changed) = await PollScreenUntilSettledAsync(
-                region, TimeSpan.FromSeconds(clamped), TimeSpan.FromMilliseconds(250),
-                TimeSpan.FromSeconds(1), baseline: null, unchangedExitAfter: null, cancellationToken);
-            sawChange = changed;
-            settledEarlyAny = settledEarly;
-            head = settledEarly
-                ? $"Waited {elapsed.TotalSeconds:0.#} seconds (requested {shown}; the screen stopped changing, so it returned early instead of waiting in full)."
-                : $"Waited {elapsed.TotalSeconds:0.#} seconds" +
-                  (clamped < seconds ? $" (requested {seconds:0.#}, capped at 60 per call)." : ".");
+            var requested = TimeSpan.FromSeconds(clamped);
+            var maxExtensionSeconds = WaitMaxExtensionSeconds;
+            if (maxTotalSeconds is { } maxTotal && double.IsFinite(maxTotal))
+            {
+                var cap = Math.Min(60, Math.Max(0, maxTotal));
+                maxExtensionSeconds = Math.Max(0, Math.Min(maxExtensionSeconds, cap - clamped));
+            }
+
+            var poll = await PollPageAsync(
+                region, requested, TimeSpan.FromSeconds(maxExtensionSeconds),
+                minWait: TimeSpan.FromSeconds(1), unchangedExitAfter: null, baseline: null,
+                watchTitle: false, titleBefore: null, targetHandle: IntPtr.Zero,
+                cancellationToken);
+            sawChange = poll.SawChange;
+            var elapsed = poll.Elapsed;
+            var loadState = poll.LoadState;
+            var extensions = poll.LoadingExtensions;
+            var returnedEarly = poll.SettledEarly &&
+                                elapsed < requested - TimeSpan.FromMilliseconds(100);
+            settledEarlyAny = poll.SettledEarly && loadState != BrowserPageInfo.BrowserLoadState.Loading;
+
+            var parts = new List<string>();
+            if (returnedEarly)
+            {
+                parts.Add($"Waited {elapsed.TotalSeconds:0.#} seconds (requested {shown}; the page was ready and the screen stopped changing, so it returned early instead of waiting in full).");
+            }
+            else
+            {
+                var line = $"Waited {elapsed.TotalSeconds:0.#} seconds";
+                if (clamped < seconds) line += $" (requested {seconds:0.#}, capped at 60 per call)";
+                parts.Add(line + ".");
+            }
+            if (extensions > 0)
+            {
+                parts.Add($"The browser still reported loading, so the wait was extended by {extensions} second(s), checking about once per second.");
+            }
+            if (loadState == BrowserPageInfo.BrowserLoadState.Loading)
+            {
+                parts.Add("The browser tab STILL reports loading; do not click or press yet - call wait again (or take a fresh screenshot) and only act after loading finished.");
+            }
+            else if (loadState == BrowserPageInfo.BrowserLoadState.Loaded)
+            {
+                parts.Add("The browser reports loading finished.");
+            }
+            else if (sawChange == true && !poll.SettledEarly)
+            {
+                parts.Add("The screen was still changing during the wait; verify from the screenshot before acting.");
+            }
+            head = string.Join(" ", parts);
         }
         else
         {
@@ -585,6 +750,40 @@ public static partial class PcTools
             : $" (Screenshot capture failed: {captureError})";
         return new ToolResult(
             head + tail, image, ScreenChanged: sawChange, Settled: settledEarlyAny, ViewId: viewId);
+    }
+
+    /// <summary>
+    /// Before a browser click, navigation key or Enter submit, confirms the task tab has
+    /// finished loading: checks about once per second and keeps waiting while the browser
+    /// still reports loading, up to <paramref name="maxWait"/> (default 4 seconds). Returns
+    /// null when it is safe to act; otherwise a message saying the action was NOT sent
+    /// because the page is still loading, so the caller can show a fresh screenshot and
+    /// have the model wait and re-aim instead of pressing prematurely.
+    /// </summary>
+    internal static async Task<string?> BrowserLoadingBlockAsync(
+        CancellationToken cancellationToken, TimeSpan? maxWait = null)
+    {
+        if (!HasLiveTaskTab() || _taskBrowserHandle == IntPtr.Zero)
+        {
+            return null;
+        }
+        var limit = maxWait ?? TimeSpan.FromSeconds(4);
+        var stopwatch = Stopwatch.StartNew();
+        while (true)
+        {
+            var state = await ProbeBrowserLoadStateAsync(_taskBrowserHandle, cancellationToken);
+            if (state != BrowserPageInfo.BrowserLoadState.Loading)
+            {
+                return null;
+            }
+            if (stopwatch.Elapsed >= limit)
+            {
+                var elapsed = stopwatch.Elapsed.TotalSeconds.ToString("0.#");
+                return $"Not sent: the task tab STILL reports loading after {elapsed}s of about-1-second checks, so clicking or pressing now could mis-click on a moving page. " +
+                       "The action was not performed. Call wait (it checks about once per second and extends while the page is still loading), verify the fresh screenshot below, then aim again with its new view_id.";
+            }
+            await Task.Delay(LoadPollInterval, cancellationToken);
+        }
     }
 
     /// <summary>A tiny grayscale-ish frame used only to tell "still changing" from "settled".</summary>
@@ -653,96 +852,166 @@ public static partial class PcTools
     }
 
     /// <summary>
-    /// Polls tiny screen frames until the screen settles, <paramref name="maxWait"/> passes,
-    /// or (when given) the screen has not changed at all for <paramref name="unchangedExitAfter"/>.
-    /// &quot;Settled&quot; = it changed at least once, then two consecutive polls were (nearly)
-    /// identical. A screen that was already stable from the start never settles early this
-    /// way, so a wait issued just before a slow app window appears still waits in full.
+    /// Load-aware settle poll: polls about once per second until the screen settles, the
+    /// time allowance runs out, or (when given) the screen has not changed at all for
+    /// <paramref name="unchangedExitAfter"/>. While the browser reports loading the poll
+    /// clears stability, extends the deadline by another second (bounded by
+    /// <paramref name="maxExtension"/>) and keeps checking, so a mid-load frame or still
+    /// loading page is never reported as settled. When <paramref name="watchTitle"/> is
+    /// set, a target-window title change marks a navigation and grants a longer allowance.
+    /// A screen that was already stable from the start with an unknown load state never
+    /// settles early, so a wait issued just before a slow app window appears still waits
+    /// in full.
     /// </summary>
-    private static async Task<(TimeSpan Elapsed, bool SettledEarly, bool? SawChange)> PollScreenUntilSettledAsync(
-        string? region, TimeSpan maxWait, TimeSpan pollInterval, TimeSpan minWait,
-        ScreenFingerprint? baseline, TimeSpan? unchangedExitAfter, CancellationToken cancellationToken,
-        int requiredStablePolls = 2)
+    private static async Task<SettlePollResult> PollPageAsync(
+        string? region, TimeSpan baseWait, TimeSpan maxExtension, TimeSpan minWait,
+        TimeSpan? unchangedExitAfter, ScreenFingerprint? baseline,
+        bool watchTitle, string? titleBefore, IntPtr targetHandle,
+        CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
-        ScreenFingerprint? previous;
-        try
-        {
-            previous = baseline ?? await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
-        }
-        catch (OperationCanceledException) { throw; }
-        catch
-        {
-            previous = null;
-        }
+        var budget = new LoadWaitBudget(baseWait, maxExtension);
+        var loadHandle = BrowserLoadCheckHandle(targetHandle);
+        string TargetTitle() => targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
 
+        ScreenFingerprint? previous = baseline;
         if (previous is null)
         {
-            var remainingFallback = maxWait - stopwatch.Elapsed;
-            if (remainingFallback > TimeSpan.Zero) await Task.Delay(remainingFallback, cancellationToken);
-            // The screen could not be observed at all: report unknown, not "no change".
-            return (stopwatch.Elapsed, false, null);
-        }
-
-        bool? sawChange = null;
-        var stablePolls = 0;
-        while (true)
-        {
-            var remaining = maxWait - stopwatch.Elapsed;
-            if (remaining <= TimeSpan.Zero) break;
-
-            await Task.Delay(pollInterval < remaining ? pollInterval : remaining, cancellationToken);
-
-            ScreenFingerprint? current;
             try
             {
-                current = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
+                previous = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
             }
             catch (OperationCanceledException) { throw; }
-            catch
+            catch { previous = null; }
+        }
+        var canObserve = previous is not null;
+        bool? sawChange = null;
+        var stablePolls = 0;
+        var navigated = false;
+        TimeSpan? navigatedAt = null;
+        string? titleAfter = titleBefore;
+        var loadState = BrowserPageInfo.BrowserLoadState.Unknown;
+
+        while (true)
+        {
+            var delay = budget.DelayUntilNextPoll(stopwatch.Elapsed, LoadPollInterval);
+            if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellationToken);
+
+            if (canObserve)
             {
-                current = null;
+                ScreenFingerprint? current;
+                try
+                {
+                    current = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { current = null; }
+
+                if (current is null)
+                {
+                    canObserve = false;
+                }
+                else
+                {
+                    var fraction = previous!.Value.ChangeFraction(current.Value);
+                    previous = current;
+                    // >0.5% of pixels changing significantly: page loads/layout shifts clear
+                    // this easily, while a blinking caret, clock or taskbar widget stays below it.
+                    if (fraction > 0.005)
+                    {
+                        sawChange = true;
+                        stablePolls = 0;
+                    }
+                    else
+                    {
+                        // A successful poll with no visible change is the first real evidence.
+                        sawChange ??= false;
+                        stablePolls++;
+                    }
+                }
             }
 
-            if (current is null)
+            if (watchTitle)
             {
-                var left = maxWait - stopwatch.Elapsed;
-                if (left > TimeSpan.Zero) await Task.Delay(left, cancellationToken);
-                break;
+                var title = TargetTitle();
+                if (title.Length > 0)
+                {
+                    if (!navigated && !string.IsNullOrWhiteSpace(titleBefore) &&
+                        !string.Equals(title, titleBefore, StringComparison.Ordinal))
+                    {
+                        navigated = true;
+                        navigatedAt = stopwatch.Elapsed;
+                        // A navigating page is often blank/mid-layout for a moment: allow
+                        // a longer (still bounded) settle window after the title changed.
+                        budget.EnsureDeadline(navigatedAt.Value + TimeSpan.FromSeconds(2));
+                    }
+                    titleAfter = title;
+                }
             }
 
-            var fraction = previous.Value.ChangeFraction(current.Value);
-            previous = current;
+            loadState = await ProbeBrowserLoadStateAsync(loadHandle, cancellationToken);
+            var loading = loadState == BrowserPageInfo.BrowserLoadState.Loading;
+            var elapsed = stopwatch.Elapsed;
 
-            // >0.5% of pixels changing significantly: page loads/layout shifts clear this
-            // easily, while a blinking caret, clock or taskbar widget stays below it.
-            if (fraction > 0.005)
+            if (loading)
             {
-                sawChange = true;
+                // Never call the page settled while the browser still loads: grant another
+                // second (up to the hard cap) and check again about a second later.
                 stablePolls = 0;
+                budget.ExtendWhileLoading(elapsed);
+                elapsed = stopwatch.Elapsed;
             }
             else
             {
-                // A successful poll with no visible change is the first real evidence.
-                sawChange ??= false;
-                stablePolls++;
+                var requiredStable = watchTitle && navigated &&
+                                     loadState != BrowserPageInfo.BrowserLoadState.Loaded ? 2 : 1;
+                var sinceNavigation = navigatedAt is { } at ? elapsed - at : TimeSpan.Zero;
+                var minSinceNavigation = watchTitle && navigated
+                    ? TimeSpan.FromSeconds(1) - TimeSpan.FromMilliseconds(50)
+                    : TimeSpan.Zero;
+
+                if (canObserve && elapsed >= minWait &&
+                    (sawChange == true || (watchTitle && navigated)) &&
+                    stablePolls >= requiredStable && sinceNavigation >= minSinceNavigation)
+                {
+                    return new SettlePollResult(elapsed, true, sawChange, navigated, titleAfter,
+                        loadState, budget.LoadingExtensions);
+                }
+                if (canObserve && sawChange != true && !navigated &&
+                    unchangedExitAfter is { } limit && elapsed >= limit)
+                {
+                    return new SettlePollResult(elapsed, true, sawChange, navigated, titleAfter,
+                        loadState, budget.LoadingExtensions);
+                }
+                if (loadState == BrowserPageInfo.BrowserLoadState.Loaded &&
+                    sawChange != true && stablePolls >= 2 && elapsed >= minWait)
+                {
+                    return new SettlePollResult(elapsed, true, false, navigated, titleAfter,
+                        loadState, budget.LoadingExtensions);
+                }
             }
 
-            var elapsed = stopwatch.Elapsed;
-            if (elapsed < maxWait && sawChange == true && stablePolls >= requiredStablePolls && elapsed >= minWait)
+            elapsed = stopwatch.Elapsed;
+            if (budget.Expired(elapsed))
             {
-                return (elapsed, true, true);
+                if (loading)
+                {
+                    // Extended up to the hard cap and still loading: report unsettled.
+                    return new SettlePollResult(elapsed, false, sawChange, navigated, titleAfter,
+                        loadState, budget.LoadingExtensions);
+                }
+                // Loading just finished at the deadline: allow one confirmation poll so the
+                // settled frame is observed instead of reporting a freshly changed screen.
+                if (budget.LoadingExtensions > 0 && budget.ConfirmationExtensions == 0 && canObserve &&
+                    (sawChange == true || navigated || loadState == BrowserPageInfo.BrowserLoadState.Loaded) &&
+                    budget.ExtendForConfirmation(elapsed))
+                {
+                    continue;
+                }
+                return new SettlePollResult(elapsed, false, sawChange, navigated, titleAfter,
+                    loadState, budget.LoadingExtensions);
             }
-
-            if (elapsed < maxWait && sawChange != true && unchangedExitAfter is { } limit && elapsed >= limit)
-            {
-                return (elapsed, true, sawChange);
-            }
-
-            if (elapsed >= maxWait) break;
         }
-
-        return (stopwatch.Elapsed, false, sawChange);
     }
 
     /// <summary>
@@ -766,13 +1035,24 @@ public static partial class PcTools
         var navigated = false;
         string? titleAfter = titleBefore;
         bool? navigationVerified = null;
+        var loadState = BrowserPageInfo.BrowserLoadState.Unknown;
+        var loadingExtensions = 0;
         try
         {
             TimeSpan elapsed;
             if (navigationPossible)
             {
-                (elapsed, settledEarly, sawChange, navigated, titleAfter) = await PollNavigationSettleAsync(
-                    region, baseline, titleBefore, cancellationToken, targetHandle);
+                var poll = await PollPageAsync(
+                    region, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(SettleMaxExtensionSeconds),
+                    minWait: TimeSpan.FromSeconds(1), unchangedExitAfter: TimeSpan.FromSeconds(2),
+                    baseline, watchTitle: true, titleBefore, targetHandle, cancellationToken);
+                elapsed = poll.Elapsed;
+                settledEarly = poll.SettledEarly;
+                sawChange = poll.SawChange;
+                navigated = poll.Navigated;
+                titleAfter = poll.TitleAfter;
+                loadState = poll.LoadState;
+                loadingExtensions = poll.LoadingExtensions;
                 if (targetHandle != IntPtr.Zero)
                 {
                     // Navigation is only verified within the verified selected task tab:
@@ -791,12 +1071,19 @@ public static partial class PcTools
             }
             else
             {
-                (elapsed, settledEarly, sawChange) = await PollScreenUntilSettledAsync(
-                    region, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(250),
-                    TimeSpan.FromMilliseconds(800), baseline, TimeSpan.FromMilliseconds(1200), cancellationToken);
+                var poll = await PollPageAsync(
+                    region, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(SettleMaxExtensionSeconds),
+                    minWait: TimeSpan.FromSeconds(1), unchangedExitAfter: TimeSpan.FromSeconds(2),
+                    baseline, watchTitle: false, titleBefore: null, targetHandle, cancellationToken);
+                elapsed = poll.Elapsed;
+                settledEarly = poll.SettledEarly;
+                sawChange = poll.SawChange;
+                loadState = poll.LoadState;
+                loadingExtensions = poll.LoadingExtensions;
             }
 
-            note = ActionChangeNote(sawChange, settledEarly, elapsed, navigated, titleAfter, reportNoChange, navigationVerified);
+            note = ActionChangeNote(sawChange, settledEarly, elapsed, navigated, titleAfter, reportNoChange,
+                navigationVerified, loadState, loadingExtensions);
         }
         catch (OperationCanceledException) { throw; }
         catch
@@ -861,153 +1148,51 @@ public static partial class PcTools
     /// <summary>Human/model-facing summary of what a settle poll observed after an action.</summary>
     private static string ActionChangeNote(
         bool? sawChange, bool settledEarly, TimeSpan elapsed, bool navigated, string? titleAfter,
-        bool reportNoChange, bool? navigationVerified = null)
+        bool reportNoChange, bool? navigationVerified = null,
+        BrowserPageInfo.BrowserLoadState loadState = BrowserPageInfo.BrowserLoadState.Unknown,
+        int loadingExtensions = 0)
     {
         var seconds = $"{elapsed.TotalSeconds:0.#}";
+        var loading = loadState == BrowserPageInfo.BrowserLoadState.Loading;
+        var loadSuffix = loading
+            ? " The browser tab STILL reports loading; do not click or press yet - call wait (it checks about once per second and extends while loading) and verify from a fresh screenshot before acting."
+            : loadingExtensions > 0
+                ? $" The poll checked about once per second and extended by {loadingExtensions} second(s) while the browser still reported loading."
+                : "";
+        string core;
         if (navigationVerified == true)
         {
-            return $" (the target tab's address changed - navigation verified from the full URI after {seconds}s; check the screenshot for the page state).";
+            core = $" (the target tab's address changed - navigation verified from the full URI after {seconds}s; check the screenshot for the page state).";
         }
-        if (navigated)
+        else if (navigated)
         {
             var title = (titleAfter ?? "").Replace("\"", "'");
-            return $" (the target window title changed to \"{title}\" after {seconds}s - a hint only; the title change alone does not prove navigation, verify the page/address and wait if it is not settled).";
+            core = $" (the target window title changed to \"{title}\" after {seconds}s - a hint only; the title change alone does not prove navigation, verify the page/address and wait if it is not settled).";
         }
-        if (sawChange is null)
+        else if (sawChange is null)
         {
             // The poll could not read the screen: the action's effect is unknown.
-            return " (the screen could not be observed after this action - take a screenshot to verify the result before acting).";
+            core = " (the screen could not be observed after this action - take a screenshot to verify the result before acting).";
         }
-        if (sawChange == true && settledEarly)
+        else if (loading)
         {
-            return $" (screen changed, then settled after {seconds}s; pixel change is a hint, not proof of the action's result).";
+            core = $" (the browser tab still reports loading after {seconds}s - it may still be loading; verify from the screenshot before acting).";
         }
-        if (sawChange == true)
+        else if (sawChange == true && settledEarly)
         {
-            return $" (the screen was still changing after {seconds}s, so it may still be loading or playing; verify from the screenshot).";
+            core = $" (screen changed, then settled after {seconds}s; pixel change is a hint, not proof of the action's result).";
         }
-        return reportNoChange
-            ? " (no visible pixel change after this action - changed=false is only a hint and does not prove failure; verify target-specific evidence before repeating it)."
-            : "";
-    }
-
-    /// <summary>
-    /// Settle poll for actions that may navigate (link clicks, Enter, F5): watches the
-    /// foreground window title alongside the pixels every 250 ms. The normal budget is 2s
-    /// (same as a plain settle); a title change extends it to ~4s and requires three stable
-    /// polls, because a navigating page is often blank/mid-layout for a moment.
-    /// </summary>
-    private static async Task<(TimeSpan Elapsed, bool SettledEarly, bool? SawChange, bool Navigated, string? TitleAfter)>
-        PollNavigationSettleAsync(
-            string? region, ScreenFingerprint? baseline, string? titleBefore, CancellationToken cancellationToken,
-            IntPtr targetHandle = default)
-    {
-        var stopwatch = Stopwatch.StartNew();
-        var pollInterval = TimeSpan.FromMilliseconds(250);
-        // Observe the target browser window, never "whatever is foreground now": a
-        // foreground switch is not a navigation, and a background page can navigate.
-        string TargetTitle() => targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
-        ScreenFingerprint? previous;
-        try
+        else if (sawChange == true)
         {
-            previous = baseline ?? await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
+            core = $" (the screen was still changing after {seconds}s, so it may still be loading or playing; verify from the screenshot).";
         }
-        catch (OperationCanceledException) { throw; }
-        catch
+        else
         {
-            previous = null;
+            core = reportNoChange
+                ? " (no visible pixel change after this action - changed=false is only a hint and does not prove failure; verify target-specific evidence before repeating it)."
+                : "";
         }
-
-        if (previous is null)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
-            var title = TargetTitle();
-            var titleChanged = title.Length > 0 && !string.IsNullOrWhiteSpace(titleBefore) &&
-                               !string.Equals(title, titleBefore, StringComparison.Ordinal);
-            // The screen could not be observed: sawChange stays null (unknown).
-            return (stopwatch.Elapsed, false, null, titleChanged, title.Length > 0 ? title : titleBefore);
-        }
-
-        bool? sawChange = null;
-        var stablePolls = 0;
-        var navigated = false;
-        TimeSpan? navigatedAt = null;
-        string? titleAfter = titleBefore;
-        while (true)
-        {
-            var maxWait = navigated ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(2);
-            var remaining = maxWait - stopwatch.Elapsed;
-            if (remaining <= TimeSpan.Zero) break;
-
-            await Task.Delay(pollInterval < remaining ? pollInterval : remaining, cancellationToken);
-
-            ScreenFingerprint? current;
-            try
-            {
-                current = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
-            }
-            catch (OperationCanceledException) { throw; }
-            catch
-            {
-                current = null;
-            }
-
-            if (current is null)
-            {
-                var left = maxWait - stopwatch.Elapsed;
-                if (left > TimeSpan.Zero) await Task.Delay(left, cancellationToken);
-                break;
-            }
-
-            var fraction = previous.Value.ChangeFraction(current.Value);
-            previous = current;
-            if (fraction > 0.005)
-            {
-                sawChange = true;
-                stablePolls = 0;
-            }
-            else
-            {
-                // A successful poll with no visible change is the first real evidence.
-                sawChange ??= false;
-                stablePolls++;
-            }
-
-            var title = TargetTitle();
-            if (title.Length > 0)
-            {
-                if (!navigated && !string.IsNullOrWhiteSpace(titleBefore) &&
-                    !string.Equals(title, titleBefore, StringComparison.Ordinal))
-                {
-                    navigated = true;
-                    navigatedAt = stopwatch.Elapsed;
-                }
-                titleAfter = title;
-            }
-
-            var elapsed = stopwatch.Elapsed;
-            var maxNow = navigated ? TimeSpan.FromSeconds(4) : TimeSpan.FromSeconds(2);
-            var requiredStable = navigated ? 3 : 2;
-            var minWait = navigated ? TimeSpan.FromMilliseconds(1200) : TimeSpan.FromMilliseconds(800);
-            var sinceNavigation = navigatedAt is { } at ? elapsed - at : TimeSpan.Zero;
-            if (elapsed < maxNow && sawChange == true && stablePolls >= requiredStable && elapsed >= minWait &&
-                (!navigated || sinceNavigation >= TimeSpan.FromMilliseconds(750)))
-            {
-                return (elapsed, true, true, navigated, titleAfter);
-            }
-            if (elapsed < maxNow && sawChange != true && !navigated && elapsed >= TimeSpan.FromMilliseconds(1200))
-            {
-                return (elapsed, true, sawChange, false, titleAfter);
-            }
-            if (elapsed < maxNow && sawChange != true && navigated && sinceNavigation >= TimeSpan.FromMilliseconds(1200) &&
-                stablePolls >= 3)
-            {
-                return (elapsed, true, sawChange, true, titleAfter);
-            }
-            if (elapsed >= maxNow) break;
-        }
-
-        return (stopwatch.Elapsed, false, sawChange, navigated, titleAfter);
+        return core + loadSuffix;
     }
 
     /// <summary>
@@ -1026,14 +1211,15 @@ public static partial class PcTools
     /// when the new tab/window looked the same at the start of the poll. Null captures a
     /// fresh frame (the launch path, where the window may still be blank).
     /// </param>
-    private static async Task<(TimeSpan Elapsed, bool Settled, bool? SawChange)> WaitForPageSettleAsync(
+    private static async Task<SettlePollResult> WaitForPageSettleAsync(
         string? region, TimeSpan maxWait, CancellationToken cancellationToken,
-        TimeSpan? unchangedExitAfter, ScreenFingerprint? baseline = null)
+        TimeSpan? unchangedExitAfter, ScreenFingerprint? baseline = null,
+        IntPtr targetHandle = default, TimeSpan? maxExtension = null)
     {
-        var (elapsed, settledEarly, sawChange) = await PollScreenUntilSettledAsync(
-            region, maxWait, TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(1),
-            baseline, unchangedExitAfter, cancellationToken);
-        return (elapsed, settledEarly, sawChange);
+        return await PollPageAsync(
+            region, maxWait, maxExtension ?? TimeSpan.FromSeconds(9),
+            minWait: TimeSpan.FromSeconds(1), unchangedExitAfter, baseline,
+            watchTitle: false, titleBefore: null, targetHandle, cancellationToken);
     }
 
     // ---------------------------------------------------------------------
@@ -1755,6 +1941,20 @@ public static partial class PcTools
         return await SettleAndScreenshotAsync(text, region, baseline, cancellationToken,
             semantics: new ToolResult("", InputApplied: true, Dispatched: true),
             targetHandle: fullscreenTarget);
+    }
+
+    /// <summary>
+    /// Keys that can press/click content in the page (submit with Enter, reload, history
+    /// navigation). Those must wait for browser loading to finish so a still-loading page
+    /// does not receive a premature press. Tab-management keys (Ctrl+W/T/L/Tab) and
+    /// shortcuts that do not act on page content are not gated.
+    /// </summary>
+    internal static bool NeedsBrowserLoadGateForKeys(string? keys)
+    {
+        var normalized = (keys ?? "").Trim().ToLowerInvariant().Replace(" ", "")
+            .Replace("control", "ctrl", StringComparison.Ordinal);
+        return normalized is "enter" or "return" or "f5" or "ctrl+r"
+            or "alt+left" or "alt+right" or "space";
     }
 
     /// <summary>
