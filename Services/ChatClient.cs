@@ -96,6 +96,19 @@ public sealed class ChatClient : IDisposable
     // compacted. Keeps roughly a third of the window available for the answer.
     private const double CompactionThreshold = 0.65;
 
+    // Shared answer policy for questions the user's reference material may cover:
+    // Resources folder (recursively) first, then web search, then honestly say "I don't know".
+    private const string KnowledgeAnswerPolicy =
+        "ANSWER POLICY: For any question about a product, device, manual, procedure or any topic the reference material may cover: " +
+        "(1) ALWAYS check the Resources folder first - including all of its subfolders - with search_resources, then use read_resource on the relevant files, and base the answer on what you find there; " +
+        "(2) only if the Resources folder has no answer, use web_search (and web_fetch on a result when needed); " +
+        "(3) if neither the Resources folder nor web search gives a clear answer, reply plainly that you don't know instead of guessing. " +
+        "Never write a tool call as plain text - use the tool-calling mechanism.";
+
+    private const string NoResourcesAnswerPolicy =
+        "ANSWER POLICY: No reference material is loaded. For questions that need facts, use web_search (and web_fetch when needed); " +
+        "if web search gives no clear answer, reply plainly that you don't know instead of guessing. Never write a tool call as plain text - use the tool-calling mechanism.";
+
     // Newest tool results always stay verbatim so the model can keep working from them.
     private const int KeepRecentToolResults = 6;
 
@@ -723,6 +736,283 @@ public sealed class ChatClient : IDisposable
         return function?.GetType().GetProperty("name")?.GetValue(function) as string;
     }
 
+    private static readonly HashSet<string> ToolSelectionStopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "the", "and", "for", "are", "but", "not", "you", "all", "can", "was", "one",
+        "our", "out", "how", "what", "when", "where", "which", "with", "this", "that",
+        "from", "have", "has", "had", "will", "would", "there", "their", "about",
+        "into", "does", "tell", "give", "show", "want", "need", "please", "using",
+        "your", "my", "me", "to", "of", "in", "on", "is", "it", "do", "a", "an"
+    };
+
+    private static string LatestUserText(IReadOnlyList<ChatTurn> turns)
+    {
+        for (var i = turns.Count - 1; i >= 0; i--)
+        {
+            if (string.Equals(turns[i].Role, "user", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(turns[i].Text))
+            {
+                return turns[i].Text;
+            }
+        }
+
+        return "";
+    }
+
+    private static List<string> ToolSelectionTerms(string text)
+    {
+        var terms = new List<string>();
+        foreach (Match match in Regex.Matches((text ?? "").ToLowerInvariant(), "[a-z0-9]{3,}"))
+        {
+            var term = match.Value;
+            if (!ToolSelectionStopWords.Contains(term) && !terms.Contains(term)) terms.Add(term);
+            if (terms.Count >= 24) break;
+        }
+
+        return terms;
+    }
+
+    private static double ScoreToolForQuery(object tool, List<string> terms)
+    {
+        if (terms.Count == 0) return 0;
+        var name = (ToolNameOf(tool) ?? "").ToLowerInvariant();
+        string description;
+        try
+        {
+            description = JsonSerializer.Serialize(tool).ToLowerInvariant();
+        }
+        catch
+        {
+            description = name;
+        }
+
+        double score = 0;
+        foreach (var term in terms)
+        {
+            if (name.Contains(term, StringComparison.Ordinal)) score += 6;
+            if (description.Contains(term, StringComparison.Ordinal)) score += 1;
+        }
+
+        return score;
+    }
+
+    /// <summary>
+    /// Keeps the offered tool definitions inside the model's real context window. A
+    /// small local window (for example an adopted Ollama server's 4096 tokens) cannot
+    /// hold every PC tool schema plus the prompt: sending all of them makes the engine
+    /// reject the request, and the tool-less retry leaves models narrating fake tool
+    /// calls as plain text. The Resources and web tools are always kept first (so the
+    /// answer policy works), then any PC tools that fit and match the user's request.
+    /// When the full list already fits (normal large-context engines), it is returned
+    /// unchanged.
+    /// </summary>
+    internal static object[] FitToolsToContext(
+        object[] tools,
+        int contextTokens,
+        long fullPromptTokens,
+        long compactPromptTokens,
+        string? userQuery)
+    {
+        if (tools.Length == 0 || contextTokens <= 0) return tools;
+
+        var reserve = Math.Clamp(contextTokens / 4, MinOutputTokens, PreferredOutputTokens);
+        var promptTokens = fullPromptTokens <= contextTokens - ContextSafetyMargin - MinOutputTokens
+            ? fullPromptTokens
+            : Math.Min(fullPromptTokens, compactPromptTokens);
+        var budget = contextTokens - promptTokens - ContextSafetyMargin - reserve;
+        if (budget < 0)
+        {
+            budget = Math.Max(0, contextTokens - promptTokens - ContextSafetyMargin - MinOutputTokens);
+        }
+
+        if (EstimatePromptTokens(tools) <= budget) return tools;
+
+        var priorityNames = new[] { "search_resources", "read_resource", "web_search", "web_fetch" };
+        var selected = new List<object>();
+        long used = 0;
+
+        // Resources first, then web search/fetch: the answer policy needs these even on a
+        // small window. If the window is impossibly small still keep the first one so the
+        // model is never left with no way to look anything up.
+        foreach (var preferred in priorityNames)
+        {
+            var tool = tools.FirstOrDefault(t =>
+                string.Equals(ToolNameOf(t), preferred, StringComparison.OrdinalIgnoreCase));
+            if (tool is null) continue;
+            var cost = EstimatePromptTokens(tool);
+            if (used + cost <= budget || selected.Count == 0)
+            {
+                selected.Add(tool);
+                used += cost;
+            }
+        }
+
+        // Fill any remaining room with the PC tools most relevant to this request.
+        var terms = ToolSelectionTerms(userQuery ?? "");
+        if (terms.Count > 0)
+        {
+            var candidates = tools
+                .Where(t => !priorityNames.Contains(ToolNameOf(t) ?? "", StringComparer.OrdinalIgnoreCase))
+                .Select((tool, index) => (Tool: tool, Index: index, Score: ScoreToolForQuery(tool, terms)))
+                .Where(candidate => candidate.Score > 0)
+                .OrderByDescending(candidate => candidate.Score)
+                .ThenBy(candidate => candidate.Index)
+                .ToList();
+
+            foreach (var candidate in candidates)
+            {
+                var cost = EstimatePromptTokens(candidate.Tool);
+                if (used + cost > budget) continue;
+                selected.Add(candidate.Tool);
+                used += cost;
+            }
+        }
+
+        return selected.ToArray();
+    }
+
+    private static readonly Regex TextToolCallRegex = new(
+        @"(?<name>search_resources|read_resource|web_search|web_fetch)\s*\((?<args>[^)]*)\)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+
+    /// <summary>
+    /// Some local models (especially when the prompt is tight) narrate a tool call as
+    /// plain text instead of emitting a structured tool_call, e.g.
+    /// <c>search_resources("PTL programming")</c> or
+    /// <c>read_resource("VMS_manual.pdf", 0)</c>. When no structured call arrived,
+    /// parse those known calls so the Resources/web lookup still runs instead of the
+    /// reply stopping on the fake call text.
+    /// </summary>
+    internal static List<ToolCall> ParseTextToolCalls(string? text, object[] offeredTools)
+    {
+        var calls = new List<ToolCall>();
+        if (string.IsNullOrWhiteSpace(text)) return calls;
+
+        var offered = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var tool in offeredTools)
+        {
+            var name = ToolNameOf(tool);
+            if (!string.IsNullOrWhiteSpace(name)) offered[name] = name;
+        }
+
+        if (offered.Count == 0) return calls;
+
+        foreach (Match match in TextToolCallRegex.Matches(text))
+        {
+            var name = match.Groups["name"].Value;
+            if (!offered.TryGetValue(name, out var canonical)) continue;
+
+            var arguments = BuildTextToolArguments(canonical, match.Groups["args"].Value);
+            if (arguments is null) continue;
+            calls.Add(new ToolCall($"text-call-{calls.Count + 1}", canonical, arguments));
+        }
+
+        if (calls.Count > 0) return calls;
+
+        // Also accept the common JSON-in-text shape:
+        // {"name":"search_resources","arguments":{"query":"ptl"}} (with or without <tool_call>).
+        foreach (Match match in Regex.Matches(
+                     text,
+                     @"\{[^{}]*""name""\s*:\s*""(?<name>[A-Za-z0-9_]+)""[^{}]*""arguments""\s*:\s*(?<args>\{[^{}]*\}|""(?:\\.|[^""\\])*"")[^{}]*\}",
+                     RegexOptions.Singleline))
+        {
+            var name = match.Groups["name"].Value;
+            if (!offered.TryGetValue(name, out var canonical)) continue;
+            var args = match.Groups["args"].Value.Trim();
+            if (args.StartsWith('"'))
+            {
+                try { args = JsonSerializer.Deserialize<string>(args) ?? "{}"; }
+                catch { continue; }
+            }
+
+            try
+            {
+                using var doc = JsonDocument.Parse(args);
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) continue;
+                calls.Add(new ToolCall($"text-call-{calls.Count + 1}", canonical, args));
+            }
+            catch (JsonException)
+            {
+                // Not valid JSON arguments: ignore this match.
+            }
+        }
+
+        return calls;
+    }
+
+    private static string? BuildTextToolArguments(string name, string raw)
+    {
+        var value = (raw ?? "").Trim();
+        if (value.Length == 0) return null;
+
+        if (value.StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(value);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object) return value;
+            }
+            catch (JsonException)
+            {
+                // Fall through to positional argument parsing.
+            }
+        }
+
+        if (name is not ("search_resources" or "read_resource" or "web_search" or "web_fetch")) return null;
+
+        static string Unquote(string quoted)
+        {
+            try
+            {
+                return JsonSerializer.Deserialize<string>("\"" + quoted + "\"") ?? quoted;
+            }
+            catch
+            {
+                return quoted;
+            }
+        }
+
+        var firstQuoted = Regex.Match(value, "\"((?:\\\\.|[^\"\\\\])*)\"");
+        if (name is "search_resources" or "web_search")
+        {
+            var query = firstQuoted.Success ? Unquote(firstQuoted.Groups[1].Value) : value.Trim().Trim('"', '\'');
+            return query.Length == 0 ? null : JsonSerializer.Serialize(new { query });
+        }
+
+        if (name == "web_fetch")
+        {
+            var url = firstQuoted.Success ? Unquote(firstQuoted.Groups[1].Value) : value.Trim().Trim('"', '\'');
+            return url.Length == 0 ? null : JsonSerializer.Serialize(new { url });
+        }
+
+        // read_resource(path, offset) or read_resource(path="...", offset=0)
+        var pathMatch = Regex.Match(value, @"path\s*[:=]\s*""((?:\\.|[^""\\])*)""", RegexOptions.IgnoreCase);
+        var path = pathMatch.Success
+            ? Unquote(pathMatch.Groups[1].Value)
+            : firstQuoted.Success
+                ? Unquote(firstQuoted.Groups[1].Value)
+                : value.Split(',')[0].Trim().Trim('"', '\'');
+        if (path.Length == 0) return null;
+
+        var offset = 0;
+        var offsetMatch = Regex.Match(value, @"offset\s*[:=]\s*(\d+)", RegexOptions.IgnoreCase);
+        if (offsetMatch.Success)
+        {
+            int.TryParse(offsetMatch.Groups[1].Value, out offset);
+        }
+        else
+        {
+            var comma = value.IndexOf(',');
+            if (comma >= 0)
+            {
+                var tail = Regex.Match(value[(comma + 1)..], @"\d+");
+                if (tail.Success) int.TryParse(tail.Value, out offset);
+            }
+        }
+
+        return JsonSerializer.Serialize(new { path, offset = Math.Max(0, offset) });
+    }
+
     private static readonly object[] WebToolDefinitions =
     [
         new
@@ -731,7 +1021,7 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "web_search",
-                description = "Search the web for current information. Use this whenever the question needs up-to-date facts, news, prices, releases, or anything that may have changed since your training data.",
+                description = "Search the web for current information. For questions about products, devices or manuals, only use this AFTER search_resources finds no relevant answer in the user's Resources folder. Use it whenever the question needs up-to-date facts, news, prices, releases, or anything that may have changed since your training data. If search results do not give a clear answer, say you don't know.",
                 parameters = new
                 {
                     type = "object",
@@ -765,7 +1055,7 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "search_resources",
-                description = "Search the reference material in the user's Resources folder (manuals and documents). The folder is indexed, not preloaded, and searched on demand. ALWAYS use this first for questions about topics the material may cover (e.g. a named product, device or manual) before web search or general knowledge, so answers come from the user's own documents.",
+                description = "Search the reference material in the user's Resources folder and all its subfolders (manuals and documents). The folder is indexed recursively, not preloaded, and searched on demand. ALWAYS use this first for questions about topics the material may cover (e.g. a named product, device or manual) before web search or general knowledge, so answers come from the user's own documents. If nothing relevant is found, use web_search, and if that has no clear answer say you don't know.",
                 parameters = new
                 {
                     type = "object",
@@ -827,15 +1117,13 @@ public sealed class ChatClient : IDisposable
     /// Streaming chat with tool calling: when the model asks for a tool, <paramref name="executeTool"/>
     /// runs it and the result is fed back for the next round. Text is yielded live as it arrives.
     /// PC tools are offered when <paramref name="includePcTools"/> is true (desktop chat
-    /// passes true for both local and remote models); web tools only when
-    /// <paramref name="includeWebTools"/> is true.
+    /// passes true for both local and remote models); web tools are always included.
     /// </summary>
     public async IAsyncEnumerable<string> StreamWithToolsAsync(
         ChatTarget target,
         IReadOnlyList<ChatTurn> turns,
         AppSettings settings,
         Func<ToolCall, CancellationToken, Task<ToolResult>> executeTool,
-        bool includeWebTools,
         [EnumeratorCancellation] CancellationToken cancellationToken,
         string? resourceContext = null,
         AgentDeadlineTracker? agentDeadline = null,
@@ -851,42 +1139,42 @@ public sealed class ChatClient : IDisposable
         var messages = includePcTools
             ? BuildMessages(turns, settings, toolHint: true, resourceContext: resourceContext, hasResources: hasResources, environmentContext: environmentContext)
             : BuildMessages(turns, settings, toolHint: false,
-                additionalHint: (includeWebTools
-                    ? "You have web search available through the web_search and web_fetch tools. "
-                    : "Web search is unavailable (Online mode is off). ") +
-                    (hasResources
-                        ? "Always check the Resources reference material first with search_resources (and read_resource for the full file) before web search or general knowledge. "
-                        : "") +
+                additionalHint: "You have web search available through the web_search and web_fetch tools. " +
+                    (hasResources ? KnowledgeAnswerPolicy + " " : NoResourcesAnswerPolicy + " ") +
                     "You cannot access the user's files, screen or commands in this chat (PC tools are disabled here).",
                 resourceContext: resourceContext, hasResources: hasResources);
 
         object[] tools;
         if (includePcTools)
         {
-            tools = includeWebTools
-                ? (hasResources
-                    ? PcToolDefinitions.Concat(ResourceToolDefinitions).Concat(WebToolDefinitions).ToArray()
-                    : PcToolDefinitions.Concat(WebToolDefinitions).ToArray())
-                : (hasResources
-                    ? PcToolDefinitions.Concat(ResourceToolDefinitions).ToArray()
-                    : PcToolDefinitions);
+            tools = hasResources
+                ? PcToolDefinitions.Concat(ResourceToolDefinitions).Concat(WebToolDefinitions).ToArray()
+                : PcToolDefinitions.Concat(WebToolDefinitions).ToArray();
         }
         else
         {
-            tools = includeWebTools
-                ? (hasResources
-                    ? ResourceToolDefinitions.Concat(WebToolDefinitions).ToArray()
-                    : WebToolDefinitions)
-                : (hasResources ? ResourceToolDefinitions : []);
+            tools = hasResources
+                ? ResourceToolDefinitions.Concat(WebToolDefinitions).ToArray()
+                : WebToolDefinitions;
         }
 
         // Fallback prompt used only when the full one cannot fit the model's window.
         List<object> BuildCompactMessages() => BuildMessages(
             turns, settings, toolHint: false,
-            additionalHint: "You have tools available and must call them to act. Check the Resources reference material with search_resources and read_resource before web search or general knowledge. Only claim an action succeeded when a tool result confirms it.",
+            additionalHint: "You have tools available and must call them to act. " +
+                (hasResources ? KnowledgeAnswerPolicy : NoResourcesAnswerPolicy) +
+                " Only claim an action succeeded when a tool result confirms it.",
             resourceContext: resourceContext,
             hasResources: hasResources,
             environmentContext: null);
+
+        var resolvedContextTokens = ResolveContextTokens(settings, contextTokens);
+        tools = FitToolsToContext(
+            tools,
+            resolvedContextTokens,
+            EstimatePromptTokens(messages),
+            EstimatePromptTokens(BuildCompactMessages()),
+            LatestUserText(turns));
 
         await foreach (var chunk in StreamRoundsAsync(
                            target,
@@ -896,7 +1184,7 @@ public sealed class ChatClient : IDisposable
                            executeTool,
                            cancellationToken,
                            agentDeadline,
-                           ResolveContextTokens(settings, contextTokens),
+                           resolvedContextTokens,
                            planIncomplete,
                            BuildCompactMessages))
         {
@@ -906,7 +1194,7 @@ public sealed class ChatClient : IDisposable
 
     /// <summary>
     /// Network-chat streaming: like <see cref="StreamWithToolsAsync"/>, but read-only. The model
-    /// is offered the web tools (Online mode only) and Resources tools, plus - only when
+    /// is offered the web tools and Resources tools, plus - only when
     /// <see cref="AppSettings.AllowBrowserPcRead"/> is on - the read-only PC tools
     /// (<see cref="BrowserReadToolNames"/>: file/system reads and screenshots) executed through
     /// <paramref name="readOnlyToolExecutor"/>. Write/edit/delete/download/open/run/click tools
@@ -932,10 +1220,9 @@ public sealed class ChatClient : IDisposable
             ? "You can READ this PC through read-only tools (system_info, list_directory/find_files/read_text_file, list_bookmarks, display_info, list_windows, get_volume, screenshot): take a screenshot to look at the screen before answering questions about what is on it. " +
               "You cannot write, edit, delete, download, open, run commands or click/type/key-press anything from this chat; if asked to change something, say plainly that network chat is read-only and the user should use desktop chat. "
             : "You cannot access or see this PC's files, screen or system info from this chat (browser PC reads are off in Settings). ";
-        var hint = (settings.OnlineMode
-            ? "You have web search available through the web_search and web_fetch tools. " +
-              "Use web_search whenever the question needs current or uncertain facts, then web_fetch a result URL if needed. "
-            : "Web search is unavailable in this chat (Online mode is off); answer from your own knowledge and say so if asked for current facts. ") +
+        var hint = "You have web search available through the web_search and web_fetch tools. " +
+              "Use web_search whenever the question needs current or uncertain facts, then web_fetch a result URL if needed. " +
+              (hasResources ? KnowledgeAnswerPolicy + " " : NoResourcesAnswerPolicy + " ") +
               resourcesHint + pcHint;
         var messages = BuildMessages(turns, settings, toolHint: false, additionalHint: hint, resourceContext: resourceContext);
 
@@ -944,9 +1231,18 @@ public sealed class ChatClient : IDisposable
         // Fallback prompt used only when the full one cannot fit the model's window.
         List<object> BuildCompactMessages() => BuildMessages(
             turns, settings, toolHint: false,
-            additionalHint: "You have web and Resources tools only; network chat is read-only and cannot access this PC's files, screen or commands. Check the Resources reference material first with search_resources before web search or general knowledge.",
+            additionalHint: "You have web and Resources tools only; network chat is read-only and cannot access this PC's files, screen or commands. " +
+                (hasResources ? KnowledgeAnswerPolicy : NoResourcesAnswerPolicy),
             resourceContext: resourceContext,
             hasResources: hasResources);
+
+        var resolvedContextTokens = ResolveContextTokens(settings, contextTokens);
+        browserTools = FitToolsToContext(
+            browserTools,
+            resolvedContextTokens,
+            EstimatePromptTokens(messages),
+            EstimatePromptTokens(BuildCompactMessages()),
+            LatestUserText(turns));
 
         await foreach (var chunk in StreamRoundsAsync(
                            target,
@@ -972,14 +1268,12 @@ public sealed class ChatClient : IDisposable
                                    {
                                        case "web_search":
                                        {
-                                           if (!settings.OnlineMode) return "Error: Online mode is off; web tools are unavailable.";
                                            var query = GetStringArg(call.Arguments, "query");
                                            log?.Invoke($"[app] web_search (browser): \"{query}\"");
                                            return await WebTools.SearchAsync(query, token);
                                        }
                                        case "web_fetch":
                                        {
-                                           if (!settings.OnlineMode) return "Error: Online mode is off; web tools are unavailable.";
                                            var url = GetStringArg(call.Arguments, "url");
                                            log?.Invoke($"[app] web_fetch (browser): {url}");
                                            return await WebTools.FetchAsync(url, token);
@@ -1012,7 +1306,7 @@ public sealed class ChatClient : IDisposable
                                 }
                             },
                             cancellationToken,
-                            contextTokens: ResolveContextTokens(settings, contextTokens),
+                            contextTokens: resolvedContextTokens,
                             compactMessagesFactory: BuildCompactMessages))
         {
             yield return chunk;
@@ -1063,6 +1357,9 @@ public sealed class ChatClient : IDisposable
         // overflow message when a request is rejected.
         contextTokens = Math.Max(512, contextTokens);
         var softLimit = (long)(contextTokens * CompactionThreshold);
+        // Small windows cannot keep several big tool results verbatim; always keep only
+        // the newest one so the answer still has room, while large windows keep six.
+        var compactKeepRecent = contextTokens <= 8192 ? 1 : KeepRecentToolResults;
         var exchanges = new List<ToolExchange>();
         var tokenScale = 1.0;
         var lastRawEstimate = 0L;
@@ -1122,7 +1419,7 @@ public sealed class ChatClient : IDisposable
         {
             if (exchanges.Count == 0) return;
             var estimate = EstimateWithScale(toolDefinitions);
-            while (estimate > softLimit && TryCompactOneStep(messages, exchanges))
+            while (estimate > softLimit && TryCompactOneStep(messages, exchanges, compactKeepRecent))
             {
                 estimate = EstimateWithScale(toolDefinitions);
             }
@@ -1183,7 +1480,7 @@ public sealed class ChatClient : IDisposable
             // answer, so the engine cannot cut the turn off mid-sentence.
             CompactToBudget(tools);
             while (contextTokens - EstimateWithScale(tools) - ContextSafetyMargin < PreferredOutputTokens &&
-                   TryCompactOneStep(messages, exchanges))
+                   TryCompactOneStep(messages, exchanges, compactKeepRecent))
             {
             }
 
@@ -1392,6 +1689,12 @@ public sealed class ChatClient : IDisposable
             if (timedOut) break;
 
             var calls = tools is { Length: > 0 } ? collector.Build() : new List<ToolCall>();
+            if (calls.Count == 0 && tools is { Length: > 0 } && roundText.Length > 0)
+            {
+                // Fallback for models that wrote a tool call as plain text instead of a
+                // structured tool_call: still execute the requested lookup.
+                calls = ParseTextToolCalls(roundText.ToString(), tools);
+            }
 
             // Any round that actually calls a tool breaks the streak of text-only stops,
             // so the nudge budget is per CONSECUTIVE stop, not per reply: an early stop
@@ -1507,7 +1810,13 @@ public sealed class ChatClient : IDisposable
             }
 
             var roundImages = new List<string>();
-            var resultTextCap = Math.Max(MinToolResultChars, MaxToolResultChars / Math.Max(1, calls.Count));
+            // Small windows need a smaller tool-result cap so one Read/Search result cannot
+            // crowd out the prompt and the answer; large windows keep the full 12k cap.
+            var maxRoundResultChars = contextTokens <= 8192
+                ? Math.Min(MaxToolResultChars, Math.Max(1200, contextTokens * 3 / 4))
+                : MaxToolResultChars;
+            var minRoundResultChars = Math.Min(MinToolResultChars, maxRoundResultChars);
+            var resultTextCap = Math.Max(minRoundResultChars, maxRoundResultChars / Math.Max(1, calls.Count));
             foreach (var call in calls)
             {
                 if (PastDeadline() && !cancellationToken.IsCancellationRequested)
@@ -2351,13 +2660,14 @@ public sealed class ChatClient : IDisposable
     /// tool output is ever touched: the system prompt, the user's request, the plan and
     /// the latest screenshot always stay.
     /// </summary>
-    private static bool TryCompactOneStep(List<object> messages, List<ToolExchange> exchanges)
+    private static bool TryCompactOneStep(
+        List<object> messages, List<ToolExchange> exchanges, int keepRecentToolResults = KeepRecentToolResults)
     {
         var replies = exchanges
             .SelectMany(exchange => exchange.Replies)
             .Where(reply => !reply.IsPlan)
             .ToList();
-        var keepRecent = Math.Min(KeepRecentToolResults, replies.Count);
+        var keepRecent = Math.Min(keepRecentToolResults, replies.Count);
 
         for (var i = 0; i < replies.Count - keepRecent; i++)
         {
@@ -2424,7 +2734,7 @@ public sealed class ChatClient : IDisposable
     /// <summary>
     /// Tool definitions offered to LAN network chat for the current settings and resource
     /// snapshot: read-only PC tools only when allowed, Resources tools when documents are
-    /// loaded (independent of AllowBrowserPcRead), and web tools in Online mode. Never any
+    /// loaded (independent of AllowBrowserPcRead), and the web tools. Never any
     /// write/edit/delete/download/open/run/click/type/key/window/volume tool.
     /// </summary>
     internal static object[] BuildBrowserToolDefinitions(AppSettings settings, bool hasResources)
@@ -2432,7 +2742,7 @@ public sealed class ChatClient : IDisposable
         var browserTools = new List<object>();
         if (settings.AllowBrowserPcRead) browserTools.AddRange(BrowserReadToolDefinitions);
         if (hasResources) browserTools.AddRange(ResourceToolDefinitions);
-        if (settings.OnlineMode) browserTools.AddRange(WebToolDefinitions);
+        browserTools.AddRange(WebToolDefinitions);
         return browserTools.ToArray();
     }
 
@@ -2447,9 +2757,7 @@ public sealed class ChatClient : IDisposable
     /// <summary>System tool hint (also used by prompt contract tests).</summary>
     internal static string BuildToolHint(AppSettings settings, bool hasResources)
     {
-        return (settings.OnlineMode
-                       ? "You have tools available for reading/writing files on this PC, running PowerShell commands, opening apps/URLs, web search and page fetching. "
-                       : "You have tools available for reading/writing files on this PC, running PowerShell commands, opening apps/URLs. Web search is unavailable (Online mode is off). ") +
+        return "You have tools available for reading/writing files on this PC, running PowerShell commands, opening apps/URLs, web search and page fetching. " +
                        "When the user asks you to create, edit, delete, download, open or run anything, you MUST call the appropriate tool and only report success after its result confirms the action. " +
                        "Never claim an action was performed without a tool result. " +
                        "The first write/edit/delete/download/open/run/click/type operation of a reply asks the user to confirm; if they approve, the rest of that reply's operations run without asking again until the reply finishes or the agent inactivity timeout stops it (the limit in Settings is time without completing a plan step or a successful action; each such progress resets the countdown shown in chat), only start a task you intend to let run to completion, and treat the user's Stop button as the abort. If declined, explain what you wanted to do. " +
@@ -2467,8 +2775,10 @@ public sealed class ChatClient : IDisposable
                        "CANONICAL BOOKMARK-SEARCH WORKFLOW: (1) call list_bookmarks FIRST (with the title/name as query; if needed adjust the query and call list_bookmarks again) - never use the browser's bookmarks sidebar, toolbar or manager and never click bookmarks in browser chrome (ctrl+b/ctrl+shift+b are refused; do not read places.sqlite yourself); (2) open the chosen bookmark's URL with open_url in the SAME task tab; (3) take a fresh screenshot to get a fresh view_id; (4) click the site's VISIBLE page search field using that view_id; (5) verify the type_text result reports the page field is focused (use type_text with target=\"page_field\"); (6) replace any existing text with the exact query (select-all/replace once) and submit ONCE with type_text submit=true (or Enter once after verified exact field readback); (7) verify the site's results state from a fresh screenshot and address/URL evidence. Do NOT invent /filter?keyword=... or other guessed search routes: use the site's visible search UI, and only follow a URL pattern you actually observed on that site. If the site's own search really ran and shows no results, that is VERIFIED NO RESULTS; if focus/input/submit failed, that is an AUTOMATION/FOCUS FAILURE (the search was NOT performed - never call it no results); a site error page/outage and a security/Cloudflare block are separate SITE ERROR and SECURITY BLOCK conditions. Never conclude a title is unavailable when its site search was not successfully performed. For bookmark candidates work through them ONE AT A TIME with one search per site; never search the same site twice or cycle tabs. A login/CAPTCHA/blocker on one site is a SECURITY BLOCK: report it accurately, mark that candidate blocked/failed honestly, and move to the next candidate only as the user's workflow allows. Keep playback plan steps in_progress/incomplete until the intended episode is visibly playing in a fresh screenshot. Browser noise: a new blank tab/window, ad or uBlock-blocked page opened by a click is not the site - go back to the site window with list_windows + activate_window and ignore or close the popup (ctrl+w only when it is the active window). Do not change browser layout to find things: never toggle the bookmarks sidebar/toolbar (ctrl+b / ctrl+shift+b) or other chrome as a browsing step; read the bookmarks data instead. Use browser_back to return to the previous page (or browser_forward to go forward again) instead of guessing URLs, opening extra tabs, or retyping a search; if the site itself is wrong, go back to the site's results page and choose a different candidate. " +
                        "CANDIDATE LISTS: For any page listing candidates (seasons, episodes, servers, results, playlists, cards), first read every visible label from the latest screenshot. Never assume the list is ordered left-to-right or top-to-bottom, and never assume the leftmost or first item is \"1\" or the requested one: the requested label (for example Season 1 or Episode 1) may be on the right or further down. Click the candidate whose visible label matches the request. If it is not the right one, call browser_back once to return to the list (do not re-run the search or reopen the site), check the Task page history for the pages already tried, and work through them in order: try the 1st candidate, verify it, browser_back to the list, pick the next untried candidate - try the 2nd candidate, verify it, then the 3rd, and so on. Never click an already tried candidate again (a repeated entry in the Task page history is marked ALREADY TRIED); if every eligible candidate is exhausted, stop and report exactly what was tried. " +
                        "EVIDENCE RULES: changed=false is only an observational hint and is NOT proof of failure; title stability is NOT proof that no navigation happened (same-title searches and SPA route changes navigate while the title stays the same). Pixel changes or title changes alone never prove typing, submission, navigation, or task progress: require target-specific evidence (exact page-field value readback, submit status, full-URL/address classification, or a fresh screenshot of the target results/state) before declaring a field focused, a query submitted, results found, or a step done. Screenshot, wait, list_windows, activate_window and plan updates are observations for recovery only - they do NOT prove the preceding search; its unverified state is retained until target-specific evidence exists. Bound repeated focus/click correction: if it still fails, take a fresh screenshot, restore the last known-good page, or report blocked instead of wandering through tabs. " +                       "Search boxes and address bar: type into a site's own visible search field with target=\"page_field\" (the guard requires a readable focused PageField immediately before typing and again before Enter; AddressBar, Page, Unknown, empty or unreadable field state refuses with recovery guidance instead of blindly typing/submitting). The flow prefers UIA ValuePattern.SetValue+exact readback, otherwise selects existing content (ctrl+a), types in bounded chunks, verifies EXACT field equality (not Contains - stale-plus-new text is rejected), stops after one bounded correction attempt, and reports partial SendInput insertion counts without blind retry. Never type a full http(s):// URL into a site search box - use open_url. A plain query into the browser address bar is refused unless you explicitly intend a deliberate browser web search: first key_press 'ctrl+l', then type_text with target=\"address_bar\" and submit once. Do not use the address bar as a fallback for a site search. Use the site's visible search UI rather than inventing /filter?keyword=... routes; only follow a URL pattern actually observed from that site. " +                       (hasResources
-                           ? " For questions about products, devices, manuals or any topic the reference material may cover, ALWAYS check the Resources folder first with search_resources (and read_resource for the full file) before web search or general knowledge, and base your answer on what you find there."
-                           : " No reference material is currently loaded; use general knowledge and web tools (when available) as appropriate.");
+                           ? " For questions about products, devices, manuals or any topic the reference material may cover, ALWAYS check the Resources folder first with search_resources (and read_resource for the full file) before web search or general knowledge, and base your answer on what you find there. " +
+                             KnowledgeAnswerPolicy
+                           : " No reference material is currently loaded; use general knowledge and web tools (when available) as appropriate. " +
+                             NoResourcesAnswerPolicy);
 
     }
 

@@ -10,6 +10,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -217,10 +218,6 @@ public partial class MainWindow : Window
             _webChat.Dispose();
         };
         ThemeManager.ThemeChanged += ThemeManager_ThemeChanged;
-
-        // Clicking the chat area closes the menu panel (the ChatView moved out
-        // of this window, so subscribe to its bubbled event here).
-        MainChatView.PreviewMouseLeftButtonDown += ChatArea_PreviewMouseLeftButtonDown;
 
         _server.StateChanged += (_, state) => Dispatcher.BeginInvoke(new Action(() =>
         {
@@ -669,12 +666,89 @@ public partial class MainWindow : Window
         if (sender is ScrollViewer viewer) ResponsiveCardPanel.HandleMouseWheel(viewer, e);
     }
 
-    private void ChatArea_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    /// <summary>
+    /// Closes the open menu (and any expanded page) when the user presses anywhere
+    /// outside the menu surface: the menu sidebar, its expanded page panel, or the
+    /// header menu button (which toggles the menu itself). Submenu controls,
+    /// including popup-hosted controls such as open combo-box dropdowns, count as
+    /// part of the menu.
+    /// </summary>
+    private void Window_PreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (MenuPanel.Visibility == Visibility.Visible)
+        if (MenuPanel.Visibility != Visibility.Visible || _menuClosing) return;
+
+        if (e.OriginalSource is DependencyObject source && IsInsideMenuSurface(source)) return;
+        if (IsPointInsideMenuSurface(e.GetPosition(RootGrid))) return;
+
+        CloseMenuAndSettings();
+    }
+
+    private bool IsInsideMenuSurface(DependencyObject source)
+    {
+        return IsInside(source, MenuPanel) ||
+               IsInside(source, SettingsPanel) ||
+               IsInside(source, StatusPanel) ||
+               IsInside(source, AiPanel) ||
+               IsInside(source, AboutPanel) ||
+               IsInside(source, MenuBtn);
+    }
+
+    /// <summary>True when the click position lies over any visible menu surface (fallback for templated/popup hit tests).</summary>
+    private bool IsPointInsideMenuSurface(Point pointInRoot)
+    {
+        foreach (var surface in new FrameworkElement[] { MenuPanel, SettingsPanel, StatusPanel, AiPanel, AboutPanel, MenuBtn })
         {
-            CloseMenuAndSettings();
+            if (!surface.IsVisible || surface.ActualWidth <= 0 || surface.ActualHeight <= 0) continue;
+            var point = RootGrid.TranslatePoint(pointInRoot, surface);
+            if (point is { X: >= 0, Y: >= 0 } &&
+                point.X <= surface.ActualWidth &&
+                point.Y <= surface.ActualHeight)
+            {
+                return true;
+            }
         }
+
+        return false;
+    }
+
+    /// <summary>
+    /// True when <paramref name="source"/> is <paramref name="container"/> or one of its
+    /// visual, logical, templated or popup descendants (popups, such as combo-box
+    /// dropdowns, live in a separate visual tree linked through their placement target).
+    /// </summary>
+    private static bool IsInside(DependencyObject source, DependencyObject container)
+    {
+        var visited = new HashSet<DependencyObject>();
+        var pending = new Stack<DependencyObject>();
+        pending.Push(source);
+
+        while (pending.Count > 0)
+        {
+            var current = pending.Pop();
+            if (!visited.Add(current)) continue;
+            if (ReferenceEquals(current, container)) return true;
+
+            var visualParent = current is Visual visual ? VisualTreeHelper.GetParent(visual) : null;
+            if (visualParent is not null) pending.Push(visualParent);
+
+            var logicalParent = LogicalTreeHelper.GetParent(current);
+            if (logicalParent is not null && !ReferenceEquals(logicalParent, visualParent))
+            {
+                pending.Push(logicalParent);
+            }
+
+            if (current is FrameworkElement { TemplatedParent: not null } element)
+            {
+                pending.Push(element.TemplatedParent);
+            }
+
+            if (current is Popup { PlacementTarget: not null } popup)
+            {
+                pending.Push(popup.PlacementTarget);
+            }
+        }
+
+        return false;
     }
 
     public Task StartServerFromTrayAsync() => StartServerAsync(silent: true);
@@ -2259,7 +2333,6 @@ public partial class MainWindow : Window
         MinimizeToTrayCheck.IsChecked = settings.MinimizeToTrayOnMinimize;
         MinimizeOnCloseCheck.IsChecked = settings.MinimizeToTrayOnClose;
         AlwaysOnTopCheck.IsChecked = settings.AlwaysOnTop;
-        OnlineModeCheck.IsChecked = settings.OnlineMode;
         KeepOnTopDuringTaskCheck.IsChecked = settings.KeepWindowOnTopDuringTask;
         BypassConfirmationsCheck.IsChecked = settings.BypassToolConfirmations;
         WebChatEnabledCheck.IsChecked = settings.WebChatEnabled;
@@ -2935,21 +3008,12 @@ public partial class MainWindow : Window
         settings.MinimizeToTrayOnMinimize = MinimizeToTrayCheck.IsChecked == true;
         settings.MinimizeToTrayOnClose = MinimizeOnCloseCheck.IsChecked == true;
         settings.AlwaysOnTop = AlwaysOnTopCheck.IsChecked == true;
-        settings.OnlineMode = OnlineModeCheck.IsChecked == true;
         settings.KeepWindowOnTopDuringTask = KeepOnTopDuringTaskCheck.IsChecked == true;
         settings.BypassToolConfirmations = BypassConfirmationsCheck.IsChecked == true;
         settings.WebChatEnabled = WebChatEnabledCheck.IsChecked == true;
         settings.WebChatLoopbackOnly = WebChatLoopbackCheck.IsChecked == true;
         settings.WebChatUseHttps = WebChatHttpsCheck.IsChecked == true;
         settings.AllowBrowserPcRead = AllowBrowserPcReadCheck.IsChecked == true;
-
-        // Clicking Online mode rewrites the system prompt to match the new mode.
-        // Guarded by sender: this handler is shared by all Settings checkboxes.
-        if (ReferenceEquals(sender, OnlineModeCheck))
-        {
-            settings.SystemPrompt = AppSettings.DefaultSystemPrompt(settings.OnlineMode);
-            SystemPromptBox.Text = settings.SystemPrompt;
-        }
 
         _settingsService.Save();
         StartupManager.Apply(settings.RunAtStartup);
@@ -3174,7 +3238,7 @@ public partial class MainWindow : Window
         var detected = EngineCatalog.Detect(defaults);
         defaults.EngineKind = detected.Count > 0 ? detected[0].ToString() : EngineKind.Basalt.ToString();
         defaults.Port = EngineCatalog.Get(defaults.EngineKindValue).DefaultPort;
-        defaults.SystemPrompt = AppSettings.DefaultSystemPrompt(defaults.OnlineMode);
+        defaults.SystemPrompt = AppSettings.DefaultSystemPrompt;
 
         // Hotkey first: if the default combination is unavailable, abort the reset.
         if (_hotkey is not null &&
@@ -3201,7 +3265,6 @@ public partial class MainWindow : Window
         settings.MinimizeToTrayOnMinimize = defaults.MinimizeToTrayOnMinimize;
         settings.MinimizeToTrayOnClose = defaults.MinimizeToTrayOnClose;
         settings.AlwaysOnTop = defaults.AlwaysOnTop;
-        settings.OnlineMode = defaults.OnlineMode;
         settings.KeepWindowOnTopDuringTask = defaults.KeepWindowOnTopDuringTask;
         settings.BypassToolConfirmations = defaults.BypassToolConfirmations;
         settings.WebChatEnabled = defaults.WebChatEnabled;

@@ -32,42 +32,45 @@ public sealed class BrowserChatResourceTests
     };
 
     [Fact]
-    public void BrowserChat_OffersResourceTools_WhenPcReadIsOff_AndNoWriteOrActionTools()
+    public void BrowserChat_OffersResourceAndWebTools_WhenPcReadIsOff_AndNoWriteOrActionTools()
     {
-        var settings = new AppSettings { AllowBrowserPcRead = false, OnlineMode = false };
+        var settings = new AppSettings { AllowBrowserPcRead = false };
 
         var names = ChatClient.BrowserToolNamesForTests(settings, hasResources: true);
 
-        Assert.Equal(new[] { "read_resource", "search_resources" }, names.OrderBy(n => n));
+        Assert.Equal(new[] { "read_resource", "search_resources", "web_fetch", "web_search" }, names.OrderBy(n => n));
         Assert.All(ForbiddenBrowserChatTools, forbidden =>
             Assert.DoesNotContain(forbidden, names));
     }
 
     [Fact]
-    public void BrowserChat_PcReadOn_StillOffersOnlyReadOnlyPcTools_PlusResources()
+    public void BrowserChat_PcReadOn_StillOffersOnlyReadOnlyPcTools_PlusResourcesAndWeb()
     {
-        var settings = new AppSettings { AllowBrowserPcRead = true, OnlineMode = false };
+        var settings = new AppSettings { AllowBrowserPcRead = true };
 
         var names = ChatClient.BrowserToolNamesForTests(settings, hasResources: true);
 
         Assert.Contains("search_resources", names);
         Assert.Contains("read_resource", names);
+        Assert.Contains("web_search", names);
+        Assert.Contains("web_fetch", names);
         Assert.Contains("screenshot", names);
         Assert.Contains("list_directory", names);
         Assert.Contains("read_text_file", names);
-        Assert.All(names, name => Assert.Contains(name, ChatClient.BrowserReadToolNames.Append("search_resources").Append("read_resource")));
+        Assert.All(names, name => Assert.Contains(name, ChatClient.BrowserReadToolNames
+            .Append("search_resources").Append("read_resource").Append("web_search").Append("web_fetch")));
         Assert.All(ForbiddenBrowserChatTools, forbidden =>
             Assert.DoesNotContain(forbidden, names));
     }
 
     [Fact]
-    public void BrowserChat_WithoutResources_DoesNotOfferResourceTools()
+    public void BrowserChat_WithoutResources_OffersOnlyWebTools()
     {
-        var settings = new AppSettings { AllowBrowserPcRead = false, OnlineMode = false };
+        var settings = new AppSettings { AllowBrowserPcRead = false };
 
         var names = ChatClient.BrowserToolNamesForTests(settings, hasResources: false);
 
-        Assert.Empty(names);
+        Assert.Equal(new[] { "web_fetch", "web_search" }, names.OrderBy(n => n));
     }
 
     [Fact]
@@ -88,7 +91,7 @@ public sealed class BrowserChatResourceTests
             ToolCallSse("call-read", "read_resource", "{\"path\":\"field-manual.txt\"}"),
             ContentSse("The zebra launch code is 4721."));
 
-        var settings = new AppSettings { AllowBrowserPcRead = false, OnlineMode = false };
+        var settings = new AppSettings { AllowBrowserPcRead = false };
         var target = new ChatTarget("http://127.0.0.1:0/v1", null, "local", false, "Local");
         var turns = new[] { new ChatTurn("user", "What is the zebra launch code?", Array.Empty<string>()) };
 
@@ -143,7 +146,7 @@ public sealed class BrowserChatResourceTests
                 JsonSerializer.Serialize(new { path = targetFile, content = "blocked" })),
             ContentSse("I cannot write files from network chat."));
 
-        var settings = new AppSettings { AllowBrowserPcRead = false, OnlineMode = false };
+        var settings = new AppSettings { AllowBrowserPcRead = false };
         var target = new ChatTarget("http://127.0.0.1:0/v1", null, "local", false, "Local");
         var turns = new[] { new ChatTurn("user", "Write a file on the PC.", Array.Empty<string>()) };
 

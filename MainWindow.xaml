@@ -19,7 +19,8 @@
         DragOver="Window_DragOver"
         Drop="Window_Drop"
         DragLeave="Window_DragLeave"
-        PreviewKeyDown="Window_PreviewKeyDown">
+        PreviewKeyDown="Window_PreviewKeyDown"
+        PreviewMouseDown="Window_PreviewMouseDown">
 
     <Grid x:Name="RootGrid">
         <Grid.RowDefinitions>
@@ -366,15 +367,8 @@
                             <StackPanel>
                                 <TextBlock Text="GENERAL" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
-                                <CheckBox x:Name="OnlineModeCheck"
-                                          Margin="0,0,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Online mode (web search)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
-
                                 <CheckBox x:Name="BypassConfirmationsCheck"
-                                          Margin="0,12,0,0"
+                                          Margin="0,0,0,0"
                                           Checked="BehaviorCheck_Changed"
                                           Unchecked="BehaviorCheck_Changed">
                                     <TextBlock Text="Run task actions without asking for permission (not recommended)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />

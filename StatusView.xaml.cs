@@ -428,15 +428,7 @@ public partial class StatusView : UserControl
 
     private void SetNetworkPill()
     {
-        var online = _settingsProvider().OnlineMode;
-        if (online)
-        {
-            SetPill(NetworkOnlinePill, NetworkOnlinePillText, "Online Mode: ON", "SuccessPillBrush", "#14351F", "SuccessBrush", "#3DD68C");
-        }
-        else
-        {
-            SetPill(NetworkOnlinePill, NetworkOnlinePillText, "Online Mode: OFF", "NeutralPillBrush", "#2B2B2B", "MutedBrush", "#D2D2D2");
-        }
+        SetPill(NetworkOnlinePill, NetworkOnlinePillText, "Online Mode: ON", "SuccessPillBrush", "#14351F", "SuccessBrush", "#3DD68C");
     }
 
     private void SetPill(Border pill, TextBlock text, string label,
@@ -796,7 +788,7 @@ public partial class StatusView : UserControl
         }
 
         FillTile(WebModePanel, "⚙", "Mode", settings.IsRemoteMode ? "Remote API" : "Local Engine");
-        FillTile(WebSearchPanel, "⌕", "Web Search", settings.OnlineMode ? "On" : "Off");
+        FillTile(WebSearchPanel, "⌕", "Web Search", "On");
 
         WebClientsPanel.Children.Clear();
         WebClientsPanel.Children.Add(TileHeader("♙", "Clients Connected"));
@@ -850,7 +842,7 @@ public partial class StatusView : UserControl
         {
             left.AppendLine($"Serving: {_webChat.Url ?? $"port {_webChat.Port}"} (port {_webChat.Port}, {(settings.WebChatUseHttps ? "HTTPS, self-signed" : "HTTP")})");
             left.AppendLine($"Mode: {(settings.IsRemoteMode ? "remote API" : "local engine")}");
-            right.AppendLine($"Online mode (web search): {(settings.OnlineMode ? "on" : "off")}");
+            right.AppendLine("Online mode (web search): on");
         }
         else
         {
@@ -1519,7 +1511,7 @@ public partial class StatusView : UserControl
         if (_specsText.Length > 0) sb.AppendLine(_specsText);
         sb.AppendLine(_envText);
         sb.AppendLine();
-        sb.AppendLine($"Source: {(settings.IsRemoteMode ? "Remote" : "Local")}, provider/engine: {(settings.IsRemoteMode ? settings.RemoteProvider : settings.EngineKind)}, online mode: {settings.OnlineMode}");
+        sb.AppendLine($"Source: {(settings.IsRemoteMode ? "Remote" : "Local")}, provider/engine: {(settings.IsRemoteMode ? settings.RemoteProvider : settings.EngineKind)}, online mode: on");
         return sb.ToString();
     }
 

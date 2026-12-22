@@ -127,8 +127,11 @@ public sealed class AppSettings
     /// control), applied when the next message is added.
     /// </summary>
     public int ChatHistoryMessageLimit { get; set; } = 120;
-    /// <summary>Stock system prompt when Online mode is on.</summary>
-    public const string DefaultSystemPromptOnline = """
+    /// <summary>Stock system prompt (web search is always on).</summary>
+    public const string DefaultSystemPrompt = "You are a helpful assistant on the user's Windows PC with live web search. Answer briefly and directly in plain text with normal capitalization, since the chat window shows Markdown symbols as clutter. Start list items with \"- \". Say if you're unsure.";
+
+    /// <summary>Previous structured Online-mode stock prompt, kept so saved copies migrate to the current wording.</summary>
+    public const string LegacyBrevitySystemPromptOnline = """
         You are a concise, accurate AI assistant running on the user's Windows PC with live web search.
 
         Formatting rules:
@@ -147,8 +150,8 @@ public sealed class AppSettings
         - If a single word or number answers, give just that.
         """;
 
-    /// <summary>Stock system prompt when Online mode is off (same wording, without the web-search phrase).</summary>
-    public const string DefaultSystemPromptOffline = """
+    /// <summary>Previous structured Offline-mode stock prompt, kept so saved copies migrate to the current wording.</summary>
+    public const string LegacyBrevitySystemPromptOffline = """
         You are a concise, accurate AI assistant running on the user's Windows PC.
 
         Formatting rules:
@@ -244,13 +247,11 @@ public sealed class AppSettings
     /// <summary>Previous Offline-mode stock prompt, kept so saved copies migrate to the current wording.</summary>
     public const string PreviousDefaultSystemPromptOffline = "Concise, accurate assistant on the user's PC. No internet; flag anything that may be outdated.";
 
-    public static string DefaultSystemPrompt(bool onlineMode) =>
-        onlineMode ? DefaultSystemPromptOnline : DefaultSystemPromptOffline;
-
     /// <summary>True when the system prompt is a stock default rather than user-customized.</summary>
     public bool SystemPromptIsDefault =>
-        string.Equals(SystemPrompt, DefaultSystemPromptOnline, StringComparison.Ordinal) ||
-        string.Equals(SystemPrompt, DefaultSystemPromptOffline, StringComparison.Ordinal) ||
+        string.Equals(SystemPrompt, DefaultSystemPrompt, StringComparison.Ordinal) ||
+        string.Equals(SystemPrompt, LegacyBrevitySystemPromptOnline, StringComparison.Ordinal) ||
+        string.Equals(SystemPrompt, LegacyBrevitySystemPromptOffline, StringComparison.Ordinal) ||
         string.Equals(SystemPrompt, PriorBriefSystemPromptOnline, StringComparison.Ordinal) ||
         string.Equals(SystemPrompt, PriorBriefSystemPromptOffline, StringComparison.Ordinal) ||
         string.Equals(SystemPrompt, LegacyDetailedSystemPromptOnline, StringComparison.Ordinal) ||
@@ -261,7 +262,7 @@ public sealed class AppSettings
         string.Equals(SystemPrompt, PreviousDefaultSystemPromptOnline, StringComparison.Ordinal) ||
         string.Equals(SystemPrompt, PreviousDefaultSystemPromptOffline, StringComparison.Ordinal);
 
-    public string SystemPrompt { get; set; } = DefaultSystemPromptOnline;
+    public string SystemPrompt { get; set; } = DefaultSystemPrompt;
 
     /// <summary>Auto-start the app when the current user logs in (HKCU Run key).</summary>
     public bool RunAtStartup { get; set; }
@@ -277,9 +278,6 @@ public sealed class AppSettings
 
     /// <summary>Keeps the main window above other application windows. Off by default.</summary>
     public bool AlwaysOnTop { get; set; }
-
-    /// <summary>Let the model call the web_search / web_fetch tools. On by default.</summary>
-    public bool OnlineMode { get; set; } = true;
 
     /// <summary>
     /// Serve the basic network chat on the LAN while the app is open

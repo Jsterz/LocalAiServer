@@ -487,7 +487,7 @@ public sealed class ChatController : INotifyPropertyChanged
             OnPropertyChanged(nameof(HasAgentDeadline));
 
             var stream = _chat.StreamWithToolsAsync(
-                target, history, currentSettings, ExecuteToolAsync, currentSettings.OnlineMode, cancellation.Token,
+                target, history, currentSettings, ExecuteToolAsync, cancellation.Token,
                 resourceContext: resourceContext, agentDeadline: _agentDeadline,
                 includePcTools: includePcTools, environmentContext: environmentContext,
                 contextTokens: EffectiveContextTokens(), planIncomplete: HasActionableTouchedPlan,
@@ -1773,14 +1773,12 @@ public sealed class ChatController : INotifyPropertyChanged
             {
                 case "web_search":
                 {
-                    if (!_settingsService.Settings.OnlineMode) return "Error: Online mode is off; web tools are unavailable.";
                     var query = GetStringArg(call.Arguments, "query");
                     _log($"[app] web_search: \"{query}\"");
                     return await WebTools.SearchAsync(query, cancellationToken);
                 }
                 case "web_fetch":
                 {
-                    if (!_settingsService.Settings.OnlineMode) return "Error: Online mode is off; web tools are unavailable.";
                     var url = GetStringArg(call.Arguments, "url");
                     _log($"[app] web_fetch: {url}");
                     return await WebTools.FetchAsync(url, cancellationToken);

@@ -11,7 +11,7 @@ using System.Threading.Tasks;
 namespace LocalAiServer.Services;
 
 /// <summary>
-/// Backs the model's web_search / web_fetch tools (used when Online mode is on).
+/// Backs the model's web_search / web_fetch tools (web search is always on).
 /// Search uses DuckDuckGo's HTML endpoint (no API key); fetch reads a page as plain text.
 /// Every request - the initial URL and each redirect hop - goes through
 /// <see cref="SendPublicAsync(Uri, HttpClient, Func{string, CancellationToken, Task{IPAddress[]}}, CancellationToken)"/>,

@@ -29,7 +29,7 @@ namespace LocalAiServer.Services;
 /// <c>HttpListener</c> cannot bind a LAN address without an admin-granted URLACL,
 /// while a socket listener needs no elevation.
 ///
-/// Network chat is plain chat plus web_search/web_fetch (Online mode), the Resources
+/// Network chat is plain chat plus web_search/web_fetch, the Resources
 /// tools, and - when Settings allows browser PC reads - the read-only PC tools
 /// (file/system reads and screenshots) via the desktop executor. Write/edit/delete/
 /// download/open/run/click tools are never offered or executed here. Each browser
@@ -530,7 +530,7 @@ public sealed class WebChatServer : IDisposable
             remote = settings.IsRemoteMode,
             provider = settings.IsRemoteMode ? target.ProviderName : "Local",
             model = string.IsNullOrWhiteSpace(target.Model) ? "local" : target.Model,
-            onlineMode = settings.OnlineMode,
+            onlineMode = true,
             port = Port,
             loopbackOnly = _loopbackOnly,
             clients = AppStatusService.WebSessionCount,

@@ -307,13 +307,12 @@ public sealed class SettingsService
         settings.RemoteModel = (settings.RemoteModel ?? "").Trim();
         settings.RemoteModelCache ??= new System.Collections.Generic.List<string>();
 
-        // Keep a stock system prompt in step with Online mode; a custom prompt is left alone.
+        // Keep a stock system prompt in step with the current default; a custom prompt is left alone.
         if (string.IsNullOrWhiteSpace(settings.SystemPrompt) || settings.SystemPromptIsDefault)
         {
-            var expectedPrompt = AppSettings.DefaultSystemPrompt(settings.OnlineMode);
-            if (!string.Equals(settings.SystemPrompt, expectedPrompt, StringComparison.Ordinal))
+            if (!string.Equals(settings.SystemPrompt, AppSettings.DefaultSystemPrompt, StringComparison.Ordinal))
             {
-                settings.SystemPrompt = expectedPrompt;
+                settings.SystemPrompt = AppSettings.DefaultSystemPrompt;
                 changed = true;
             }
         }

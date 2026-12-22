@@ -130,24 +130,37 @@ public sealed class SettingsServiceTests
     }
 
     [Fact]
-    public void DefaultSystemPrompts_UseNewWordingAndMigrateOldStockPrompts()
+    public void DefaultSystemPrompt_UsesNewWordingAndMigratesOldStockPrompts()
     {
-        Assert.Contains("Brevity rules:", AppSettings.DefaultSystemPromptOnline, StringComparison.Ordinal);
-        Assert.Contains("live web search", AppSettings.DefaultSystemPromptOnline, StringComparison.Ordinal);
-        Assert.Contains("Do NOT use em dashes or en dashes", AppSettings.DefaultSystemPromptOnline, StringComparison.Ordinal);
-        Assert.DoesNotContain("\u2014", AppSettings.DefaultSystemPromptOnline, StringComparison.Ordinal);
-        Assert.DoesNotContain("\u2013", AppSettings.DefaultSystemPromptOnline, StringComparison.Ordinal);
-        Assert.DoesNotContain("live web search", AppSettings.DefaultSystemPromptOffline, StringComparison.Ordinal);
-        Assert.Contains("Do NOT use em dashes or en dashes", AppSettings.DefaultSystemPromptOffline, StringComparison.Ordinal);
-        Assert.DoesNotContain("\u2014", AppSettings.DefaultSystemPromptOffline, StringComparison.Ordinal);
-        Assert.Contains("report only the outcome (pass/fail)", AppSettings.DefaultSystemPromptOffline, StringComparison.Ordinal);
+        Assert.Equal(
+            "You are a helpful assistant on the user's Windows PC with live web search. " +
+            "Answer briefly and directly in plain text with normal capitalization, since the chat window shows Markdown symbols as clutter. " +
+            "Start list items with \"- \". Say if you're unsure.",
+            AppSettings.DefaultSystemPrompt);
+        Assert.Equal(AppSettings.DefaultSystemPrompt, new AppSettings().SystemPrompt);
 
         var migrated = ValidSettings();
+        migrated.SystemPrompt = AppSettings.LegacyBrevitySystemPromptOnline;
+        Assert.True(migrated.SystemPromptIsDefault);
+        migrated.SystemPrompt = AppSettings.LegacyBrevitySystemPromptOffline;
+        Assert.True(migrated.SystemPromptIsDefault);
         migrated.SystemPrompt = AppSettings.PriorBriefSystemPromptOnline;
         Assert.True(migrated.SystemPromptIsDefault);
         migrated.SystemPrompt = AppSettings.PriorBriefSystemPromptOffline;
         Assert.True(migrated.SystemPromptIsDefault);
         migrated.SystemPrompt = AppSettings.LegacyDetailedSystemPromptOnline;
+        Assert.True(migrated.SystemPromptIsDefault);
+        migrated.SystemPrompt = AppSettings.LegacyDetailedSystemPromptOffline;
+        Assert.True(migrated.SystemPromptIsDefault);
+        migrated.SystemPrompt = AppSettings.PriorDefaultSystemPromptOnline;
+        Assert.True(migrated.SystemPromptIsDefault);
+        migrated.SystemPrompt = AppSettings.PriorDefaultSystemPromptOffline;
+        Assert.True(migrated.SystemPromptIsDefault);
+        migrated.SystemPrompt = AppSettings.LegacySystemPrompt;
+        Assert.True(migrated.SystemPromptIsDefault);
+        migrated.SystemPrompt = AppSettings.PreviousDefaultSystemPromptOnline;
+        Assert.True(migrated.SystemPromptIsDefault);
+        migrated.SystemPrompt = AppSettings.PreviousDefaultSystemPromptOffline;
         Assert.True(migrated.SystemPromptIsDefault);
 
         migrated.SystemPrompt = "My own custom prompt.";

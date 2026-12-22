@@ -517,9 +517,10 @@ public sealed class ResourceStore
 
         var builder = new StringBuilder();
         builder.AppendLine(
-            $"Reference material: the user's Resources folder on this PC has {documents.Count} file(s). " +
-            "The files are indexed, not loaded: check them before web/general knowledge. " +
-            "Use search_resources(\"keywords\") to find passages, then read_resource(path, offset) to read a file in chunks.");
+            $"Reference material: the user's Resources folder on this PC (including all subfolders) has {documents.Count} file(s). " +
+            "The files are indexed recursively, not loaded: always check them before web search or general knowledge. " +
+            "Use search_resources(\"keywords\") to find passages, then read_resource(path, offset) to read a file in chunks. " +
+            "If the folder has no answer, use web_search; if that also gives no clear answer, say you don't know.");
         var remaining = budgetChars - builder.Length;
 
         // Content scan: only when a filename looks relevant, and only a few candidates, one
