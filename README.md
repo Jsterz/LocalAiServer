@@ -15,19 +15,25 @@ and default folders live next to it.
 ### Local AI
 
 1. Install one engine and add a model:
-   - **Basalt** — NVIDIA Blackwell GPU, CUDA 13, Python 3.12 (Add to PATH).
+   - **Basalt** — NVIDIA Blackwell GPU, CUDA 13, and
+     [uv](https://docs.astral.sh/uv/getting-started/installation/) (current
+     releases ship a `pyproject.toml`; older ones need Python 3.12).
      Unzip [Basalt](https://github.com/jesdga95/basalt/releases) to `C:\Basalt`
-     or `C:\Development\AiModel`, then put a `.basalt` model in `AiModels`
+     or `C:\Development\AiModel`, then put a `.basalt` model in `Models`
      (e.g. [Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)).
    - **llama.cpp** — run `winget install ggml.llamacpp` (or unzip a release onto
-     PATH) and put a `.gguf` model in `AiModels`.
+     PATH) and put a `.gguf` model in `Models`.
    - **Ollama** — install [Ollama](https://ollama.com/download) and run
      `ollama pull llama3.1`.
-2. Press **Re-check** on the no-engine banner if needed, then pick the engine
-   and model in **AI** (☰ menu). Full steps are in ☰ menu → **About**.
+2. Or install Basalt, llama.cpp or Strata automatically from ☰ menu → **AI**
+   (**Provider** section; the target folder is **Engines**, set in
+   **Settings → General**). Press **Re-check** on the no-engine banner if
+   needed, then pick the engine and model in **AI** (☰ menu).
 3. Press **Start** (header or tray) to load the model, then chat. Basalt creates
-   its Python `.venv` on first Start (one-time, needs network). For Ollama,
-   Start adopts a running server; Stop leaves it running.
+   its Python `.venv` on first Start (one-time, needs network; `uv sync` for
+   current releases, or Python 3.12 + pip for older archives with
+   `requirements.txt`). For Ollama, Start adopts a running server; Stop leaves it
+   running.
 
 ### Remote API
 
@@ -102,16 +108,17 @@ and default folders live next to it.
 
 - **No engine found / chat disabled** — install an engine and press
   **Re-check** (no restart; it only re-detects), or switch **AI source** to
-  **Remote API**. Steps are in ☰ menu → **About**.
+  **Remote API**. Or install one from ☰ menu → **AI**.
 - **Another device cannot connect** — turn off loopback-only, use a chat port
   (default `8081`) different from the engine port (`8080` Basalt/llama.cpp,
   `11434` Ollama), and add the firewall rule above.
-- **Files** — `LocalAiServer.json`, `AiModels`, `Resources` and
+- **Files** — `LocalAiServer.json`, `Models`, `Engines`, `Resources` and
   `startup-error.log` (startup-crash details) are next to `LocalAiServer.exe`.
 - **Build (developers)** — requires the .NET 10 SDK. A Release build produces
   one compressed, self-contained single-file Windows x64 app at
   `bin\Release\LocalAiServer.exe` (intermediates in `bin\Release\_build`).
   **Clean warning:** Visual Studio **Clean Solution** or `dotnet clean` empties
-  the selected `bin\Debug` or `bin\Release` folder — deleting `AiModels`,
-  `Resources`, `LocalAiServer.json`, logs and every other file/subfolder — and
+  the selected `bin\Debug` or `bin\Release` folder — deleting `Models`,
+  `Engines`, `Resources`, `LocalAiServer.json`, logs and every other
+  file/subfolder — and
   leaves only the empty folder. Keep user data outside `bin` or back it up.

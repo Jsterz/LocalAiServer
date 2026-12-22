@@ -22,21 +22,34 @@ public partial class ConfirmDialog : Window
 {
     private ConfirmResult _result = ConfirmResult.Deny;
 
-    private ConfirmDialog(string title, string detail, bool showEverything)
+    private ConfirmDialog(
+        string title,
+        string detail,
+        bool showEverything,
+        string approveText,
+        string denyText)
     {
         InitializeComponent();
         TitleText.Text = title;
         DetailText.Text = detail;
+        ApproveButton.Content = approveText;
+        DenyButton.Content = denyText;
         EverythingButton.Visibility = showEverything ? Visibility.Visible : Visibility.Collapsed;
         SourceInitialized += (_, _) => WindowTheme.ApplyTitleBar(this);
     }
 
-    public static ConfirmResult Ask(Window owner, string title, string detail, bool showEverything = false)
+    public static ConfirmResult Ask(
+        Window owner,
+        string title,
+        string detail,
+        bool showEverything = false,
+        string approveText = "Approve (Enter)",
+        string denyText = "Deny (Esc)")
     {
         // Capture the window that owned focus before the modal dialog: closing the dialog
         // must not leave focus on this app's chat/owner window for the caller's next input.
         var foregroundBefore = WindowTools.ForegroundHandle();
-        var dialog = new ConfirmDialog(title, detail, showEverything) { Owner = owner };
+        var dialog = new ConfirmDialog(title, detail, showEverything, approveText, denyText) { Owner = owner };
         dialog.ShowDialog();
         if (foregroundBefore != IntPtr.Zero &&
             WindowTools.ForegroundHandle() != foregroundBefore &&

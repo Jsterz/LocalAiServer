@@ -19,14 +19,17 @@ public sealed class SettingsService
     public static string SettingsFile => Path.Combine(SettingsDirectory, "LocalAiServer.json");
 
     /// <summary>Default models folder name, next to the exe (the runtime directory).</summary>
-    public const string DefaultModelsFolderName = "AiModels";
+    public const string DefaultModelsFolderName = "Models";
+
+    /// <summary>Default engine-install folder name, next to the exe.</summary>
+    public const string DefaultEnginesFolderName = "Engines";
 
     /// <summary>Default reference-material folder name, next to the exe.</summary>
     public const string DefaultResourcesFolderName = "Resources";
 
     /// <summary>
     /// Resolves a stored/UI folder value against the runtime directory (the exe
-    /// folder): relative values like "AiModels" or "Resources" become absolute
+    /// folder): relative values like "Models" or "Resources" become absolute
     /// paths under <see cref="SettingsDirectory"/>, rooted values are kept as-is.
     /// </summary>
     public static string ResolveRuntimePath(string? path)
@@ -62,7 +65,7 @@ public sealed class SettingsService
 
     /// <summary>
     /// Form stored in the settings JSON: paths under the runtime directory are
-    /// stored relative ("AiModels", "Resources", …) so the settings file stays
+    /// stored relative ("Models", "Engines", "Resources", …) so the settings file stays
     /// portable when the app folder moves; custom paths elsewhere stay absolute.
     /// </summary>
     public static string ToStoredPath(string? path)
@@ -85,8 +88,8 @@ public sealed class SettingsService
     }
 
     /// <summary>
-    /// Form shown in the settings inputs: the runtime-relative name ("AiModels",
-    /// "Resources") for folders under the app folder, the full path otherwise.
+    /// Form shown in the settings inputs: the runtime-relative name ("Models",
+    /// "Engines", "Resources") for folders under the app folder, the full path otherwise.
     /// </summary>
     public static string DisplayPath(string? path) =>
         string.IsNullOrWhiteSpace(path) ? path ?? "" : ToStoredPath(ResolveRuntimePath(path));
@@ -118,6 +121,12 @@ public sealed class SettingsService
             changed = true;
         }
 
+        if (string.IsNullOrWhiteSpace(settings.EnginesFolder))
+        {
+            settings.EnginesFolder = DefaultEnginesFolderName;
+            changed = true;
+        }
+
         if (string.IsNullOrWhiteSpace(settings.ResourcesFolder))
         {
             settings.ResourcesFolder = DefaultResourcesFolderName;
@@ -125,12 +134,19 @@ public sealed class SettingsService
         }
 
         // Folder settings are stored relative to the runtime directory by default
-        // ("AiModels", "Resources") and resolved to absolute here so the whole app
+        // ("Models", "Engines", "Resources") and resolved to absolute here so the whole app
         // works with real paths; Save() writes the relative form back. An absolute
         // path under the app folder migrates to the relative form on this load.
         var modelsStored = settings.ModelsFolder.Trim();
         settings.ModelsFolder = ResolveFolderForLoad(settings.ModelsFolder, DefaultModelsFolderName);
         if (!string.Equals(ToStoredPath(settings.ModelsFolder), modelsStored, StringComparison.OrdinalIgnoreCase))
+        {
+            changed = true;
+        }
+
+        var enginesStored = settings.EnginesFolder.Trim();
+        settings.EnginesFolder = ResolveFolderForLoad(settings.EnginesFolder, DefaultEnginesFolderName);
+        if (!string.Equals(ToStoredPath(settings.EnginesFolder), enginesStored, StringComparison.OrdinalIgnoreCase))
         {
             changed = true;
         }
@@ -143,9 +159,9 @@ public sealed class SettingsService
         }
 
         // A models folder that doesn't exist on this machine (the engine/models
-        // were moved into the runtime AiModels folder, or the old folder was
+        // were moved into the runtime Models folder, or the old folder was
         // deleted) can't anchor detection, so fall back to the runtime default
-        // BEFORE detecting, otherwise a Basalt install that moved into AiModels
+        // BEFORE detecting, otherwise a Basalt install that moved into Models
         // together with its models would be missed until a manual Re-check.
         if (!Directory.Exists(settings.ModelsFolder))
         {
@@ -153,11 +169,24 @@ public sealed class SettingsService
             changed = true;
         }
 
+        // Keep a missing engine-install folder on the current default too, so
+        // engine detection below searches the default Engines folder.
+        if (!Directory.Exists(settings.EnginesFolder))
+        {
+            settings.EnginesFolder = ResolveRuntimePath(DefaultEnginesFolderName);
+            changed = true;
+        }
+
         // Discover installed engines once (PATH / models folder / common locations);
         // there is no executable picker in the UI. The persisted choice wins when installed.
-        var pathsBefore = (settings.BasaltExePath, settings.LlamaExePath, settings.OllamaExePath);
+        var pathsBefore = (settings.BasaltExePath, settings.LlamaExePath, settings.OllamaExePath, settings.StrataExePath);
         var detected = EngineCatalog.Detect(settings);
-        if (pathsBefore != (settings.BasaltExePath, settings.LlamaExePath, settings.OllamaExePath))
+        var strataPath = StrataLocator.FindStrata(settings.EnginesFolder, settings.StrataExePath);
+        if (!string.IsNullOrWhiteSpace(strataPath))
+        {
+            settings.StrataExePath = strataPath;
+        }
+        if (pathsBefore != (settings.BasaltExePath, settings.LlamaExePath, settings.OllamaExePath, settings.StrataExePath))
         {
             changed = true;
         }
@@ -196,10 +225,21 @@ public sealed class SettingsService
             settings.OllamaExePath = "";
             changed = true;
         }
+        if (!string.IsNullOrWhiteSpace(settings.StrataExePath) && !File.Exists(settings.StrataExePath))
+        {
+            settings.StrataExePath = "";
+            changed = true;
+        }
 
         if (!Directory.Exists(settings.ModelsFolder))
         {
             settings.ModelsFolder = ResolveRuntimePath(DefaultModelsFolderName);
+            changed = true;
+        }
+
+        if (!Directory.Exists(settings.EnginesFolder))
+        {
+            settings.EnginesFolder = ResolveRuntimePath(DefaultEnginesFolderName);
             changed = true;
         }
 
@@ -226,7 +266,7 @@ public sealed class SettingsService
         }
 
         // Settings-reset recovery: when the settings JSON is lost (Clean deletes it),
-        // ModelsFolder falls back to the empty default AiModels next to the exe and the
+        // ModelsFolder falls back to the empty default Models next to the exe and the
         // model picker comes up empty even though the .basalt model sits next to the
         // Basalt install (e.g. C:\Development\AiModel). Adopt that folder in that
         // case only, an explicitly configured, non-empty models folder is never moved.
@@ -319,7 +359,7 @@ public sealed class SettingsService
 
         changed |= NormalizeNumericSettings(settings);
 
-        // The default runtime folders (AiModels, Resources) are deliberately NOT
+        // The default runtime folders (Models, Engines, Resources) are deliberately NOT
         // created on startup: a missing folder just shows as an empty picker
         // (RefreshModels / ReloadAsync already handle that), and the models
         // folder can be created on demand via its "Open folder" button.
@@ -337,14 +377,16 @@ public sealed class SettingsService
     public void Save()
     {
         // Folder settings are kept absolute in memory but stored relative to the
-        // runtime directory when they live under it ("AiModels", "Resources"),
+        // runtime directory when they live under it ("Models", "Engines", "Resources"),
         // so the settings file follows the app folder between PCs/locations.
         var modelsFolder = Settings.ModelsFolder;
+        var enginesFolder = Settings.EnginesFolder;
         var resourcesFolder = Settings.ResourcesFolder;
         try
         {
             Directory.CreateDirectory(SettingsDirectory);
             Settings.ModelsFolder = ToStoredPath(modelsFolder);
+            Settings.EnginesFolder = ToStoredPath(enginesFolder);
             Settings.ResourcesFolder = ToStoredPath(resourcesFolder);
             var json = JsonSerializer.Serialize(Settings, JsonOptions);
             var temp = SettingsFile + ".tmp";
@@ -358,6 +400,7 @@ public sealed class SettingsService
         finally
         {
             Settings.ModelsFolder = modelsFolder;
+            Settings.EnginesFolder = enginesFolder;
             Settings.ResourcesFolder = resourcesFolder;
         }
     }

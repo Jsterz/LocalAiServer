@@ -711,15 +711,19 @@ public static partial class PcTools
             }
             if (loadState == BrowserPageInfo.BrowserLoadState.Loading)
             {
-                parts.Add("The browser tab STILL reports loading; do not click or press yet - call wait again (or take a fresh screenshot) and only act after loading finished.");
+                parts.Add("The browser tab STILL reports loading. Choose DO-NOTHING: call wait again with 1-2 seconds (it extends by another second) and do not click, type or press yet; only act after it reports loading finished and the screen is settled.");
             }
             else if (loadState == BrowserPageInfo.BrowserLoadState.Loaded)
             {
-                parts.Add("The browser reports loading finished.");
+                parts.Add("The browser reports loading finished. If the click/input/app/command response is still pending, choose DO-NOTHING and call wait with 1 second again; once the effect/response has arrived, CHECK THE TASK RESULT from this screenshot: if the latest step succeeded, mark it done with update_plan and move to the next step; if it failed or is unverified, try a different approach. If the screen is still moving, call wait again with 1 second (do nothing) instead of acting.");
             }
             else if (sawChange == true && !poll.SettledEarly)
             {
-                parts.Add("The screen was still changing during the wait; verify from the screenshot before acting.");
+                parts.Add("The screen was still changing during the wait. Choose DO-NOTHING: call wait again with 1 second (extend another second) instead of clicking/pressing; only act once the screen is settled and the result is verified.");
+            }
+            else
+            {
+                parts.Add("If you are waiting for a click/mouse input/app/command response that has not arrived yet, choose DO-NOTHING and call wait again with 1 second; once it has arrived, CHECK THE TASK RESULT from the screenshot (success -> mark the step done and move on; failed/unverified -> try a different approach).");
             }
             head = string.Join(" ", parts);
         }
@@ -746,7 +750,7 @@ public static partial class PcTools
 
         var tail = captureError.Length == 0
             ? $" A screenshot of the screen now is attached (view_id=\"{viewId}\"; pass it with mouse_move/click_at/scroll_at aimed from this image): " +
-              "check it to see whether loading finished (take a separate screenshot only if you need a different monitor or a closer look)."
+              "DO-NOTHING is valid after any action while its response/effect is still pending - call wait again with 1 second; once it has arrived, CHECK THE TASK RESULT - success means mark the step done and move to the next step, failure/unverified means try a different approach, still loading means keep waiting instead of clicking (take a separate screenshot only if you need a different monitor or a closer look)."
             : $" (Screenshot capture failed: {captureError})";
         return new ToolResult(
             head + tail, image, ScreenChanged: sawChange, Settled: settledEarlyAny, ViewId: viewId);
@@ -780,7 +784,7 @@ public static partial class PcTools
             {
                 var elapsed = stopwatch.Elapsed.TotalSeconds.ToString("0.#");
                 return $"Not sent: the task tab STILL reports loading after {elapsed}s of about-1-second checks, so clicking or pressing now could mis-click on a moving page. " +
-                       "The action was not performed. Call wait (it checks about once per second and extends while the page is still loading), verify the fresh screenshot below, then aim again with its new view_id.";
+                       "The action was not performed. Choose DO-NOTHING: call wait (1-2 seconds; it checks about once per second and extends while the page is still loading), verify the fresh screenshot below, then aim again with its new view_id.";
             }
             await Task.Delay(LoadPollInterval, cancellationToken);
         }
@@ -1155,7 +1159,7 @@ public static partial class PcTools
         var seconds = $"{elapsed.TotalSeconds:0.#}";
         var loading = loadState == BrowserPageInfo.BrowserLoadState.Loading;
         var loadSuffix = loading
-            ? " The browser tab STILL reports loading; do not click or press yet - call wait (it checks about once per second and extends while loading) and verify from a fresh screenshot before acting."
+            ? " The browser tab STILL reports loading: choose DO-NOTHING - call wait (1-2 seconds; it checks about once per second and extends by another second while loading), do not click or press yet, and verify from a fresh screenshot before acting."
             : loadingExtensions > 0
                 ? $" The poll checked about once per second and extended by {loadingExtensions} second(s) while the browser still reported loading."
                 : "";
@@ -1184,7 +1188,7 @@ public static partial class PcTools
         }
         else if (sawChange == true)
         {
-            core = $" (the screen was still changing after {seconds}s, so it may still be loading or playing; verify from the screenshot).";
+            core = $" (the screen was still changing after {seconds}s, so it may still be loading or playing; choose DO-NOTHING - call wait with 1 second instead of clicking/pressing until it settles, or check the task result from the screenshot).";
         }
         else
         {

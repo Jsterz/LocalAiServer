@@ -439,6 +439,42 @@ public sealed class EngineServerManagerTests
     }
 
     // ---------------------------------------------------------------------
+    // Basalt Python environment: uv projects (current archives) and legacy
+    // requirements.txt archives are both supported
+    // ---------------------------------------------------------------------
+
+    [Fact]
+    public void DetectBasaltPythonSetup_PrefersUvProjectThenLegacyRequirements()
+    {
+        using var temp = new TestDirectory();
+        Assert.Equal(
+            EngineServerManager.BasaltPythonSetupKind.None,
+            EngineServerManager.DetectBasaltPythonSetup(temp.Path));
+
+        File.WriteAllText(Path.Combine(temp.Path, "requirements.txt"), "numpy\n");
+        Assert.Equal(
+            EngineServerManager.BasaltPythonSetupKind.Requirements,
+            EngineServerManager.DetectBasaltPythonSetup(temp.Path));
+
+        File.WriteAllText(Path.Combine(temp.Path, "pyproject.toml"), "[project]\n");
+        File.WriteAllText(Path.Combine(temp.Path, "uv.lock"), "");
+        Assert.Equal(
+            EngineServerManager.BasaltPythonSetupKind.UvProject,
+            EngineServerManager.DetectBasaltPythonSetup(temp.Path));
+    }
+
+    [Fact]
+    public void Source_BasaltPythonSetupHandlesUvProjects()
+    {
+        Assert.Contains("SyncBasaltPythonWithUvAsync", Source);
+        Assert.Contains("FindUvExecutable", Source);
+        Assert.Contains("DetectBasaltPythonSetup", Source);
+        Assert.Contains("pyproject.toml", Source);
+        Assert.Contains("uv.lock", Source);
+        Assert.Contains("--locked", Source);
+    }
+
+    // ---------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------
 

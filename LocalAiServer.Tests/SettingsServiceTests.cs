@@ -265,6 +265,28 @@ public sealed class SettingsServiceTests
     }
 
     [Fact]
+    public void EnginesFolder_Default_IsEnginesNextToRuntime()
+    {
+        Assert.Equal("Engines", SettingsService.DefaultEnginesFolderName);
+
+        var expected = SettingsService.ResolveRuntimePath(SettingsService.DefaultEnginesFolderName);
+        Assert.Equal(expected, SettingsService.ResolveFolderForLoad(null, SettingsService.DefaultEnginesFolderName));
+        Assert.Equal("Engines", SettingsService.ToStoredPath(expected));
+        Assert.Equal("Engines", SettingsService.DisplayPath(expected));
+    }
+
+    [Fact]
+    public void ModelsFolder_Default_IsModelsNextToRuntime()
+    {
+        Assert.Equal("Models", SettingsService.DefaultModelsFolderName);
+
+        var expected = SettingsService.ResolveRuntimePath(SettingsService.DefaultModelsFolderName);
+        Assert.Equal(expected, SettingsService.ResolveFolderForLoad(null, SettingsService.DefaultModelsFolderName));
+        Assert.Equal("Models", SettingsService.ToStoredPath(expected));
+        Assert.Equal("Models", SettingsService.DisplayPath(expected));
+    }
+
+    [Fact]
     public void ResolveFolderForLoad_ValidInput_UsesResolveRuntimePath()
     {
         Assert.Equal(

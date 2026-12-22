@@ -105,4 +105,31 @@ public sealed class EngineCatalogTests
     {
         Assert.Equal(expected, EngineCatalog.EstimateKvBytes(context, kv));
     }
+
+    [Fact]
+    public void SelectableEngines_OnlyOffersInstalledEnginesInStableOrder()
+    {
+        var choices = EngineCatalog.SelectableEngines(
+            new[] { EngineKind.Ollama, EngineKind.Basalt, EngineKind.Ollama });
+
+        Assert.Equal(new[] { EngineKind.Basalt, EngineKind.Ollama }, choices);
+    }
+
+    [Fact]
+    public void SelectableEngines_NoInstalledEngines_ReturnsEmpty()
+    {
+        Assert.Empty(EngineCatalog.SelectableEngines(Array.Empty<EngineKind>()));
+    }
+
+    [Fact]
+    public void ResolveSelection_KeepsInstalledChoiceOrFallsBackToFirstInstalled()
+    {
+        var choices = new[] { EngineKind.Basalt, EngineKind.LlamaCpp };
+
+        Assert.Equal(EngineKind.LlamaCpp,
+            EngineCatalog.ResolveSelection(EngineKind.LlamaCpp, choices));
+        Assert.Equal(EngineKind.Basalt,
+            EngineCatalog.ResolveSelection(EngineKind.Ollama, choices));
+        Assert.Null(EngineCatalog.ResolveSelection(EngineKind.Basalt, Array.Empty<EngineKind>()));
+    }
 }

@@ -77,7 +77,7 @@ public partial class ChatView : UserControl
     /// <summary>
     /// True when no local AI engine (Basalt / llama.cpp / Ollama) is installed on
     /// this PC. The composer and the header Export/Clear buttons stay disabled and
-    /// the centered notice tells the user to install an engine (see About).
+    /// the centered notice tells the user to install an engine (AI panel).
     /// </summary>
     public bool NoEngineInstalled
     {
@@ -98,7 +98,7 @@ public partial class ChatView : UserControl
         {
             var text =
                 "No local AI engine installed.\n" +
-                "Install Basalt, llama.cpp or Ollama, then press Re-check in the main window: full steps are in About (☰ menu).";
+                "Install one from the AI panel (☰ menu), then press Re-check in the main window.";
             ServerStoppedHint.Text = text;
             EmptyHint.Text = text;
             return;

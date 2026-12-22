@@ -73,7 +73,7 @@ public static class EngineCatalog
         ModelExtension = "basalt",
         DefaultPort = 8080,
         FindExecutable = settings =>
-            ValidPath(settings.BasaltExePath) ?? BasaltLocator.FindBasalt(settings.ModelsFolder, settings.LastModelPath),
+            ValidPath(settings.BasaltExePath) ?? BasaltLocator.FindBasalt(settings.ModelsFolder, settings.LastModelPath, settings.EnginesFolder),
         BuildStartInfo = (exePath, settings, modelPath) =>
         {
             var exeDir = Path.GetDirectoryName(exePath) ?? "";
@@ -139,7 +139,7 @@ public static class EngineCatalog
         ModelExtension = "gguf",
         DefaultPort = 8080,
         FindExecutable = settings =>
-            ValidPath(settings.LlamaExePath) ?? LlamaLocator.FindLlamaServer(),
+            ValidPath(settings.LlamaExePath) ?? LlamaLocator.FindLlamaServer(settings.EnginesFolder),
         BuildStartInfo = (exePath, settings, modelPath) =>
         {
             var exeDir = Path.GetDirectoryName(exePath) ?? "";
@@ -250,6 +250,33 @@ public static class EngineCatalog
         Consider(EngineKind.Ollama, settings.OllamaExePath, p => settings.OllamaExePath = p);
 
         return found;
+    }
+
+    /// <summary>
+    /// Engines that can actually be picked in the AI engine dropdown for this PC:
+    /// only detected (installed/present) engines, in stable display order. Missing
+    /// engines are not offered as stale "(not found)" choices.
+    /// </summary>
+    internal static IReadOnlyList<EngineKind> SelectableEngines(IEnumerable<EngineKind> detected)
+    {
+        var available = new HashSet<EngineKind>(detected);
+        var choices = new List<EngineKind>();
+        foreach (var kind in new[] { EngineKind.Basalt, EngineKind.LlamaCpp, EngineKind.Ollama })
+        {
+            if (available.Contains(kind)) choices.Add(kind);
+        }
+        return choices;
+    }
+
+    /// <summary>
+    /// Which engine the dropdown should select from <paramref name="choices"/>:
+    /// the current choice when it is still available, otherwise the first available
+    /// engine, or null when none are installed.
+    /// </summary>
+    internal static EngineKind? ResolveSelection(EngineKind current, IReadOnlyList<EngineKind> choices)
+    {
+        if (choices.Count == 0) return null;
+        return choices.Contains(current) ? current : choices[0];
     }
 
     /// <summary>
@@ -562,7 +589,7 @@ public static class LlamaLocator
 {
     private const string ExeName = "llama-server.exe";
 
-    public static string? FindLlamaServer()
+    public static string? FindLlamaServer(string? enginesFolder = null)
     {
         // 1. PATH
         var pathVariable = Environment.GetEnvironmentVariable("PATH") ?? "";
@@ -604,7 +631,22 @@ public static class LlamaLocator
             // Ignore access errors.
         }
 
-        // 3. Common manual install locations
+        // 3. The app's engine-install folder (Settings -> General -> Engines)
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(enginesFolder) && Directory.Exists(enginesFolder))
+            {
+                var installed = Directory.EnumerateFiles(enginesFolder, ExeName, SearchOption.AllDirectories)
+                    .FirstOrDefault();
+                if (installed is not null) return installed;
+            }
+        }
+        catch
+        {
+            // Ignore access errors and keep checking the common locations.
+        }
+
+        // 4. Common manual install locations
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string[] common =
         [

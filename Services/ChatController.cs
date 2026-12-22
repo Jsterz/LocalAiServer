@@ -270,9 +270,6 @@ public sealed class ChatController : INotifyPropertyChanged
         }
     }
 
-    /// <summary>Keep the active chat window on top/visible while a task runs (Settings → General). Read live.</summary>
-    public bool KeepWindowOnTopDuringTask => _settingsService.Settings.KeepWindowOnTopDuringTask;
-
     /// <summary>Run agent actions without Allow/Deny confirmations (Settings → General). Read live; off by default.</summary>
     public bool BypassToolConfirmations => _settingsService.Settings.BypassToolConfirmations;
 
@@ -284,7 +281,6 @@ public sealed class ChatController : INotifyPropertyChanged
         OnPropertyChanged(nameof(ServerState));
         OnPropertyChanged(nameof(IsServerStarting));
         OnPropertyChanged(nameof(SpeakReplies));
-        OnPropertyChanged(nameof(KeepWindowOnTopDuringTask));
         OnPropertyChanged(nameof(BypassToolConfirmations));
     }
 
@@ -434,7 +430,7 @@ public sealed class ChatController : INotifyPropertyChanged
 
             var currentSettings = _settingsService.Settings;
 
-            // Reference material first: make sure the Resources folder is preloaded, then
+            // Reference material first: make sure the Resources index is up to date, then
             // inject the excerpts most relevant to this conversation into the system prompt.
             await _resources.EnsureLoadedAsync(currentSettings.ResourcesFolder, _log);
             var resourceQuery = string.Join("\n", Messages
@@ -1812,6 +1808,14 @@ public sealed class ChatController : INotifyPropertyChanged
                     _log($"[app] list_bookmarks: \"{query}\" limit={limit:0}");
                     return PcTools.ListBookmarks(query, (int)Math.Clamp(limit <= 0 ? 100 : limit, 1, 300));
                 }
+                case "list_history":
+                {
+                    var query = GetStringArg(call.Arguments, "query");
+                    var limit = GetNumberArg(call.Arguments, "limit", 30);
+                    var mediaOnly = GetBoolArg(call.Arguments, "media_only");
+                    _log($"[app] list_history: \"{query}\" media_only={mediaOnly} limit={limit:0}");
+                    return PcTools.ListHistory(query, (int)Math.Clamp(limit <= 0 ? 30 : limit, 1, 300), mediaOnly);
+                }
                 case "write_text_file":
                 {
                     var path = GetStringArg(call.Arguments, "path");
@@ -1893,6 +1897,12 @@ public sealed class ChatController : INotifyPropertyChanged
                     var url = GetStringArg(call.Arguments, "url");
                     var browser = GetStringArg(call.Arguments, "browser");
                     var newWindow = GetBoolArg(call.Arguments, "new_window");
+                    var guessedSearchConflict = PcTools.GuessedSearchUrlConflict(url);
+                    if (guessedSearchConflict is not null)
+                    {
+                        _log($"[app] open_url refused: guessed search/filter URL {url}");
+                        return WithStatus("open_url", guessedSearchConflict, "open_url: refused - guessed search/filter URL");
+                    }
                     var detail = url +
                                  (newWindow ? "\n(in a new browser window)" : "") +
                                  (!string.IsNullOrWhiteSpace(browser) ? $"\nBrowser: {browser}" : "");
@@ -2269,7 +2279,7 @@ public sealed class ChatController : INotifyPropertyChanged
                         _log("[app] type_text refused: browser layout shortcut");
                         return WithStatus("type_text",
                             "Refused: do not change the browser's layout (bookmarks/history sidebar or bookmarks toolbar). " +
-                            "Call list_bookmarks to read the bookmarks; the user's browser layout must stay as it was.");
+                            "Call list_bookmarks to read the bookmarks or list_history to read history; the user's browser layout must stay as it was.");
                     }
                     // Never type into the user's browser tab (Ctrl+T to create the task tab
                     // is the one allowed shortcut).
@@ -2285,6 +2295,21 @@ public sealed class ChatController : INotifyPropertyChanged
                         return WithStatus("type_text",
                             "Refused: the task already has its own browser tab. Reuse it (open_url) or activate its window instead of opening another tab.");
                     }
+                    if (shortcutText && IsAddressBarFocusKey(text) && PcTools.HasLiveTaskTab())
+                    {
+                        _log("[app] type_text refused: address-bar shortcut during browser task");
+                        return WithStatus("type_text",
+                            "Refused: never use the browser address bar for searches or navigation. Use the site's visible search bar (type_text target=\"page_field\") or open_url with a known URL.");
+                    }
+                    if (!shortcutText && typingTarget == BrowserTypingTarget.PageField)
+                    {
+                        var repeatedSearch = PcTools.TaskSiteSearchConflict(text);
+                        if (repeatedSearch is not null)
+                        {
+                            _log("[app] type_text refused: repeated site search");
+                            return WithStatus("type_text", repeatedSearch, "type_text: refused - search already ran on this site");
+                        }
+                    }
                     // Typing a URL into a site search box (or a site query into the browser
                     // address bar) cannot work: check what actually has focus first.
                     if (!shortcutText)
@@ -2299,7 +2324,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     // A bare Ctrl+L focuses the address bar and barely changes the screen: label
                     // it as a focused address bar instead of a failed/no-change navigation.
                     var typeStatusOverride = IsAddressBarFocusKey(text)
-                        ? "… type_text: address bar focused — use type_text target=\"address_bar\" for a deliberate web search/URL, then press Enter once (or use open_url)"
+                        ? "… type_text: address bar focused — never search via the address bar; use the site's visible search bar or open_url"
                         : null;
                     var typeDetail = shortcutText
                         ? $"Press: {text.Trim()} (keyboard shortcut - sent as a key press, not typed as text)"
@@ -2357,6 +2382,19 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
                     await PcTools.NoteTaskTabAddressAsync(
                         WindowTools.ForegroundHandle(), cancellationToken);
+                    if (!shortcutText && typingTarget == BrowserTypingTarget.PageField &&
+                        !typeResult.Text.StartsWith("Error", StringComparison.Ordinal) &&
+                        typeResult.InputApplied == true)
+                    {
+                        if (submit && typeResult.SubmitAttempted == true && typeResult.SubmitBlocked != true)
+                        {
+                            PcTools.NoteTaskSiteSearch(text);
+                        }
+                        else
+                        {
+                            PcTools.NotePageFieldTyped(text);
+                        }
+                    }
                     RememberScreenshotRegion(typeRegion, typeResult);
                     LogActionOutcome(call, typeResult);
                     return WithStatusAndPageHistory("type_text", typeResult, typeStatusOverride);
@@ -2372,6 +2410,14 @@ public sealed class ChatController : INotifyPropertyChanged
                         "browser_forward" => "alt+right",
                         _ => GetStringArg(call.Arguments, "keys")
                     };
+                    var keyCombo = keys.Replace(" ", "").Replace("control", "ctrl", StringComparison.OrdinalIgnoreCase)
+                        .ToLowerInvariant();
+                    if (keyCombo == "ctrl+l")
+                    {
+                        _log("[app] key_press refused: address bar shortcut (never use address bar for searches)");
+                        return WithStatus(call.Name,
+                            "Refused: never use the browser address bar to search or navigate (Ctrl+L is refused). Use the site's VISIBLE search bar with type_text target=\"page_field\" (click it first), mouse_move to hover items for extra info, click an item then browser_back to work the list, and open_url for a known URL; when this site has no more items, move to the NEXT bookmarked site.");
+                    }
                     // A follow-up like "close the tab" starts a fresh request, so no
                     // current task tab exists even though the assistant opened one in the
                     // previous task. Close ONLY that remembered exact tab by identity;
@@ -2411,7 +2457,7 @@ public sealed class ChatController : INotifyPropertyChanged
                         _log($"[app] {call.Name} refused: browser layout shortcut");
                         return WithStatus(call.Name,
                             "Refused: do not change the browser's layout (bookmarks/history sidebar or bookmarks toolbar). " +
-                            "Call list_bookmarks to read the bookmarks; the user's browser layout must stay as it was.");
+                            "Call list_bookmarks to read the bookmarks or list_history to read history; the user's browser layout must stay as it was.");
                     }
                     var keyConflict = PcTools.InputTargetConflict(WindowTools.ForegroundHandle());
                     if (keyConflict is not null && !PcTools.IsTabCreateShortcut(keys))
@@ -2480,18 +2526,24 @@ public sealed class ChatController : INotifyPropertyChanged
                         PcTools.NoteLayoutToggle(keys, keyForeground);
                     }
                     var keyIsHistoryNavigation = isHistoryTool ||
-                        keys.Replace(" ", "").ToLowerInvariant() is "alt+left" or "alt+right";
+                        keyCombo is "alt+left" or "alt+right";
                     await PcTools.NoteTaskTabAddressAsync(
                         WindowTools.ForegroundHandle(), cancellationToken,
                         // Going back/forward returns to the list page; updating the task URI
                         // must not count the list itself as a newly tried candidate.
                         recordPageAttempt: !keyIsHistoryNavigation);
+                    if (keyCombo is "enter" or "return" &&
+                        !keyResult.Text.StartsWith("Error", StringComparison.Ordinal) &&
+                        keyResult.SubmitBlocked != true && keyResult.InputApplied == true)
+                    {
+                        PcTools.NotePendingPageFieldSubmitted();
+                    }
                     RememberScreenshotRegion(keyRegion, keyResult);
                     LogActionOutcome(call, keyResult);
                     var popupNote = WindowTools.NewWindowNote(windowsBefore);
                     // A bare Ctrl+L focus barely changes the screen; say what it was.
                     var keyStatusOverride = IsAddressBarFocusKey(keys)
-                        ? "… key_press: address bar focused — use type_text target=\"address_bar\" for a deliberate web search/URL, then press Enter once (or use open_url)"
+                        ? "… key_press: address bar focused — use use the site's visible search bar; never search via the address bar"
                         : null;
                     return WithStatusAndPageHistory(call.Name,
                         popupNote.Length == 0 ? keyResult : keyResult with { Text = keyResult.Text + popupNote },

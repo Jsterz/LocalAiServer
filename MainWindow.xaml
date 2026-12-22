@@ -141,7 +141,7 @@
                                FontSize="13"
                                FontWeight="SemiBold"
                                Foreground="{DynamicResource DangerBrush}" />
-                    <TextBlock Text="Local AI Server needs a local AI engine installed on this PC (Basalt, llama.cpp or Ollama). Install one, then press Re-check: the steps are in About (☰ menu)."
+                    <TextBlock Text="Local AI Server needs a local AI engine installed on this PC. Install one from the AI panel (☰ menu) or on this PC, then press Re-check."
                                FontSize="11.5"
                                Foreground="{DynamicResource MutedBrush}"
                                TextWrapping="Wrap"
@@ -151,11 +151,11 @@
                             Orientation="Horizontal"
                             VerticalAlignment="Center"
                             Margin="16,0,0,0">
-                    <Button Content="How to install"
+                    <Button Content="Install engine"
                             Style="{StaticResource AccentButton}"
                             Click="OpenInstallGuide_Click" />
                     <Button Content="Re-check"
-                            ToolTip="Look again for Basalt, llama.cpp or Ollama on this PC"
+                            ToolTip="Look again for an installed AI engine on this PC"
                             Style="{StaticResource BaseButton}"
                             Margin="8,0,0,0"
                             Click="RecheckEngines_Click" />
@@ -367,21 +367,41 @@
                             <StackPanel>
                                 <TextBlock Text="GENERAL" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
-                                <CheckBox x:Name="BypassConfirmationsCheck"
-                                          Margin="0,0,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Run task actions without asking for permission (not recommended)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
+                                <TextBlock Text="AI engine folder" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="EnginesFolderBox"
+                                             LostFocus="EnginesFolderBox_LostFocus"
+                                             ToolTip="Where engines installed from the AI panel are placed. Relative to the app folder, default: Engines next to the exe. Enter a full path for a folder elsewhere." />
+                                    <Button x:Name="EnginesBrowseBtn" MinWidth="96"
+                                            Grid.Column="1"
+                                            Content="Browse"
+                                            Style="{StaticResource BaseButton}"
+                                            Margin="8,0,0,0"
+                                            Click="BrowseEnginesFolder_Click" />
+                                </Grid>
 
-                                <CheckBox x:Name="KeepOnTopDuringTaskCheck"
-                                          Margin="0,12,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Keep the chat window on top while a task is running (watch progress live)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
+                                <TextBlock Text="AI model folder" Style="{StaticResource FieldLabel}" Margin="2,12,0,5" />
+                                <Grid x:Name="ModelsFolderGrid">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="ModelsFolderBox"
+                                             LostFocus="ModelsFolderBox_LostFocus"
+                                             ToolTip="Relative to the app folder, default: Models next to the exe. Enter a full path for a folder elsewhere." />
+                                    <Button x:Name="ModelsBrowseBtn" MinWidth="96"
+                                            Grid.Column="1"
+                                            Content="Browse"
+                                            Style="{StaticResource BaseButton}"
+                                            Margin="8,0,0,0"
+                                            Click="BrowseModelsFolder_Click" />
+                                </Grid>
 
-                                <TextBlock Text="Resources folder" Style="{StaticResource FieldLabel}" Margin="2,12,0,5" />
+                                <TextBlock Text="Resource folder" Style="{StaticResource FieldLabel}" Margin="2,12,0,5" />
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -397,6 +417,13 @@
                                             Margin="8,0,0,0"
                                             Click="BrowseResourcesFolder_Click" />
                                 </Grid>
+
+                                <CheckBox x:Name="BypassConfirmationsCheck"
+                                          Margin="0,14,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Run task actions without asking for permission (not recommended)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
 
                                 <Grid>
                                     <Grid.ColumnDefinitions>
@@ -545,6 +572,94 @@
                             <StackPanel>
                                 <TextBlock Text="PROVIDER" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
 
+                                <StackPanel x:Name="EngineInstallCard">
+                                    <TextBlock Text="LOCAL ENGINES" Style="{StaticResource SectionLabel}" Margin="0,6,0,0" />
+                                    <TextBlock Text="Install an engine into the AI engine folder set in Settings → General. The app downloads the official release and installs it there."
+                                               FontSize="11.5"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               TextWrapping="Wrap"
+                                               Margin="0,2,0,10" />
+
+                                    <Grid Margin="0,0,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="Basalt" FontSize="13" FontWeight="SemiBold" />
+                                            <TextBlock Text="Blackwell GPU + CUDA 13"
+                                                       FontSize="10.5"
+                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       Margin="0,1,0,0" />
+                                        </StackPanel>
+                                        <Button x:Name="InstallBasaltButton"
+                                                Grid.Column="1"
+                                                Tag="Basalt"
+                                                Content="Install"
+                                                MinWidth="92"
+                                                Style="{StaticResource AccentButton}"
+                                                VerticalAlignment="Center"
+                                                Click="EngineAction_Click" />
+                                    </Grid>
+
+                                    <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,0,0,10" />
+
+                                    <Grid Margin="0,0,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="Llama.cpp" FontSize="13" FontWeight="SemiBold" />
+                                            <TextBlock Text="Vulkan / CPU"
+                                                       FontSize="10.5"
+                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       Margin="0,1,0,0" />
+                                        </StackPanel>
+                                        <Button x:Name="InstallLlamaCppButton"
+                                                Grid.Column="1"
+                                                Tag="LlamaCpp"
+                                                Content="Install"
+                                                MinWidth="92"
+                                                Style="{StaticResource AccentButton}"
+                                                VerticalAlignment="Center"
+                                                Click="EngineAction_Click" />
+                                    </Grid>
+
+                                    <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,0,0,10" />
+
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="Strata" FontSize="13" FontWeight="SemiBold" />
+                                            <TextBlock Text="NVIDIA / AMD"
+                                                       FontSize="10.5"
+                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       Margin="0,1,0,0" />
+                                        </StackPanel>
+                                        <Button x:Name="InstallStrataButton"
+                                                Grid.Column="1"
+                                                Tag="Strata"
+                                                Content="Install"
+                                                MinWidth="92"
+                                                Style="{StaticResource AccentButton}"
+                                                VerticalAlignment="Center"
+                                                Click="EngineAction_Click" />
+                                    </Grid>
+
+                                    <TextBlock x:Name="EngineInstallStatusText"
+                                               FontSize="11.5"
+                                               Foreground="{DynamicResource MutedBrush}"
+                                               TextWrapping="Wrap"
+                                               Margin="0,12,0,0"
+                                               Visibility="Collapsed" />
+                                </StackPanel>
+
+                                <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,14,0,12" />
+
                                 <TextBlock Text="AI source" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
                                 <ComboBox x:Name="AiSourceCombo"
                                           SelectionChanged="AiSourceCombo_SelectionChanged" />
@@ -607,7 +722,7 @@
                                     </Grid.ColumnDefinitions>
                                     <ComboBox x:Name="EngineCombo"
                                               SelectionChanged="EngineCombo_SelectionChanged"
-                                              ToolTip="The AI engine is auto-detected on startup." />
+                                              ToolTip="Installed AI engines only; install more from Local Engines above." />
                                     <Button x:Name="AutoEngineBtn" MinWidth="96"
                                             Grid.Column="1"
                                             Content="Auto"
@@ -671,23 +786,6 @@
                                                 Click="RemoteTest_Click" />
                                     </Grid>
                                 </StackPanel>
-
-                                <TextBlock x:Name="ModelsFolderLabel" Text="Models folder" Style="{StaticResource FieldLabel}" />
-                                <Grid x:Name="ModelsFolderGrid">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="Auto" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBox x:Name="ModelsFolderBox"
-                                             LostFocus="ModelsFolderBox_LostFocus"
-                                             ToolTip="Relative to the app folder, default: AiModels next to the exe. Enter a full path for a folder elsewhere." />
-                                    <Button x:Name="ModelsBrowseBtn" MinWidth="96"
-                                            Grid.Column="1"
-                                            Content="Browse"
-                                            Style="{StaticResource BaseButton}"
-                                            Margin="8,0,0,0"
-                                            Click="BrowseModelsFolder_Click" />
-                                </Grid>
 
                                 <!-- Model picker -->
                                 <StackPanel x:Name="ModelSectionPanel" Margin="0,0,0,0">
@@ -897,240 +995,6 @@
                         </Border>
 
 
-
-
-                        <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
-                            <StackPanel>
-                                <Grid Margin="0,0,0,6">
-                                    <TextBlock x:Name="InstallGuideHeading"
-                                               Text="Basalt"
-                                               FontSize="13"
-                                               FontWeight="SemiBold"
-                                               VerticalAlignment="Center" />
-                                    <Border HorizontalAlignment="Right"
-                                            VerticalAlignment="Center"
-                                            Background="{DynamicResource BadgeBrush}"
-                                            CornerRadius="8"
-                                            Padding="8,2">
-                                        <TextBlock Text="Blackwell GPU + CUDA 13"
-                                                   FontSize="10.5"
-                                                   Foreground="{DynamicResource MutedBrush}" />
-                                    </Border>
-                                </Grid>
-                                <Grid Margin="4,6,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="1" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Install " />
-                                        <Hyperlink NavigateUri="https://www.nvidia.com/drivers"
-                                                   RequestNavigate="ExternalLink_RequestNavigate"
-                                                   ToolTip="Open download page"
-                                                   Foreground="{DynamicResource AccentBrush}">NVIDIA driver</Hyperlink>
-                                        <Run Text=" (a Blackwell GPU is required)" />
-                                    </TextBlock>
-                                </Grid>
-                                <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="2" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Install " />
-                                        <Hyperlink NavigateUri="https://developer.nvidia.com/cuda-downloads"
-                                                   RequestNavigate="ExternalLink_RequestNavigate"
-                                                   ToolTip="Open download page"
-                                                   Foreground="{DynamicResource AccentBrush}">CUDA 13</Hyperlink>
-                                    </TextBlock>
-                                </Grid>
-                                <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="3" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Install " />
-                                        <Hyperlink NavigateUri="https://www.python.org/downloads/"
-                                                   RequestNavigate="ExternalLink_RequestNavigate"
-                                                   ToolTip="Open download page"
-                                                   Foreground="{DynamicResource AccentBrush}">Python 3.12</Hyperlink>
-                                        <Run Text=", tick “Add to PATH”" />
-                                    </TextBlock>
-                                </Grid>
-                                <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="4" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Download " />
-                                        <Hyperlink NavigateUri="https://github.com/jesdga95/basalt/releases"
-                                                   RequestNavigate="ExternalLink_RequestNavigate"
-                                                   ToolTip="Open download page"
-                                                   Foreground="{DynamicResource AccentBrush}">Basalt</Hyperlink>
-                                        <Run Text=", unzip to C:\Basalt or C:\Development\AiModel" />
-                                    </TextBlock>
-                                </Grid>
-                                <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="5" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Download a " />
-                                        <Hyperlink NavigateUri="https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt"
-                                                   RequestNavigate="ExternalLink_RequestNavigate"
-                                                   ToolTip="Open model page"
-                                                   Foreground="{DynamicResource AccentBrush}">.basalt model</Hyperlink>
-                                        <Run Text=" into your models folder" />
-                                    </TextBlock>
-                                </Grid>
-                                <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="6" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Re-check" FontWeight="SemiBold" />
-                                        <Run Text=", select Basalt in Settings, press Start" />
-                                    </TextBlock>
-                                </Grid>
-                                <Border Background="{DynamicResource InfoBannerBrush}" BorderBrush="{DynamicResource InfoBannerBorderBrush}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="4,10,0,0">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="24" />
-                                            <ColumnDefinition Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="ⓘ" Foreground="{DynamicResource InfoBannerTextBrush}" FontSize="14" VerticalAlignment="Top" />
-                                        <TextBlock Grid.Column="1" Text="No manual Python step: on first Start the app creates Basalt's .venv and installs requirements.txt automatically when they are missing (one-time, needs network); basalt serve starts the Python server itself."
-                                                   FontSize="11.5"
-                                                   Foreground="{DynamicResource TextBrush}"
-                                                   TextWrapping="Wrap" />
-                                    </Grid>
-                                </Border>
-                            </StackPanel>
-                        </Border>
-
-                        <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
-                            <StackPanel>
-                                <Grid Margin="0,0,0,6">
-                                    <TextBlock Text="llama.cpp"
-                                               FontSize="13"
-                                               FontWeight="SemiBold"
-                                               VerticalAlignment="Center" />
-                                    <Border HorizontalAlignment="Right"
-                                            VerticalAlignment="Center"
-                                            Background="{DynamicResource BadgeBrush}"
-                                            CornerRadius="8"
-                                            Padding="8,2">
-                                        <TextBlock Text="CPU / CUDA / Vulkan prebuilt"
-                                                   FontSize="10.5"
-                                                   Foreground="{DynamicResource MutedBrush}" />
-                                    </Border>
-                                </Grid>
-                                <Grid Margin="4,6,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="1" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Run " />
-                                        <Hyperlink Tag="winget install ggml.llamacpp"
-                                                   Click="CopyCommand_Click"
-                                                   ToolTip="Click to copy"
-                                                   Foreground="{DynamicResource AccentBrush}"
-                                                   FontFamily="Consolas" Background="{DynamicResource CardHoverBrush}"
-                                                   FontSize="12">winget install ggml.llamacpp</Hyperlink>
-                                        <Run Text=", or download the " />
-                                        <Hyperlink NavigateUri="https://github.com/ggml-org/llama.cpp/releases"
-                                                   RequestNavigate="ExternalLink_RequestNavigate"
-                                                   ToolTip="Open download page"
-                                                   Foreground="{DynamicResource AccentBrush}">zip</Hyperlink>
-                                    </TextBlock>
-                                </Grid>
-                                <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="2" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="If unzipped: add its folder to PATH" />
-                                    </TextBlock>
-                                </Grid>
-                                <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="3" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Download a .gguf model into your models folder" />
-                                    </TextBlock>
-                                </Grid>
-                                <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="4" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Re-check" FontWeight="SemiBold" />
-                                        <Run Text=", select llama.cpp in Settings, press Start" />
-                                    </TextBlock>
-                                </Grid>
-                            </StackPanel>
-                        </Border>
-
-                        <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
-                            <StackPanel>
-                                <Grid Margin="0,0,0,6">
-                                    <TextBlock Text="Ollama"
-                                               FontSize="13"
-                                               FontWeight="SemiBold"
-                                               VerticalAlignment="Center" />
-                                    <Border HorizontalAlignment="Right"
-                                            VerticalAlignment="Center"
-                                            Background="{DynamicResource BadgeBrush}"
-                                            CornerRadius="8"
-                                            Padding="8,2">
-                                        <TextBlock Text="simplest install"
-                                                   FontSize="10.5"
-                                                   Foreground="{DynamicResource MutedBrush}" />
-                                    </Border>
-                                </Grid>
-                                <Grid Margin="4,6,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="1" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Install " />
-                                        <Hyperlink NavigateUri="https://ollama.com/download"
-                                                   RequestNavigate="ExternalLink_RequestNavigate"
-                                                   ToolTip="Open download page"
-                                                   Foreground="{DynamicResource AccentBrush}">Ollama</Hyperlink>
-                                        <Run Text=", or run " />
-                                        <Hyperlink Tag="irm https://ollama.com/install.ps1 | iex"
-                                                   Click="CopyCommand_Click"
-                                                   ToolTip="Click to copy"
-                                                   Foreground="{DynamicResource AccentBrush}"
-                                                   FontFamily="Consolas" Background="{DynamicResource CardHoverBrush}"
-                                                   FontSize="11.5">irm https://ollama.com/install.ps1 | iex</Hyperlink>
-                                    </TextBlock>
-                                </Grid>
-                                <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="2" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Run " />
-                                        <Hyperlink Tag="ollama pull llama3.1"
-                                                   Click="CopyCommand_Click"
-                                                   ToolTip="Click to copy"
-                                                   Foreground="{DynamicResource AccentBrush}"
-                                                   FontFamily="Consolas" Background="{DynamicResource CardHoverBrush}"
-                                                   FontSize="12">ollama pull llama3.1</Hyperlink>
-                                    </TextBlock>
-                                </Grid>
-                                <Grid Margin="4,4,0,0">
-                                    <Border Width="22" Height="22" CornerRadius="11" Background="{DynamicResource StepBadgeBrush}" HorizontalAlignment="Left" VerticalAlignment="Top">
-                                        <TextBlock Text="3" Foreground="{DynamicResource StepBadgeForegroundBrush}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                    <TextBlock FontSize="12.5" TextWrapping="Wrap" Margin="30,0,0,0">
-                                        <Run Text="Re-check" FontWeight="SemiBold" />
-                                        <Run Text=", select Ollama in Settings, press Start" />
-                                    </TextBlock>
-                                </Grid>
-                            </StackPanel>
-                        </Border>
 
 
                     </local:ResponsiveCardPanel>

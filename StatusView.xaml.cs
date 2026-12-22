@@ -36,7 +36,6 @@ public partial class StatusView : UserControl
     private readonly EngineServerManager _server;
     private readonly WebChatServer _webChat;
     private readonly ChatController _chat;
-    private readonly ResourceStore _resources;
     private readonly Func<string> _modelNameForChat;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1.5) };
     private readonly Queue<double> _memorySamples = new();
@@ -53,18 +52,11 @@ public partial class StatusView : UserControl
     private double _gpuUtilPercent;
     private long _workingSetBytes;
     private long _privateBytes;
-    private long _heapBytes;
-    private long _totalAvailableBytes;
     private ulong _ramFreeBytes;
     private ulong _ramTotalBytes;
     private long _storageFreeBytes;
     private long _storageTotalBytes;
     private string _storageRoot = "";
-    private int _gcGen0;
-    private int _gcGen1;
-    private int _gcGen2;
-    private int _handleCount;
-    private int _threadCount;
     private DateTime _gpuAt = DateTime.MinValue;
     private bool _gpuLoading;
     private bool _envLoading;
@@ -75,7 +67,6 @@ public partial class StatusView : UserControl
         EngineServerManager server,
         WebChatServer webChat,
         ChatController chat,
-        ResourceStore resources,
         Func<string> modelNameForChat)
     {
         InitializeComponent();
@@ -83,7 +74,6 @@ public partial class StatusView : UserControl
         _server = server;
         _webChat = webChat;
         _chat = chat;
-        _resources = resources;
         _modelNameForChat = modelNameForChat;
         _timer.Tick += (_, _) => Refresh();
 
@@ -505,6 +495,22 @@ public partial class StatusView : UserControl
         catch { /* best effort */ }
     }
 
+    /// <summary>
+    /// Describes the app's own memory use against the RAM still available on this PC
+    /// (not total physical RAM): value text, percentage note and the gauge fraction.
+    /// The app process excludes the separately launched local engine process.
+    /// </summary>
+    internal static (string Value, string? Note, double? Fraction) DescribeAppUsage(long appBytes, ulong freeRamBytes)
+    {
+        if (appBytes <= 0 || freeRamBytes == 0) return ("not available", null, null);
+
+        var freeBytes = freeRamBytes > long.MaxValue ? long.MaxValue : (long)freeRamBytes;
+        var fraction = appBytes / (double)freeRamBytes;
+        return ($"{FormatSize(appBytes)} of {FormatSize(freeBytes)} free RAM",
+                $"{fraction * 100:0}% of free",
+                fraction);
+    }
+
     private void RefreshAppCard()
     {
         RefreshSystemMemoryAndStorage();
@@ -519,79 +525,27 @@ public partial class StatusView : UserControl
             _privateBytes = CurrentProcess.PrivateMemorySize64;
             _memorySamples.Enqueue(_workingSetBytes / (1024.0 * 1024));
             while (_memorySamples.Count > 40) _memorySamples.Dequeue();
-            _handleCount = CurrentProcess.HandleCount;
-            _threadCount = CurrentProcess.Threads.Count;
         }
         catch (Exception ex)
         {
             processError = ex.Message;
         }
 
-        try
-        {
-            var gc = GC.GetGCMemoryInfo();
-            _heapBytes = gc.HeapSizeBytes;
-            _totalAvailableBytes = gc.TotalAvailableMemoryBytes;
-            _gcGen0 = GC.CollectionCount(0);
-            _gcGen1 = GC.CollectionCount(1);
-            _gcGen2 = GC.CollectionCount(2);
-        }
-        catch { /* GC info is best-effort */ }
-
         AppUptimeText.Text = processError.Length > 0
             ? $"Process info unavailable: {processError}"
             : uptimeText;
 
         var ramUsedBytes = _ramTotalBytes > _ramFreeBytes ? _ramTotalBytes - _ramFreeBytes : 0UL;
+        var appUsage = DescribeAppUsage(_workingSetBytes, _ramFreeBytes);
         AppLeftPanel.Children.Clear();
         AddGaugePair(AppLeftPanel, "▥", "RAM",
             _ramTotalBytes > 0
                 ? $"{FormatSize((long)ramUsedBytes)} used of {FormatSize((long)_ramTotalBytes)}"
                 : "not available",
             _ramTotalBytes > 0 ? ramUsedBytes / (double)_ramTotalBytes : null);
-
-        // GC Heap: value with a right-aligned "used" note, plus its bar under the left column.
-        var gcHeap = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
-        gcHeap.Children.Add(PairHeader("↻", "GC Heap"));
-        var gcValueRow = new Grid { Margin = new Thickness(20, 2, 0, 0) };
-        gcValueRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        gcValueRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var gcValue = new TextBlock
-        {
-            Text = _heapBytes > 0
-                ? $"{FormatSize(_heapBytes)} / {FormatSize(_totalAvailableBytes)}"
-                : "not available",
-            FontSize = 12.5,
-            Foreground = ResBrush("TextBrush", "#FFFFFF"),
-            TextWrapping = TextWrapping.Wrap,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        Grid.SetColumn(gcValue, 0);
-        gcValueRow.Children.Add(gcValue);
-        if (_heapBytes > 0)
-        {
-            var usedNote = new TextBlock
-            {
-                Text = $"{FormatSize(_heapBytes)} used",
-                FontSize = 10.5,
-                Foreground = ResBrush("MutedBrush", "#D2D2D2"),
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(8, 0, 0, 1)
-            };
-            Grid.SetColumn(usedNote, 1);
-            gcValueRow.Children.Add(usedNote);
-        }
-        gcHeap.Children.Add(gcValueRow);
-        if (_heapBytes > 0 && _totalAvailableBytes > 0)
-        {
-            var barWidth = AppLeftPanel.ActualWidth > 60 ? AppLeftPanel.ActualWidth : 200;
-            var bar = BarCanvas(_heapBytes / (double)_totalAvailableBytes, "MeterBrush", "#EDEDED", barWidth, height: 7);
-            bar.Margin = new Thickness(20, 6, 0, 0);
-            gcHeap.Children.Add(bar);
-        }
-        AppLeftPanel.Children.Add(gcHeap);
-
-        AddPair(AppLeftPanel, "⚿", "Handles", $"{_handleCount} | Threads: {_threadCount}");
+        // App usage is the app process (chat, network chat, logs and UI), which excludes
+        // the separately launched engine process, shown against the RAM still free.
+        AddGaugePair(AppLeftPanel, "↻", "App usage", appUsage.Value, appUsage.Fraction, appUsage.Note);
 
         var storageUsedBytes = _storageTotalBytes > _storageFreeBytes ? _storageTotalBytes - _storageFreeBytes : 0L;
         AppRightPanel.Children.Clear();
@@ -600,14 +554,9 @@ public partial class StatusView : UserControl
                 ? $"{_storageRoot} {FormatSize(storageUsedBytes)} used of {FormatSize(_storageTotalBytes)}"
                 : "not available",
             _storageTotalBytes > 0 ? storageUsedBytes / (double)_storageTotalBytes : null);
-        AddPair(AppRightPanel, "⟳", "GC Collections",
-            $"Gen0: {_gcGen0} | Gen1: {_gcGen1} | Gen2: {_gcGen2}");
-        var resourceCount = _resources.Documents.Count;
-        AddPair(AppRightPanel, "⧉", "Loaded Resources",
-            resourceCount == 1 ? "1 file" : $"{resourceCount} files");
 
-        // Diagnostics text: the card numbers above plus the counters that no longer
-        // have a card of their own, so Copy Diagnostics keeps everything.
+        // Diagnostics text: the card numbers above plus the fuller counters, so
+        // Copy Diagnostics keeps them.
         var left = new StringBuilder();
         var right = new StringBuilder();
         if (processError.Length > 0)
@@ -629,23 +578,20 @@ public partial class StatusView : UserControl
         {
             left.AppendLine($"RAM: {FormatSize((long)ramUsedBytes)} used of {FormatSize((long)_ramTotalBytes)} ({ramUsedBytes * 100.0 / _ramTotalBytes:0}% used)");
         }
+        if (appUsage.Fraction is { } appFraction)
+        {
+            var freeBytes = _ramFreeBytes > long.MaxValue ? long.MaxValue : (long)_ramFreeBytes;
+            left.AppendLine($"App usage: {FormatSize(_workingSetBytes)} of {FormatSize(freeBytes)} free RAM ({appFraction * 100:0}% of free)");
+        }
         if (_storageTotalBytes > 0)
         {
             right.AppendLine($"Storage: {_storageRoot} {FormatSize(storageUsedBytes)} used of {FormatSize(_storageTotalBytes)} ({storageUsedBytes * 100.0 / _storageTotalBytes:0}% used)");
         }
-        if (_heapBytes > 0 || _totalAvailableBytes > 0)
-        {
-            left.AppendLine($"GC heap: {FormatSize(_heapBytes)} of {FormatSize(_totalAvailableBytes)} available");
-            right.AppendLine($"GC collections: gen0 {_gcGen0}, gen1 {_gcGen1}, gen2 {_gcGen2}");
-        }
-        left.AppendLine($"Handles: {_handleCount}");
-        right.AppendLine($"Threads: {_threadCount}");
 
         var chatChars = _chat.Messages.Sum(m => (m.Text?.Length ?? 0) + m.Images.Count * 1500);
         left.AppendLine($"Desktop chat: {_chat.Messages.Count} message(s), ~{chatChars:N0} chars, {_chat.Attachments.Count} attachment(s) waiting" +
                       (_chat.IsStreaming ? ", reply streaming…" : "") +
                       (_chat.SpeakReplies ? ", read-aloud on" : ""));
-        right.AppendLine($"Resources loaded: {_resources.Documents.Count} file(s)");
         try
         {
             var logPath = System.IO.Path.Combine(SettingsService.SettingsDirectory, AppInfo.SystemLogExportFileName);
@@ -930,10 +876,10 @@ public partial class StatusView : UserControl
     }
 
     /// <summary>
-    /// Label/value pair with a used-space gauge (used fraction bar + "% used"),
-    /// used for the App Status RAM and Storage items.
+    /// Label/value pair with a used-space gauge (used fraction bar + percentage note),
+    /// used for the App Status RAM, App usage and Storage items.
     /// </summary>
-    private void AddGaugePair(StackPanel panel, string icon, string label, string value, double? usedFraction)
+    private void AddGaugePair(StackPanel panel, string icon, string label, string value, double? usedFraction, string? percentText = null)
     {
         var pair = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
         pair.Children.Add(PairHeader(icon, label));
@@ -955,7 +901,7 @@ public partial class StatusView : UserControl
         {
             var percentBlock = new TextBlock
             {
-                Text = $"{fraction * 100:0}% used",
+                Text = percentText ?? $"{fraction * 100:0}% used",
                 FontSize = 10.5,
                 Foreground = ResBrush("MutedBrush", "#D2D2D2"),
                 VerticalAlignment = VerticalAlignment.Bottom,

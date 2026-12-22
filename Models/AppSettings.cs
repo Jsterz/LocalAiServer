@@ -17,6 +17,9 @@ public sealed class AppSettings
     /// <summary>Auto-discovered ollama.exe path.</summary>
     public string OllamaExePath { get; set; } = "";
 
+    /// <summary>Auto-discovered Strata launcher path (installed from the AI panel; shown there as installed).</summary>
+    public string StrataExePath { get; set; } = "";
+
     /// <summary>Selected engine (Basalt/LlamaCpp/Ollama), auto-detected on startup when empty.</summary>
     public string EngineKind { get; set; } = "";
 
@@ -46,13 +49,6 @@ public sealed class AppSettings
     public bool SpeakReplies { get; set; }
 
     /// <summary>
-    /// Keep the active chat window on top (and the quick-chat popup visible) while an
-    /// agent task/reply is running, so progress can be watched while the task operates
-    /// other apps. Off by default.
-    /// </summary>
-    public bool KeepWindowOnTopDuringTask { get; set; }
-
-    /// <summary>
     /// Bypass the Allow/Deny confirmation for agent action tools (open/click/type/run/
     /// write/delete/...): actions run immediately without asking. Off by default -
     /// leave off unless the risk of unsupervised actions is acceptable.
@@ -64,12 +60,19 @@ public sealed class AppSettings
 
     /// <summary>
     /// Models folder (scanned for model files). Stored relative to the exe folder
-    /// by default ("AiModels", resolved to an absolute path on load); a custom
+    /// by default ("Models", resolved to an absolute path on load); a custom
     /// folder elsewhere is stored as a full path.
     /// </summary>
     public string ModelsFolder { get; set; } = "";
 
-    /// <summary>Reference-material folder (manuals/notes), preloaded on server start and checked first. Defaults to Resources next to the exe (stored relative, resolved on load).</summary>
+    /// <summary>
+    /// Destination for engines installed from the AI panel. Defaults to Engines next to
+    /// the exe (stored relative, resolved on load); a custom folder is kept as a
+    /// full path, just like the models and resources folders.
+    /// </summary>
+    public string EnginesFolder { get; set; } = "";
+
+    /// <summary>Reference-material folder (manuals/notes), indexed on demand and checked first. Defaults to Resources next to the exe (stored relative, resolved on load).</summary>
     public string ResourcesFolder { get; set; } = "";
     public string LastModelPath { get; set; } = "";
 

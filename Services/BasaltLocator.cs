@@ -14,7 +14,7 @@ public static class BasaltLocator
 {
     private const string ExeName = "basalt.exe";
 
-    public static string? FindBasalt(string? modelsFolder, string? lastModelPath = null)
+    public static string? FindBasalt(string? modelsFolder, string? lastModelPath = null, string? enginesFolder = null)
     {
         // 1. PATH
         var pathVariable = Environment.GetEnvironmentVariable("PATH") ?? "";
@@ -76,6 +76,7 @@ public static class BasaltLocator
             // Ignore malformed last-model paths.
         }
 
+        AddRoot(enginesFolder);
         AddRoot(@"C:\Basalt");
         AddRoot(@"C:\Development\AiModel");
         AddRoot(@"C:\Development");

@@ -217,7 +217,7 @@ public sealed class EngineServerManager : IDisposable
 
         // Basalt's serve command runs its Python server as a child process and uses
         // the .venv at the archive root when present. Archives ship without one, and
-        // creating it used to be a manual step (py -3.12 -m venv .venv + pip install);
+        // creating it used to be a manual step (`uv sync`, or py -3.12 -m venv + pip);
         // do it automatically here on first start instead. No-op when healthy.
         if (descriptor.Kind == EngineKind.Basalt)
         {
@@ -342,13 +342,23 @@ public sealed class EngineServerManager : IDisposable
         await Task.CompletedTask;
     }
 
+    /// <summary>How Basalt's Python environment can be rebuilt from an archive's files.</summary>
+    internal enum BasaltPythonSetupKind
+    {
+        None,
+        Requirements,
+        UvProject
+    }
+
     /// <summary>
     /// Makes sure Basalt's Python environment exists at the install root. The release
     /// archive ships without a .venv: <c>basalt serve</c> uses
     /// <c>.venv\Scripts\python.exe</c> as a child process when it is there, so without
-    /// one the server dies at startup. Creating it (venv + pip install of
-    /// requirements.txt) was a manual step once per archive; do it here instead on
-    /// first start. A healthy venv is left untouched. All output goes to the app log.
+    /// one the server dies at startup. Current archives are uv projects
+    /// (<c>pyproject.toml</c> + <c>uv.lock</c>), synced with <c>uv sync</c>; older
+    /// archives with <c>requirements.txt</c> keep the venv + pip path. Creating it
+    /// was a manual step once per archive; do it here instead on first start. A
+    /// healthy venv is left untouched. All output goes to the app log.
     /// </summary>
     private async Task EnsureBasaltPythonAsync(string exePath)
     {
@@ -359,7 +369,6 @@ public sealed class EngineServerManager : IDisposable
 
         var venvDir = Path.Combine(installRoot, ".venv");
         var venvPython = Path.Combine(venvDir, "Scripts", "python.exe");
-        var requirements = Path.Combine(installRoot, "requirements.txt");
 
         if (File.Exists(venvPython) && await ProbeBasaltPythonAsync(venvPython))
         {
@@ -368,16 +377,17 @@ public sealed class EngineServerManager : IDisposable
 
         ThrowIfStopRequested();
 
-        if (!File.Exists(requirements))
+        var setup = DetectBasaltPythonSetup(installRoot);
+        if (setup == BasaltPythonSetupKind.None)
         {
             var message =
-                $"Basalt's Python environment is missing under \"{installRoot}\" and no requirements.txt was found there to rebuild it. " +
+                $"Basalt's Python environment is missing under \"{installRoot}\" and no pyproject.toml or requirements.txt was found there to rebuild it. " +
                 "Re-extract the Basalt release archive, then press Start again.";
             Fail(message);
             throw new InvalidOperationException(message);
         }
 
-        Log("[app] Basalt Python environment (.venv) is missing or unhealthy, creating it now (one-time setup, needs network for pip)…");
+        Log("[app] Basalt Python environment (.venv) is missing or unhealthy, creating it now (one-time setup, needs network)…");
         if (Directory.Exists(venvDir))
         {
             try
@@ -391,6 +401,80 @@ public sealed class EngineServerManager : IDisposable
                 throw new InvalidOperationException(message);
             }
         }
+
+        if (setup == BasaltPythonSetupKind.UvProject)
+        {
+            await SyncBasaltPythonWithUvAsync(installRoot);
+        }
+        else
+        {
+            await CreateBasaltPythonWithPipAsync(installRoot);
+        }
+
+        ThrowIfStopRequested();
+
+        if (!File.Exists(venvPython) || !await ProbeBasaltPythonAsync(venvPython))
+        {
+            var message =
+                "Basalt's Python environment (.venv) was created but its dependencies could not be imported. " +
+                "Check the log above, then press Start again.";
+            Fail(message);
+            throw new InvalidOperationException(message);
+        }
+
+        Log("[app] Basalt Python environment ready.");
+    }
+
+    /// <summary>
+    /// Picks how to rebuild Basalt's Python environment: current release archives
+    /// are uv projects (pyproject.toml / uv.lock), older ones ship requirements.txt.
+    /// </summary>
+    internal static BasaltPythonSetupKind DetectBasaltPythonSetup(string installRoot)
+    {
+        if (File.Exists(Path.Combine(installRoot, "pyproject.toml"))) return BasaltPythonSetupKind.UvProject;
+        if (File.Exists(Path.Combine(installRoot, "requirements.txt"))) return BasaltPythonSetupKind.Requirements;
+        return BasaltPythonSetupKind.None;
+    }
+
+    /// <summary>Creates and syncs .venv from the archive's pyproject.toml / uv.lock with uv.</summary>
+    private async Task SyncBasaltPythonWithUvAsync(string installRoot)
+    {
+        var uv = FindUvExecutable();
+        if (uv is null)
+        {
+            var message =
+                "Could not find uv to create Basalt's Python environment (.venv). Install uv " +
+                "(https://docs.astral.sh/uv/getting-started/installation/), then press Start again.";
+            Fail(message);
+            throw new InvalidOperationException(message);
+        }
+
+        var args = new List<string> { "sync" };
+        if (File.Exists(Path.Combine(installRoot, "uv.lock")))
+        {
+            args.Add("--locked");
+        }
+        args.Add("--inexact");
+
+        Log($"[app] Running: \"{uv}\" {string.Join(' ', args)} (in \"{installRoot}\")");
+        var exitCode = await RunSetupProcessAsync(uv, args, installRoot, TimeSpan.FromMinutes(10));
+        ThrowIfStopRequested();
+
+        if (exitCode != 0)
+        {
+            var message =
+                $"Installing Basalt's Python dependencies failed (uv exited with code {exitCode}). " +
+                "Check the log above, then press Start again to retry.";
+            Fail(message);
+            throw new InvalidOperationException(message);
+        }
+    }
+
+    /// <summary>Legacy archive path: creates .venv with the Python launcher and runs pip install -r requirements.txt.</summary>
+    private async Task CreateBasaltPythonWithPipAsync(string installRoot)
+    {
+        var venvPython = Path.Combine(installRoot, ".venv", "Scripts", "python.exe");
+        var requirements = Path.Combine(installRoot, "requirements.txt");
 
         // Basalt documents `py -3.12 -m venv .venv` on Windows; fall back to `python`.
         var created = false;
@@ -420,8 +504,8 @@ public sealed class EngineServerManager : IDisposable
         if (!created || !File.Exists(venvPython))
         {
             var message =
-                "Could not create Basalt's Python environment (.venv). Install Python 3.12 with the 'py' launcher " +
-                "(see About in the ☰ menu), then press Start again.";
+                "Could not create Basalt's Python environment (.venv). Install Python 3.12 with the 'py' launcher, " +
+                "then press Start again.";
             Fail(message);
             throw new InvalidOperationException(message);
         }
@@ -441,8 +525,54 @@ public sealed class EngineServerManager : IDisposable
             Fail(message);
             throw new InvalidOperationException(message);
         }
+    }
 
-        Log("[app] Basalt Python environment ready.");
+    /// <summary>
+    /// Locates uv on PATH or in its usual install folders. Current Basalt release
+    /// archives are uv projects and need it to create .venv.
+    /// </summary>
+    internal static string? FindUvExecutable()
+    {
+        var fileName = OperatingSystem.IsWindows() ? "uv.exe" : "uv";
+        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var raw in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            try
+            {
+                var dir = raw.Trim().Trim('"');
+                if (dir.Length == 0) continue;
+                var candidate = Path.Combine(dir, fileName);
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch
+            {
+                // Ignore malformed PATH entries.
+            }
+        }
+
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string[] common =
+        [
+            Path.Combine(home, ".local", "bin", fileName),
+            Path.Combine(home, ".cargo", "bin", fileName),
+            Path.Combine(home, "scoop", "shims", fileName),
+            Path.Combine(local, "Programs", "uv", fileName),
+            Path.Combine(local, "Microsoft", "WinGet", "Links", fileName)
+        ];
+        foreach (var candidate in common)
+        {
+            try
+            {
+                if (File.Exists(candidate)) return candidate;
+            }
+            catch
+            {
+                // Ignore malformed profile paths.
+            }
+        }
+
+        return null;
     }
 
     /// <summary>True when the venv interpreter runs and can import Basalt's server dependencies.</summary>

@@ -77,11 +77,6 @@ public partial class QuickChatWindow : Window
     private void HideOnFocusLoss()
     {
         if (_forceClose || _modalOpen > 0 || !IsVisible) return;
-        // "Keep window on top while a task is running": stay visible (the popup is
-        // already topmost) while the agent operates other apps, so plan/activity
-        // progress can be watched live. Focus loss is exactly what task window
-        // activations cause, so without this the popup vanished moments after sending.
-        if (Controller is { IsStreaming: true, KeepWindowOnTopDuringTask: true }) return;
         Hide();
     }
 

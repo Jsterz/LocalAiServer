@@ -73,6 +73,17 @@ public static partial class PcTools
     private const int MaxTaskPageHistoryChars = 560;
     internal readonly record struct TaskPageAttempt(int Id, string Title, string Url, int Count);
 
+    // Submitted site searches during this task, keyed by normalized host. The model kept
+    // looping on the same site (retyping the same query, inventing search/filter URLs);
+    // duplicate queries and excessive searches on one host are refused so it either uses
+    // the results it has or moves on to the next bookmarked site. Cleared per task/tab.
+    private static readonly Dictionary<string, List<string>> TaskSiteSearches =
+        new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object TaskSiteSearchesLock = new();
+    private static string? _pendingPageFieldQuery;
+    private static string? _pendingPageFieldHost;
+    private const int MaxTaskSearchesPerSite = 2;
+
     // Known browser window process names (without ".exe", lower case). Chromium/Firefox
     // derivatives are included so the minimized-window protection and the "existing tab"
     // warning still apply when they are the user's browser.
@@ -96,6 +107,7 @@ public static partial class PcTools
         ForgetTaskTab();
         ForgetLayoutToggles();
         ResetTaskPageHistory();
+        ResetTaskSiteSearches();
     }
 
     /// <summary>Whether an earlier task's opened tab is remembered for a precise close.</summary>
@@ -159,6 +171,17 @@ public static partial class PcTools
         }
     }
 
+    /// <summary>Clears this task's submitted site-search ledger (new task / Clear / tab lost).</summary>
+    internal static void ResetTaskSiteSearches()
+    {
+        lock (TaskSiteSearchesLock)
+        {
+            TaskSiteSearches.Clear();
+            _pendingPageFieldQuery = null;
+            _pendingPageFieldHost = null;
+        }
+    }
+
     /// <summary>Forgets which browser tab belongs to the task (new task / Clear); never closes it.</summary>
     public static void ForgetTaskTab()
     {
@@ -175,6 +198,7 @@ public static partial class PcTools
         TaskVisitedHosts.Clear();
         TaskTabBaseline.Clear();
         _taskTabBaselineCaptured = false;
+        ResetTaskSiteSearches();
     }
 
     /// <summary>
@@ -1080,6 +1104,56 @@ public static partial class PcTools
         catch (Exception ex)
         {
             return "Error reading bookmarks: " + ex.Message;
+        }
+    }
+
+    /// <summary>
+    /// Lists recent browser history entries (Firefox + Chrome/Edge/Brave/Vivaldi/Chromium),
+    /// ranked by recency, visit count and media-site popularity (YouTube highest). Read-only.
+    /// Used for "play my playlist" requests to find the user's recent music/video site
+    /// instead of assuming a bookmark exists; media_only keeps only known music/video hosts.
+    /// </summary>
+    public static string ListHistory(string? query, int limit = 30, bool mediaOnly = false)
+    {
+        try
+        {
+            var entries = BrowserHistoryReader.ReadAll();
+            if (entries.Count == 0)
+            {
+                return "No browser history could be read (no readable Firefox places.sqlite or Chrome/Edge/Brave/Vivaldi History database found). " +
+                       "For a playlist or media request, default to YouTube: open its Library/Playlists page in the task tab and look for the playlist.";
+            }
+
+            var q = (query ?? "").Trim();
+            var matches = BrowserHistoryReader.Rank(
+                entries, q, mediaOnly, DateTimeOffset.UtcNow, Math.Clamp(limit <= 0 ? 30 : limit, 1, 300));
+            if (matches.Count == 0)
+            {
+                if (mediaOnly)
+                {
+                    return "No video/music streaming site was found in browser history" +
+                           (q.Length > 0 ? $" matching \"{q}\"" : "") +
+                           ". Default to YouTube (the most popular video/playlist site): open https://www.youtube.com/feed/library in the task tab, " +
+                           "find the playlist there, start playback, and verify from a fresh screenshot.";
+                }
+                return $"No browser history entries match \"{q}\". Try a shorter query or call list_history with no query.";
+            }
+
+            var lines = matches.Select(entry =>
+            {
+                var host = BrowserHistoryReader.HostOf(entry.Url) ?? "";
+                var label = BrowserHistoryReader.MediaSiteLabel(host);
+                var mediaTag = label.Length > 0 ? $"[{label}] " : "";
+                var when = entry.LastVisitedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
+                return $"{mediaTag}{entry.Title} — {entry.Url} — {host} — last visited {when} — {entry.VisitCount} visit(s)";
+            });
+            var scope = mediaOnly ? "music/video sites" : "sites";
+            return $"Browser history ({matches.Count} {scope}, ranked by recency/visits with popular media sites like YouTube weighted highest):\n" +
+                   string.Join("\n", lines);
+        }
+        catch (Exception ex)
+        {
+            return "Error reading browser history: " + ex.Message;
         }
     }
 
@@ -2200,10 +2274,130 @@ public static partial class PcTools
     }
 
     /// <summary>
+    /// Refuses a repeated/duplicate site search on the same host: the task may search a
+    /// site once per query (and at most a small number of clicks on the search button per
+    /// site) so the model inspects existing results/items or moves on to the next site.
+    /// </summary>
+    internal static string? TaskSiteSearchConflict(string? query)
+    {
+        var q = NormalizeSearchQuery(query);
+        if (q.Length == 0) return null;
+        var host = CurrentTaskSiteHost();
+        if (host.Length == 0) return null;
+        lock (TaskSiteSearchesLock)
+        {
+            if (!TaskSiteSearches.TryGetValue(host, out var queries) || queries.Count == 0) return null;
+            if (queries.Any(existing => string.Equals(existing, q, StringComparison.OrdinalIgnoreCase)))
+            {
+                return $"Refused: already searched \"{q}\" on {host} in this task. Do not run the same search again - work the results/items you already have (read labels, use mouse_move to hover for info, click an item then browser_back to the list and try the next untried item). When no more matching items remain on {host}, mark it failed/blocked and move to the NEXT bookmarked site.";
+            }
+            if (queries.Count >= MaxTaskSearchesPerSite)
+            {
+                return $"Refused: already ran {queries.Count} searches on {host} in this task. Stop searching this site - use the items already on screen, or mark it failed/blocked and move to the NEXT bookmarked site.";
+            }
+        }
+        return null;
+    }
+
+    /// <summary>Records a page-field query before submit so a following Enter can record it.</summary>
+    internal static void NotePageFieldTyped(string? query)
+    {
+        var q = NormalizeSearchQuery(query);
+        var host = CurrentTaskSiteHost();
+        lock (TaskSiteSearchesLock)
+        {
+            _pendingPageFieldQuery = q.Length == 0 ? null : q;
+            _pendingPageFieldHost = q.Length == 0 || host.Length == 0 ? null : host;
+        }
+    }
+
+    /// <summary>Records a submitted site search (submitted type_text or Enter after page-field typing).</summary>
+    internal static void NoteTaskSiteSearch(string? query, string? hostOverride = null)
+    {
+        var q = NormalizeSearchQuery(query);
+        if (q.Length == 0) return;
+        var host = string.IsNullOrWhiteSpace(hostOverride) ? CurrentTaskSiteHost() : NormalizeVisitedHost(hostOverride);
+        if (host.Length == 0) return;
+        lock (TaskSiteSearchesLock)
+        {
+            if (!TaskSiteSearches.TryGetValue(host, out var queries))
+            {
+                queries = new List<string>();
+                TaskSiteSearches[host] = queries;
+            }
+            if (!queries.Contains(q, StringComparer.OrdinalIgnoreCase)) queries.Add(q);
+            _pendingPageFieldQuery = null;
+            _pendingPageFieldHost = null;
+        }
+    }
+
+    /// <summary>Records the pending page-field query as submitted when Enter is pressed.</summary>
+    internal static void NotePendingPageFieldSubmitted()
+    {
+        lock (TaskSiteSearchesLock)
+        {
+            var q = _pendingPageFieldQuery;
+            var host = _pendingPageFieldHost;
+            _pendingPageFieldQuery = null;
+            _pendingPageFieldHost = null;
+            if (string.IsNullOrEmpty(q) || string.IsNullOrEmpty(host)) return;
+            if (!TaskSiteSearches.TryGetValue(host, out var queries))
+            {
+                queries = new List<string>();
+                TaskSiteSearches[host] = queries;
+            }
+            if (!queries.Contains(q, StringComparer.OrdinalIgnoreCase)) queries.Add(q);
+        }
+    }
+
+    private static string NormalizeSearchQuery(string? query) =>
+        string.Join(" ", (query ?? "").Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+            .ToLowerInvariant();
+
+    private static string CurrentTaskSiteHost() => NormalizeVisitedHost(_taskTabUri?.Host);
+
+    /// <summary>
+    /// Refuses a guessed/invented search or filter URL (for example /search?keyword=... or
+    /// /filter?keyword=... on the current/visited site). The model tried these after a real
+    /// site search; searches must use the site's visible search box instead.
+    /// </summary>
+    internal static string? GuessedSearchUrlConflict(string? url)
+    {
+        if (!Uri.TryCreate((url ?? "").Trim(), UriKind.Absolute, out var uri)) return null;
+        if (uri.Scheme is not ("http" or "https")) return null;
+        if (!HasLiveTaskTab() && !IsVisitedHost(uri)) return null;
+        if (!LooksLikeSearchOrFilterRoute(uri)) return null;
+        var host = NormalizeVisitedHost(uri.Host);
+        return $"Refused: do not open or invent a search/filter URL \"{uri.AbsoluteUri}\" on {host}. Searches must use the site's visible search box (type_text target=\"page_field\") like a normal user - never the address bar, and never guessed /search?keyword=... or /filter?keyword=... routes. Use the results/items already on screen: mouse_move to hover for info, click an item, then browser_back to the list for the next untried item; when none remain on this site, move to the NEXT bookmarked site with open_url.";
+    }
+
+    internal static bool LooksLikeSearchOrFilterRoute(Uri uri)
+    {
+        var path = (uri.AbsolutePath ?? "").ToLowerInvariant();
+        foreach (var segment in path.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (segment is "search" or "filter" or "find" or "results" or "result") return true;
+        }
+
+        var query = uri.Query;
+        if (query.Length <= 1) return false;
+        foreach (var part in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var key = part.Split('=', 2)[0].Trim().ToLowerInvariant();
+            if (key is "keyword" or "keywords" or "q" or "query" or "search" or "s" or "find" or "term" or "filter")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Pre-typing guard for browser text: target="page_field" requires a readable focused
     /// PageField before typing (AddressBar/Page/Unknown/unreadable is refused with recovery
-    /// guidance); target="address_bar" requires the address bar; target="any" preserves the
-    /// backward-compatible URL/address-bar conflict checks. Never fails open for page_field.
+    /// guidance); address-bar typing is refused while a live task tab exists (searches must
+    /// use the site's visible search box); target="any" preserves the backward-compatible
+    /// URL/address-bar conflict checks. Never fails open for page_field.
     /// </summary>
     public static async Task<string?> BrowserTextInputConflictAsync(
         string? text, CancellationToken cancellationToken = default) =>
@@ -2213,6 +2407,14 @@ public static partial class PcTools
         string? text, BrowserTypingTarget target, CancellationToken cancellationToken = default)
     {
         if (IsShortcutNotation(text ?? "")) return null;
+
+        if (target == BrowserTypingTarget.AddressBar)
+        {
+            var host = CurrentTaskSiteHost();
+            return "Refused: never use the browser address bar for searches or navigation during a browser task" +
+                   (host.Length > 0 ? $" on {host}" : "") +
+                   ". Use the site's VISIBLE search box with type_text target=\"page_field\" (click it first and use that screenshot's view_id), or open_url with a known URL; never invent search/filter URLs or type queries into the address bar.";
+        }
 
         if (target == BrowserTypingTarget.Any)
         {

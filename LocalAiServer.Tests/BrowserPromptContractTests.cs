@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using LocalAiServer.Models;
 using LocalAiServer.Services;
 using Xunit;
@@ -154,19 +155,109 @@ public sealed class BrowserPromptContractTests
     }
 
     [Fact]
+    public void PlaylistRequests_CheckHistoryWithYouTubeWeightedHighest_NotBookmarksFirst()
+    {
+        var hint = Hint();
+        var tools = Tools();
+
+        Assert.Contains("\"name\":\"list_history\"", tools);
+        Assert.Contains("media_only", tools);
+        Assert.Contains("YouTube highest", tools);
+        Assert.Contains("list_history", hint);
+        Assert.Contains("media_only=true", hint);
+        Assert.Contains("Do not use list_bookmarks for this", hint);
+        Assert.Contains("YouTube are weighted highest", hint);
+        Assert.Contains("https://www.youtube.com/feed/library", hint);
+        Assert.Contains("CANONICAL BOOKMARK-SEARCH WORKFLOW (only when the user explicitly asks for a bookmark", hint);
+        Assert.Contains("list_history", Tools());
+    }
+
+    [Fact]
+    public void WaitCheckLoop_OffersDoNothingOrCheckResult_AndNeverForcesActionOnTimeout()
+    {
+        var hint = Hint();
+        var tools = Tools();
+
+        Assert.Contains("WAIT / CHECK LOOP", hint);
+        Assert.Contains("DO NOTHING", hint);
+        Assert.Contains("CHECK THE TASK RESULT", hint);
+        Assert.Contains("timeout is NEVER a reason", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("try a DIFFERENT approach", hint);
+        Assert.Contains("EVERY action/pending state", hint);
+        Assert.Contains("open_url, click_at, type_text, key_press, mouse_move, scroll_at", hint);
+        Assert.Contains("global inactivity timeout", hint);
+        Assert.Contains("The DO-NOTHING choice", tools);
+        Assert.Contains("click/mouse input, app response", tools);
+        Assert.Contains("timeout/timer is running", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("extends by another second", hint, StringComparison.OrdinalIgnoreCase);
+
+        // Repeated waiting is allowed (duplicate guard exempt) and does not reset the task
+        // timeout: waiting for the full global timeout stops the whole request.
+        Assert.True(ChatClient.IsDuplicateGuardExempt("wait"));
+        var waitCall = new ToolCall("w1", "wait", "{\"seconds\":1}");
+        Assert.False(ChatClient.IsProgressCall(waitCall, new ToolResult("Waited 1 seconds."),
+            new Dictionary<int, string>()));
+    }
+
+    [Fact]
+    public void SiteSearchLoop_NeverUsesAddressBar_AndRefusesRepeatedSiteSearchesAndGuessedRoutes()
+    {
+        var hint = Hint();
+        var tools = Tools();
+
+        Assert.Contains("SITE SEARCH + RESULT LIST BROWSING", hint);
+        Assert.Contains("Never use the browser address bar", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no key_press 'ctrl+l'", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no type_text with target=\"address_bar\"", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Run a search ONCE per site", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("mouse_move to hover", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("browser_back to return to the results list", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("move to the NEXT bookmarked site", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("repeating the same search or spamming searches on the same site is refused", hint);
+
+        Assert.True(PcTools.LooksLikeSearchOrFilterRoute(new Uri("https://aniwave.si/search?keyword=konosuba")));
+        Assert.True(PcTools.LooksLikeSearchOrFilterRoute(new Uri("https://aniwave.si/filter?keyword=konosuba&type=tv&status=all")));
+        Assert.True(PcTools.LooksLikeSearchOrFilterRoute(new Uri("https://example.test/browse?q=naruto")));
+        Assert.False(PcTools.LooksLikeSearchOrFilterRoute(new Uri("https://aniwave.si/watch/konosuba-episode-1")));
+        Assert.False(PcTools.LooksLikeSearchOrFilterRoute(new Uri("https://www.youtube.com/playlist?list=abc")));
+        Assert.False(PcTools.LooksLikeSearchOrFilterRoute(new Uri("https://www.youtube.com/watch?v=abc")));
+        Assert.Contains("never use the address bar", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("never use the browser address bar", tools, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void ToolLoop_NeverForcesRequiredToolChoice()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "LocalAiServer.csproj")))
+        {
+            directory = directory.Parent;
+        }
+        Assert.NotNull(directory);
+        var source = File.ReadAllText(Path.Combine(directory!.FullName, "Services", "ChatClient.cs"));
+
+        Assert.DoesNotContain("forceToolNextRound", source);
+        Assert.DoesNotContain("\"required\"", source);
+        Assert.Contains("tool_choice stays \"auto\"", source);
+        Assert.Contains("call wait with 1-2 seconds to extend another second", source);
+    }
+
+    [Fact]
     public void AddressBarGuidance_MatchesTypingGuards()
     {
         var hint = Hint();
         var tools = Tools();
 
-        Assert.Contains("key_press 'ctrl+l'", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("type_text with target=\"address_bar\"", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no key_press 'ctrl+l'", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no type_text with target=\"address_bar\"", hint, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("target=\"page_field\"", hint);
         Assert.Contains("AddressBar focus", tools, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("site searches must NOT use the address bar", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("never use the browser address bar", tools, StringComparison.OrdinalIgnoreCase);
         var contractText = tools.Replace("\\u0022", "\"").Replace("\\\"", "\"");
-        Assert.Contains("target=\"address_bar\"", contractText);
+        Assert.Contains("target=\"address_bar\" is refused", contractText);
         Assert.Contains("target=\"page_field\"", contractText);
+        Assert.DoesNotContain("for a deliberate web search", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("for a deliberate web search", tools, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("type the query, then press Enter", hint, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("type the query, then press Enter", tools, StringComparison.OrdinalIgnoreCase);
     }

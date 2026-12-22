@@ -11,12 +11,10 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
-using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
-using System.Windows.Navigation;
 using System.Windows.Threading;
 using LocalAiServer.Models;
 using LocalAiServer.Services;
@@ -31,6 +29,7 @@ public partial class MainWindow : Window
 
     private readonly SettingsService _settingsService;
     private readonly EngineServerManager _server;
+    private readonly EngineInstallService _engineInstaller = new();
     private readonly ResourceStore _resources = new();
     private readonly ChatController _chatController;
     private readonly WebChatServer _webChat;
@@ -59,6 +58,11 @@ public partial class MainWindow : Window
 
     /// <summary>True while controls are being filled from saved settings; auto-save handlers ignore those changes.</summary>
     private bool _loadingSettings;
+
+    /// <summary>One engine operation (install or uninstall) at a time; all engine buttons are disabled meanwhile.</summary>
+    private bool _engineOperationInProgress;
+    private InstallableEngine? _busyEngine;
+    private bool _busyEngineUninstalling;
 
     /// <summary>True when at least one local AI engine (Basalt / llama.cpp / Ollama) is detected on this PC.</summary>
     public bool HasEngineInstalled { get; private set; }
@@ -132,8 +136,8 @@ public partial class MainWindow : Window
         {
             case MenuPage.Settings: ShowSettingsPanel(); break;
             case MenuPage.Status: ShowStatusPanel(); break;
-            case MenuPage.Ai: ShowAiPanel(); break;
-            case MenuPage.About: ShowAboutPanel(scrollToInstall: scrollToInstall); break;
+            case MenuPage.Ai: ShowAiPanel(scrollToInstall: scrollToInstall); break;
+            case MenuPage.About: ShowAboutPanel(); break;
         }
     }
 
@@ -168,7 +172,6 @@ public partial class MainWindow : Window
             ownerProvider: () => _quickChat is { IsVisible: true } ? _quickChat : this,
             log: AppendLog);
         MainChatView.Controller = _chatController;
-        _chatController.PropertyChanged += ChatController_PropertyChanged;
 
         // Network chat on the LAN (page served while the app is open).
         _webChat = new WebChatServer(
@@ -189,7 +192,6 @@ public partial class MainWindow : Window
             server: _server,
             webChat: _webChat,
             chat: _chatController,
-            resources: _resources,
             modelNameForChat: modelNameForChat);
         _statusView.CloseRequested += CloseStatusPanel;
         _statusView.PopOutRequested += OpenStatusWindow;
@@ -281,7 +283,7 @@ public partial class MainWindow : Window
 
         if (!HasEngineInstalled)
         {
-            AppendLog("[app] No local AI engine found on this PC. Install Basalt, llama.cpp or Ollama (step-by-step instructions are in About in the ☰ menu), then press Re-check. Server and chat controls stay disabled until an engine is detected (or switch to Remote in Settings).");
+            AppendLog("[app] No local AI engine found on this PC. Install an engine from the AI panel in the ☰ menu, then press Re-check. Server and chat controls stay disabled until an engine is detected (or switch to Remote in Settings).");
             return;
         }
 
@@ -767,8 +769,8 @@ public partial class MainWindow : Window
 
         if (!HasEngineInstalled)
         {
-            AppendLog("[app] No local AI engine is installed on this PC, so the server cannot start. Install Basalt, llama.cpp or Ollama: see About in the ☰ menu.");
-            if (!silent) ShowAboutPanel(scrollToInstall: true);
+            AppendLog("[app] No local AI engine is installed on this PC, so the server cannot start. Install an engine from the AI panel in the ☰ menu.");
+            if (!silent) ShowAiPanel(scrollToInstall: true);
             return;
         }
 
@@ -909,7 +911,7 @@ public partial class MainWindow : Window
         {
             StatusText.Text = "No AI engine found";
             StatusDot.Fill = (Brush)FindResource("DangerBrush");
-            ServerDetailText.Text = "Install a local AI engine, see About in the ☰ menu";
+            ServerDetailText.Text = "Install a local AI engine, see AI in the ☰ menu";
             _chatController.Subtitle = "No AI engine installed";
             ToggleBtn.Content = "Start";
             ToggleBtn.Style = (Style)FindResource("AccentButton");
@@ -1722,27 +1724,24 @@ public partial class MainWindow : Window
         SettingsPanel.BeginAnimation(WidthProperty, animation);
     }
 
-    private void ShowAboutPanel(bool scrollToInstall = false)
+    private void ShowAboutPanel()
     {
         // Switching tabs: contract the currently open tab first (see ShowSettingsPanel).
         if (_activeMenuPage == MenuPage.Settings)
         {
             _pendingMenuPage = MenuPage.About;
-            _pendingScrollToInstall = scrollToInstall;
             HideSettingsPanel(animate: true, onHidden: ShowPendingPanel);
             return;
         }
         if (_activeMenuPage == MenuPage.Status)
         {
             _pendingMenuPage = MenuPage.About;
-            _pendingScrollToInstall = scrollToInstall;
             HideStatusPanel(animate: true, onHidden: ShowPendingPanel);
             return;
         }
         if (_activeMenuPage == MenuPage.Ai)
         {
             _pendingMenuPage = MenuPage.About;
-            _pendingScrollToInstall = scrollToInstall;
             HideAiPanel(animate: true, onHidden: ShowPendingPanel);
             return;
         }
@@ -1772,12 +1771,6 @@ public partial class MainWindow : Window
         AboutPanel.BeginAnimation(WidthProperty, showAnimation);
         UpdateMenuButtonState();
         UpdateMenuTabStates();
-
-        if (scrollToInstall)
-        {
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => InstallGuideHeading.BringIntoView()));
-        }
-
     }
 
     private async Task LoadPcSpecsAsync()
@@ -2062,24 +2055,27 @@ public partial class MainWindow : Window
         StatusPanel.BeginAnimation(WidthProperty, animation);
     }
 
-    private void ShowAiPanel()
+    private void ShowAiPanel(bool scrollToInstall = false)
     {
         // Switching tabs: contract the currently open tab first (see ShowSettingsPanel).
         if (_activeMenuPage == MenuPage.Settings)
         {
             _pendingMenuPage = MenuPage.Ai;
+            _pendingScrollToInstall = scrollToInstall;
             HideSettingsPanel(animate: true, onHidden: ShowPendingPanel);
             return;
         }
         if (_activeMenuPage == MenuPage.Status)
         {
             _pendingMenuPage = MenuPage.Ai;
+            _pendingScrollToInstall = scrollToInstall;
             HideStatusPanel(animate: true, onHidden: ShowPendingPanel);
             return;
         }
         if (_activeMenuPage == MenuPage.About)
         {
             _pendingMenuPage = MenuPage.Ai;
+            _pendingScrollToInstall = scrollToInstall;
             HideAboutPanel(animate: true, onHidden: ShowPendingPanel);
             return;
         }
@@ -2089,6 +2085,7 @@ public partial class MainWindow : Window
         HideStatusPanel(animate: false);
         HideAboutPanel(animate: false);
         LoadSettingsIntoPanel();
+        RefreshEngineInstallUi();
 
         _activeMenuPage = MenuPage.Ai;
         UpdatePanelWidths();
@@ -2108,6 +2105,11 @@ public partial class MainWindow : Window
         AiPanel.BeginAnimation(WidthProperty, showAnimation);
         UpdateMenuButtonState();
         UpdateMenuTabStates();
+
+        if (scrollToInstall)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => EngineInstallCard.BringIntoView()));
+        }
     }
 
     private void HideAiPanel(bool animate = true, Action? onHidden = null)
@@ -2169,7 +2171,6 @@ public partial class MainWindow : Window
                 server: _server,
                 webChat: _webChat,
                 chat: _chatController,
-                resources: _resources,
                 modelNameForChat: GetModelNameForChat);
             _statusPopupView = popupView;
             // The pop-out window has its own title bar + Close header; hide the panel's
@@ -2196,7 +2197,262 @@ public partial class MainWindow : Window
         if (!_pcSpecsLoaded && !_pcSpecsLoading) _ = LoadPcSpecsAsync();
     }
 
-    private void OpenInstallGuide_Click(object sender, RoutedEventArgs e) => ShowAboutPanel(scrollToInstall: true);
+    private void OpenInstallGuide_Click(object sender, RoutedEventArgs e) => ShowAiPanel(scrollToInstall: true);
+
+    /// <summary>
+    /// Reflects which of the engines offered on About are already available on
+    /// this PC. Installed engines offer Uninstall; the others offer Install.
+    /// </summary>
+    private void RefreshEngineInstallUi()
+    {
+        var settings = _settingsService.Settings;
+        var basalt = IsEngineInstalled(InstallableEngine.Basalt, settings);
+        var llama = IsEngineInstalled(InstallableEngine.LlamaCpp, settings);
+        var strataPath = StrataLocator.FindStrata(settings.EnginesFolder, settings.StrataExePath);
+        var strata = strataPath is not null;
+        if (strataPath is not null &&
+            !string.Equals(strataPath, settings.StrataExePath, StringComparison.OrdinalIgnoreCase))
+        {
+            settings.StrataExePath = strataPath;
+            _settingsService.Save();
+        }
+
+        SetInstallButton(InstallBasaltButton, InstallableEngine.Basalt, basalt);
+        SetInstallButton(InstallLlamaCppButton, InstallableEngine.LlamaCpp, llama);
+        SetInstallButton(InstallStrataButton, InstallableEngine.Strata, strata);
+    }
+
+    private static bool IsEngineInstalled(InstallableEngine engine, AppSettings settings) => engine switch
+    {
+        InstallableEngine.Basalt => FindEngineExecutable(EngineKind.Basalt, settings) is not null,
+        InstallableEngine.LlamaCpp => FindEngineExecutable(EngineKind.LlamaCpp, settings) is not null,
+        InstallableEngine.Strata => StrataLocator.FindStrata(settings.EnginesFolder, settings.StrataExePath) is not null,
+        _ => false
+    };
+
+    private static string? FindEngineExecutable(EngineKind kind, AppSettings settings)
+    {
+        try
+        {
+            return EngineCatalog.Get(kind).FindExecutable(settings);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void SetInstallButton(Button button, InstallableEngine engine, bool installed)
+    {
+        var busy = _engineOperationInProgress && _busyEngine == engine;
+        button.Content = busy
+            ? (_busyEngineUninstalling ? "Uninstalling..." : "Installing...")
+            : installed ? "Uninstall" : "Install";
+        button.IsEnabled = !_engineOperationInProgress;
+
+        // Installed engines offer a neutral Uninstall action; Install keeps the accent.
+        var styleKey = installed ? "BaseButton" : "AccentButton";
+        if (TryFindResource(styleKey) is Style style) button.Style = style;
+    }
+
+    private async void EngineAction_Click(object sender, RoutedEventArgs e)
+    {
+        if (_engineOperationInProgress ||
+            sender is not Button { Tag: string tag } ||
+            !Enum.TryParse<InstallableEngine>(tag, out var engine))
+        {
+            return;
+        }
+
+        if (IsEngineInstalled(engine, _settingsService.Settings))
+        {
+            await UninstallEngineAsync(engine);
+        }
+        else
+        {
+            await InstallEngineAsync(engine);
+        }
+    }
+
+    private async Task InstallEngineAsync(InstallableEngine engine)
+    {
+        var settings = _settingsService.Settings;
+        var root = settings.EnginesFolder;
+        var name = EngineInstallCatalog.DisplayName(engine);
+        var target = Path.Combine(root, EngineInstallCatalog.TargetFolderName(engine));
+        var answer = ConfirmDialog.Ask(
+            this,
+            "Install " + name + "?",
+            "Install " + name + " in:\n\n" + target +
+            "\n\nThe app will download the official release and install it there. " +
+            "You can change the Engines folder in Settings -> General.",
+            approveText: "Install",
+            denyText: "Cancel");
+
+        if (answer != ConfirmResult.Approve) return;
+
+        BeginEngineOperation(engine, uninstalling: false, "Preparing " + name + "...");
+        AppendLog("[install] Installing " + name + " in \"" + target + "\".");
+
+        var progress = new Progress<string>(message =>
+        {
+            EngineInstallStatusText.Text = message;
+            AppendLog("[install] " + message);
+        });
+
+        try
+        {
+            var installedPath = await _engineInstaller.InstallAsync(engine, root, progress);
+            var detected = EngineCatalog.Detect(settings);
+            if (engine == InstallableEngine.Strata)
+            {
+                settings.StrataExePath = StrataLocator.FindStrata(root, null) ?? "";
+            }
+
+            AlignEngineKindWithDetected(detected);
+
+            _settingsService.Save();
+            UpdateEngineAvailabilityUi(detected);
+            _ = RefreshModelsAsync();
+            LoadSettingsIntoPanel();
+            UpdateServerUi();
+
+            EngineInstallStatusText.Text = name + " installed in " + installedPath + ".";
+            AppendLog("[install] " + name + " installed in \"" + installedPath + "\".");
+        }
+        catch (Exception ex)
+        {
+            EngineInstallStatusText.Text = "Could not install " + name + ": " + ex.Message;
+            AppendLog("[install] " + name + " install failed: " + ex.Message);
+            MessageBox.Show(
+                this,
+                "Could not install " + name + ".\n\n" + ex.Message,
+                "Install " + name,
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+        finally
+        {
+            EndEngineOperation();
+        }
+    }
+
+    private async Task UninstallEngineAsync(InstallableEngine engine)
+    {
+        var settings = _settingsService.Settings;
+        var root = settings.EnginesFolder;
+        var name = EngineInstallCatalog.DisplayName(engine);
+        var installedPath = engine switch
+        {
+            InstallableEngine.Basalt => FindEngineExecutable(EngineKind.Basalt, settings),
+            InstallableEngine.LlamaCpp => FindEngineExecutable(EngineKind.LlamaCpp, settings),
+            InstallableEngine.Strata => StrataLocator.FindStrata(settings.EnginesFolder, settings.StrataExePath),
+            _ => null
+        };
+
+        string target;
+        try
+        {
+            target = _engineInstaller.ResolveEngineFolder(engine, root, installedPath);
+        }
+        catch (Exception ex)
+        {
+            EngineInstallStatusText.Visibility = Visibility.Visible;
+            EngineInstallStatusText.Text = "Could not uninstall " + name + ": " + ex.Message;
+            AppendLog("[install] " + name + " uninstall failed: " + ex.Message);
+            MessageBox.Show(
+                this,
+                "Could not uninstall " + name + ".\n\n" + ex.Message,
+                "Uninstall " + name,
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+            return;
+        }
+
+        var answer = ConfirmDialog.Ask(
+            this,
+            "Uninstall " + name + "?",
+            "Uninstall " + name + " from:\n\n" + target +
+            "\n\nThis removes the engine's folder. Models, other engines and files outside it are not touched.",
+            approveText: "Uninstall",
+            denyText: "Cancel");
+
+        if (answer != ConfirmResult.Approve) return;
+
+        BeginEngineOperation(engine, uninstalling: true, "Uninstalling " + name + "...");
+        AppendLog("[install] Uninstalling " + name + " from \"" + target + "\".");
+
+        try
+        {
+            var removedPath = await Task.Run(() => _engineInstaller.Uninstall(engine, root, installedPath));
+            switch (engine)
+            {
+                case InstallableEngine.Basalt:
+                    settings.BasaltExePath = "";
+                    break;
+                case InstallableEngine.LlamaCpp:
+                    settings.LlamaExePath = "";
+                    break;
+                case InstallableEngine.Strata:
+                    settings.StrataExePath = "";
+                    break;
+            }
+
+            var detected = EngineCatalog.Detect(settings);
+            if (engine == InstallableEngine.Strata)
+            {
+                settings.StrataExePath = StrataLocator.FindStrata(root, null) ?? "";
+            }
+
+            AlignEngineKindWithDetected(detected);
+
+            _settingsService.Save();
+            UpdateEngineAvailabilityUi(detected);
+            _ = RefreshModelsAsync();
+            LoadSettingsIntoPanel();
+            UpdateServerUi();
+
+            EngineInstallStatusText.Text = name + " uninstalled from " + removedPath + ".";
+            AppendLog("[install] " + name + " uninstalled from \"" + removedPath + "\".");
+        }
+        catch (Exception ex)
+        {
+            EngineInstallStatusText.Text = "Could not uninstall " + name + ": " + ex.Message;
+            AppendLog("[install] " + name + " uninstall failed: " + ex.Message);
+            MessageBox.Show(
+                this,
+                "Could not uninstall " + name + ".\n\n" + ex.Message,
+                "Uninstall " + name,
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+        }
+        finally
+        {
+            EndEngineOperation();
+        }
+    }
+
+    private void BeginEngineOperation(InstallableEngine engine, bool uninstalling, string status)
+    {
+        _engineOperationInProgress = true;
+        _busyEngine = engine;
+        _busyEngineUninstalling = uninstalling;
+        RefreshEngineInstallUi();
+        EnginesFolderBox.IsEnabled = false;
+        EnginesBrowseBtn.IsEnabled = false;
+        EngineInstallStatusText.Visibility = Visibility.Visible;
+        EngineInstallStatusText.Text = status;
+    }
+
+    private void EndEngineOperation()
+    {
+        _engineOperationInProgress = false;
+        _busyEngine = null;
+        _busyEngineUninstalling = false;
+        RefreshEngineInstallUi();
+        EnginesFolderBox.IsEnabled = true;
+        EnginesBrowseBtn.IsEnabled = true;
+    }
 
     /// <summary>
     /// Re-runs engine detection (after the user installs an engine while the app is open),
@@ -2208,11 +2464,7 @@ public partial class MainWindow : Window
         var settings = _settingsService.Settings;
         var detected = EngineCatalog.Detect(settings);
 
-        if (detected.Count > 0 &&
-            (!Enum.TryParse<EngineKind>(settings.EngineKind, out var selected) || !detected.Contains(selected)))
-        {
-            settings.EngineKind = detected[0].ToString();
-        }
+        AlignEngineKindWithDetected(detected);
 
         _settingsService.Save();
 
@@ -2220,17 +2472,18 @@ public partial class MainWindow : Window
         _ = RefreshModelsAsync();
         LoadSettingsIntoPanel();
         UpdateServerUi();
+        RefreshEngineInstallUi();
 
         AppendLog(HasEngineInstalled
             ? "[app] Local AI engine found: " + string.Join(", ", detected.Select(k => EngineCatalog.Get(k).DisplayName)) + ". Server controls are now enabled."
-            : "[app] Still no local AI engine found. Install Basalt, llama.cpp or Ollama (see About), then press Re-check again.");
+            : "[app] Still no local AI engine found. Install one from the AI panel, then press Re-check again.");
     }
 
     /// <summary>
     /// Detects installed engines and reflects the result in the UI: with no engine
     /// found, the warning banner shows and every server/chat control is disabled.
     /// The ☰ menu, the About/Settings panels and the banner's buttons stay enabled
-    /// so the user can read the install steps and recover without restarting.
+    /// so the user can install an engine and recover without restarting.
     /// </summary>
     private void UpdateEngineAvailabilityUi(List<EngineKind>? detected = null)
     {
@@ -2257,34 +2510,21 @@ public partial class MainWindow : Window
         tray?.SetRemoteMode(settings.IsRemoteMode);
     }
 
-    private void ExternalLink_RequestNavigate(object sender, RequestNavigateEventArgs e)
+    /// <summary>
+    /// Keeps the selected engine in step with what is installed: if the stored engine
+    /// is missing while another was detected, switches to the first detected engine
+    /// (and its port). Returns true when it changed the settings.
+    /// </summary>
+    private bool AlignEngineKindWithDetected(IReadOnlyList<EngineKind> detected)
     {
-        try
-        {
-            Process.Start(new ProcessStartInfo(e.Uri.AbsoluteUri) { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            AppendLog("[app] Could not open " + e.Uri.AbsoluteUri + ": " + ex.Message);
-        }
+        var settings = _settingsService.Settings;
+        var choices = EngineCatalog.SelectableEngines(detected);
+        var selected = EngineCatalog.ResolveSelection(settings.EngineKindValue, choices);
+        if (selected is null || selected.Value == settings.EngineKindValue) return false;
 
-        e.Handled = true;
-    }
-
-    /// <summary>Copies a PowerShell command (the hyperlink's Tag) to the clipboard; link keywords open downloads instead.</summary>
-    private void CopyCommand_Click(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Hyperlink { Tag: string command } || string.IsNullOrWhiteSpace(command)) return;
-
-        try
-        {
-            Clipboard.SetText(command);
-            AppendLog($"[app] Copied to clipboard: {command}");
-        }
-        catch (Exception ex)
-        {
-            AppendLog("[app] Could not copy command: " + ex.Message);
-        }
+        settings.EngineKind = selected.Value.ToString();
+        settings.Port = EngineCatalog.Get(selected.Value).DefaultPort;
+        return true;
     }
 
     private void LoadSettingsIntoPanel()
@@ -2294,16 +2534,35 @@ public partial class MainWindow : Window
 
         var settings = _settingsService.Settings;
 
-        EngineCombo.Items.Clear();
         var detected = EngineCatalog.Detect(settings);
-        foreach (var kind in new[] { EngineKind.Basalt, EngineKind.LlamaCpp, EngineKind.Ollama })
+        if (AlignEngineKindWithDetected(detected)) _settingsService.Save();
+
+        EngineCombo.Items.Clear();
+        var choices = EngineCatalog.SelectableEngines(detected);
+        if (choices.Count == 0)
         {
-            var label = EngineCatalog.Get(kind).DisplayName + (detected.Contains(kind) ? "" : " (not found)");
-            EngineCombo.Items.Add(label);
+            EngineCombo.Items.Add(new EngineChoice { Label = "No engine installed" });
+            EngineCombo.SelectedIndex = 0;
         }
-        EngineCombo.SelectedIndex = (int)settings.EngineKindValue;
+        else
+        {
+            foreach (var kind in choices)
+            {
+                EngineCombo.Items.Add(new EngineChoice
+                {
+                    Kind = kind,
+                    Label = EngineCatalog.Get(kind).DisplayName
+                });
+            }
+            var selectedKind = EngineCatalog.ResolveSelection(settings.EngineKindValue, choices);
+            EngineCombo.SelectedItem = EngineCombo.Items
+                .OfType<EngineChoice>()
+                .FirstOrDefault(c => c.Kind == selectedKind)
+                ?? EngineCombo.Items[0];
+        }
 
         ModelsFolderBox.Text = SettingsService.DisplayPath(settings.ModelsFolder);
+        EnginesFolderBox.Text = SettingsService.DisplayPath(settings.EnginesFolder);
         ResourcesFolderBox.Text = SettingsService.DisplayPath(settings.ResourcesFolder);
         PortBox.Text = EffectivePort(settings).ToString(CultureInfo.InvariantCulture);
 
@@ -2333,7 +2592,6 @@ public partial class MainWindow : Window
         MinimizeToTrayCheck.IsChecked = settings.MinimizeToTrayOnMinimize;
         MinimizeOnCloseCheck.IsChecked = settings.MinimizeToTrayOnClose;
         AlwaysOnTopCheck.IsChecked = settings.AlwaysOnTop;
-        KeepOnTopDuringTaskCheck.IsChecked = settings.KeepWindowOnTopDuringTask;
         BypassConfirmationsCheck.IsChecked = settings.BypassToolConfirmations;
         WebChatEnabledCheck.IsChecked = settings.WebChatEnabled;
         WebChatLoopbackCheck.IsChecked = settings.WebChatLoopbackOnly;
@@ -2393,10 +2651,11 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Shows/hides the remote profile. The local server settings are merged into the
-    /// AI SOURCE section: in Local mode the AI engine, models folder, port, max
-    /// context, temperature and max tokens show; in Remote mode they hide (the
-    /// Resources folder and System Operation settings apply in both modes).
+    /// Shows/hides the remote profile in the AI panel. The local server settings are
+    /// merged into the AI SOURCE/Models panels: in Local mode the AI engine, model
+    /// picker, port, max context, temperature and max tokens show; in Remote mode
+    /// they hide (the folder settings in Settings → General and the other settings
+    /// apply in both modes).
     /// </summary>
     private void UpdateAiSourceUi()
     {
@@ -2413,8 +2672,6 @@ public partial class MainWindow : Window
         AutoEngineStatusText.Visibility = remote || string.IsNullOrWhiteSpace(AutoEngineStatusText.Text)
             ? Visibility.Collapsed
             : Visibility.Visible;
-        ModelsFolderLabel.Visibility = localVisibility;
-        ModelsFolderGrid.Visibility = localVisibility;
         ModelSectionPanel.Visibility = localVisibility;
         // ServerSectionHint removed; its text lives in the EngineCombo/PortBox tooltips.
         PortLabel.Visibility = localVisibility;
@@ -2431,8 +2688,12 @@ public partial class MainWindow : Window
         UpdateKvFormatUi();
         UpdateRecommendationLabels();
         // Auto button lives in EngineGrid above; no extra status text to avoid layout shift.
-        // The Resources folder reloads immediately (no restart) and is used in both
-        // modes, so it stays editable even in Remote mode / while the server runs.
+        // The Engines, Models and Resources folders are app-wide settings independent
+        // of the running engine / AI source, so they stay editable like Resources.
+        ModelsFolderBox.IsEnabled = true;
+        ModelsBrowseBtn.IsEnabled = true;
+        EnginesFolderBox.IsEnabled = !_engineOperationInProgress;
+        EnginesBrowseBtn.IsEnabled = !_engineOperationInProgress;
         ResourcesFolderBox.IsEnabled = true;
         ResourcesBrowseBtn.IsEnabled = true;
         PortBox.IsEnabled = !remote;
@@ -2443,24 +2704,26 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// While the local server is running (or starting), AI-engine-related settings are
-    /// locked, engine, AI source (switching would stop the server), models folder and
-    /// max context (a launch-time parameter). They re-enable when the server stops.
+    /// locked: engine, AI source (switching would stop the server) and max context
+    /// (a launch-time parameter). They re-enable when the server stops.
     /// Per-request settings (temperature, max tokens, agent limit, system prompt) and
-    /// the Resources folder (reloads immediately) stay editable.
+    /// the folder settings in Settings → General stay editable.
     /// </summary>
     private void UpdateEngineSettingsLock()
     {
         var remote = _settingsService.Settings.IsRemoteMode;
         var locked = !remote && _server.State is ServerState.Running or ServerState.Starting;
 
-        EngineCombo.IsEnabled = !remote && !locked;
+        EngineCombo.IsEnabled = !remote && !locked && HasEngineInstalled;
         AiSourceCombo.IsEnabled = !locked;
-        ModelsFolderBox.IsEnabled = !remote && !locked;
-        ModelsBrowseBtn.IsEnabled = !remote && !locked;
         ContextCombo.IsEnabled = !locked;
         KvFormatCombo.IsEnabled = !locked;
 
-        EngineCombo.ToolTip = locked ? "Stop the server to change the AI engine." : null;
+        EngineCombo.ToolTip = locked
+            ? "Stop the server to change the AI engine."
+            : !HasEngineInstalled
+                ? "No local AI engine installed. Use Local Engines above to install one."
+                : null;
         ContextCombo.ToolTip = locked
             ? "Max context is set when the server starts: stop the server to change it."
             : "Applied when the server starts. KV is elastic: longer context only uses more memory as the conversation grows.";
@@ -2660,6 +2923,21 @@ public partial class MainWindow : Window
         ApplyModelsFolder(dialog.FolderName);
     }
 
+    private void BrowseEnginesFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Select the Engines folder"
+        };
+
+        var enginesInitial = SettingsService.ResolveRuntimePath(EnginesFolderBox.Text);
+        if (Directory.Exists(enginesInitial)) dialog.InitialDirectory = enginesInitial;
+        if (dialog.ShowDialog(this) != true) return;
+
+        EnginesFolderBox.Text = SettingsService.DisplayPath(dialog.FolderName);
+        ApplyEnginesFolder(dialog.FolderName);
+    }
+
     private void BrowseResourcesFolder_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFolderDialog
@@ -2685,20 +2963,27 @@ public partial class MainWindow : Window
     private void EngineCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_loadingSettings) return;
-        if (EngineCombo.SelectedIndex < 0) return;
+        if (EngineCombo.SelectedItem is not EngineChoice { Kind: { } selectedKind }) return;
 
         var settings = _settingsService.Settings;
-        var kind = ((EngineKind)EngineCombo.SelectedIndex).ToString();
+        var kind = selectedKind.ToString();
         if (string.Equals(kind, settings.EngineKind, StringComparison.OrdinalIgnoreCase)) return;
 
         settings.EngineKind = kind;
-        settings.Port = EngineCatalog.Get(settings.EngineKindValue).DefaultPort;
+        settings.Port = EngineCatalog.Get(selectedKind).DefaultPort;
         _settingsService.Save();
 
         UpdateKvFormatUi();
         UpdateRecommendationLabels();
         _ = RefreshModelsAsync();
         AppendLog("[app] Engine changed. Restart the server to apply.");
+    }
+
+    private sealed class EngineChoice
+    {
+        public EngineKind? Kind { get; init; }
+        public string Label { get; init; } = "";
+        public override string ToString() => Label;
     }
 
     private void ContextCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -3008,7 +3293,6 @@ public partial class MainWindow : Window
         settings.MinimizeToTrayOnMinimize = MinimizeToTrayCheck.IsChecked == true;
         settings.MinimizeToTrayOnClose = MinimizeOnCloseCheck.IsChecked == true;
         settings.AlwaysOnTop = AlwaysOnTopCheck.IsChecked == true;
-        settings.KeepWindowOnTopDuringTask = KeepOnTopDuringTaskCheck.IsChecked == true;
         settings.BypassToolConfirmations = BypassConfirmationsCheck.IsChecked == true;
         settings.WebChatEnabled = WebChatEnabledCheck.IsChecked == true;
         settings.WebChatLoopbackOnly = WebChatLoopbackCheck.IsChecked == true;
@@ -3018,30 +3302,14 @@ public partial class MainWindow : Window
         _settingsService.Save();
         StartupManager.Apply(settings.RunAtStartup);
         UpdateWebChatServer();
-        // Always on top and "keep on top while a task runs" apply immediately.
+        // Always on top applies immediately.
         UpdateTaskTopmost();
     }
 
-    private void ChatController_PropertyChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        if (e.PropertyName is nameof(ChatController.IsStreaming) or null or "") UpdateTaskTopmost();
-    }
-
-    /// <summary>
-    /// While a task/reply runs and the setting is on, the visible chat window stays on
-    /// top so progress (plan/activity) can be watched while the task operates other
-    /// apps: the main window joins the topmost band (the quick-chat popup is always
-    /// topmost and instead stays visible - see QuickChatWindow.HideOnFocusLoss).
-    /// Topmost only changes z-order, never focus, so it cannot steal input from the
-    /// app the task is operating. Restores the normal z-order when the task ends.
-    /// </summary>
+    /// <summary>Applies the "Always on top" preference to the main window.</summary>
     private void UpdateTaskTopmost()
     {
-        var settings = _settingsService.Settings;
-        var wantMainTopmost = settings.AlwaysOnTop
-                              || (settings.KeepWindowOnTopDuringTask
-                                  && _chatController.IsStreaming
-                                  && !_quickChat.IsVisible);
+        var wantMainTopmost = _settingsService.Settings.AlwaysOnTop;
         if (Topmost != wantMainTopmost) Topmost = wantMainTopmost;
     }
 
@@ -3137,7 +3405,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        // Relative entries ("AiModels", "Resources", …) are next to the exe;
+        // Relative entries ("Models", "Engines", "Resources", …) are next to the exe;
         // a full path points anywhere else. Settings keep the absolute form.
         var folder = SettingsService.ResolveRuntimePath(text);
 
@@ -3153,6 +3421,47 @@ public partial class MainWindow : Window
 
         _ = RefreshModelsAsync();
         AppendLog("[app] Models folder changed. Restart the server to apply.");
+    }
+
+    private void EnginesFolderBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyEnginesFolder(EnginesFolderBox.Text);
+    }
+
+    private void ApplyEnginesFolder(string? text)
+    {
+        var settings = _settingsService.Settings;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            EnginesFolderBox.Text = SettingsService.DisplayPath(settings.EnginesFolder);
+            return;
+        }
+
+        string folder;
+        try
+        {
+            folder = SettingsService.ResolveRuntimePath(text);
+            Directory.CreateDirectory(folder);
+        }
+        catch (Exception ex)
+        {
+            EnginesFolderBox.Text = SettingsService.DisplayPath(settings.EnginesFolder);
+            ShowSettingsError("Could not use that Engines folder: " + ex.Message);
+            return;
+        }
+
+        if (string.Equals(folder, settings.EnginesFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            EnginesFolderBox.Text = SettingsService.DisplayPath(folder);
+            return;
+        }
+
+        settings.EnginesFolder = folder;
+        _settingsService.Save();
+        EnginesFolderBox.Text = SettingsService.DisplayPath(folder);
+        RefreshEngineInstallUi();
+        AppendLog("[app] Engines folder changed to \"" + folder + "\".");
     }
 
     private void ResourcesFolderBox_LostFocus(object sender, RoutedEventArgs e)
@@ -3230,6 +3539,11 @@ public partial class MainWindow : Window
             defaults.ModelsFolder = SettingsService.ResolveRuntimePath(SettingsService.DefaultModelsFolderName);
         }
 
+        if (string.IsNullOrWhiteSpace(defaults.EnginesFolder))
+        {
+            defaults.EnginesFolder = SettingsService.ResolveRuntimePath(SettingsService.DefaultEnginesFolderName);
+        }
+
         if (string.IsNullOrWhiteSpace(defaults.ResourcesFolder))
         {
             defaults.ResourcesFolder = SettingsService.ResolveRuntimePath(SettingsService.DefaultResourcesFolderName);
@@ -3251,6 +3565,7 @@ public partial class MainWindow : Window
 
         settings.EngineKind = defaults.EngineKind;
         settings.ModelsFolder = defaults.ModelsFolder;
+        settings.EnginesFolder = defaults.EnginesFolder;
         settings.ResourcesFolder = defaults.ResourcesFolder;
         settings.Port = defaults.Port;
         settings.ContextSize = defaults.ContextSize;
@@ -3265,7 +3580,6 @@ public partial class MainWindow : Window
         settings.MinimizeToTrayOnMinimize = defaults.MinimizeToTrayOnMinimize;
         settings.MinimizeToTrayOnClose = defaults.MinimizeToTrayOnClose;
         settings.AlwaysOnTop = defaults.AlwaysOnTop;
-        settings.KeepWindowOnTopDuringTask = defaults.KeepWindowOnTopDuringTask;
         settings.BypassToolConfirmations = defaults.BypassToolConfirmations;
         settings.WebChatEnabled = defaults.WebChatEnabled;
         settings.WebChatLoopbackOnly = defaults.WebChatLoopbackOnly;
@@ -3306,6 +3620,7 @@ public partial class MainWindow : Window
         }
 
         LoadSettingsIntoPanel();
+        RefreshEngineInstallUi();
         _ = RefreshModelsAsync();
         UpdateServerUi();
         UpdateWebChatServer();
