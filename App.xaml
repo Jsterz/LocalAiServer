@@ -71,11 +71,7 @@
             <!-- Design tokens (shared metrics) -->
             <sys:Double x:Key="InputHeight">36</sys:Double>
             <Thickness x:Key="InputPadding">10,7</Thickness>
-            <CornerRadius x:Key="InputCornerRadius">8</CornerRadius>
             <sys:Double x:Key="InputFontSize">12.5</sys:Double>
-            <Thickness x:Key="InputBorderThickness">1</Thickness>
-            <CornerRadius x:Key="CardCornerRadius">10</CornerRadius>
-            <Thickness x:Key="CardPadding">14,12</Thickness>
 
             <!-- Scrollbar -->
             <Style TargetType="ScrollBar">
