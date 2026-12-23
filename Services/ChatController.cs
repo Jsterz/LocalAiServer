@@ -830,25 +830,30 @@ public sealed class ChatController : INotifyPropertyChanged
         if (spoken.Length == 0) return;
         if (spoken.Length > 4000) spoken = spoken[..4000];
         CancelSpeech();
-        _ = Task.Run(() =>
+        _ = Task.Run(() => SpeakCoreAsync(spoken));
+    }
+
+    private async Task SpeakCoreAsync(string spoken)
+    {
+        SpeechSynthesizer? synthesizer = null;
+        try
         {
-            SpeechSynthesizer? synthesizer = null;
-            try
-            {
-                synthesizer = new SpeechSynthesizer { Volume = 100, Rate = 0 };
-                _activeSynthesizer = synthesizer;
-                synthesizer.Speak(spoken);
-            }
-            catch (Exception ex)
-            {
-                _log("[app] Speak replies failed (no speech voice available?): " + ex.Message);
-            }
-            finally
-            {
-                if (ReferenceEquals(_activeSynthesizer, synthesizer)) _activeSynthesizer = null;
-                synthesizer?.Dispose();
-            }
-        });
+            synthesizer = new SpeechSynthesizer { Volume = 100, Rate = 0 };
+            _activeSynthesizer = synthesizer;
+            var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            synthesizer.SpeakCompleted += (_, _) => completed.TrySetResult();
+            synthesizer.SpeakAsync(spoken);
+            await completed.Task;
+        }
+        catch (Exception ex)
+        {
+            _log("[app] Speak replies failed (no speech voice available?): " + ex.Message);
+        }
+        finally
+        {
+            if (ReferenceEquals(_activeSynthesizer, synthesizer)) _activeSynthesizer = null;
+            synthesizer?.Dispose();
+        }
     }
 
     private void CancelSpeech()

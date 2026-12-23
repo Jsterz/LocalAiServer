@@ -29,7 +29,7 @@
 - Pause for user: yes (changes threading behavior). Hand-test: run the app, open `http://127.0.0.1:8081` (or from another LAN device), with Settings → Network Chat → "Allow network chat to READ this PC" ON: ask the web chat for a directory listing and a screenshot and confirm both work and return content; while a desktop reply is streaming, trigger a web-chat read tool and confirm the desktop bubble text is not corrupted; run one desktop task with tools and confirm action status lines still appear under the bubble. Check the Visual Studio Output window for binding errors.
   - Done: added `recordDesktopReplyState` gating to `ExecuteToolAsync`, lambda adapter at the desktop call site, `HasToolBoundaryForTest` accessor, 2 regression tests. Build 0 errors; 667 tests pass; reviewer PASS.
 
-## [ ] Slice 2: Bug — speech replies cannot be cancelled and overlap
+## [x] Slice 2: Bug — speech replies cannot be cancelled and overlap
 - Owner: backend
 - Files: `Services/ChatController.cs` (edit)
 - Requirements:
@@ -41,6 +41,7 @@
 - Acceptance: `dotnet build C:\GitHub\LocalAiServer\LocalAiServer.slnx -c Debug` succeeds and `dotnet test C:\GitHub\LocalAiServer\LocalAiServer.slnx -c Debug` passes (no new test — speech audio cannot be unit-tested deterministically).
 - Verify: reviewer + preflight
 - Pause for user: yes (changes threading behavior). Hand-test: turn on Speak replies, send a message → speech plays; press Esc mid-speech → speech stops (previously it kept talking); send another message while speaking → old speech stops and only the new one plays; toggle Speak replies off mid-speech → speech stops. Check the Visual Studio Output window for binding errors.
+  - Done: new `SpeakCoreAsync` (SpeakAsync + SpeakCompleted TCS) replaces blocking `Speak`; cancel/overlap now works. Build 0 errors; 667 tests pass; reviewer PASS.
 
 ## [ ] Slice 3: Dead code — remove 4 unused design tokens from App.xaml
 - Owner: frontend
