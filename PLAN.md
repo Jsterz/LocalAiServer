@@ -56,7 +56,7 @@
 - Pause for user: yes (deletes code). Hand-test: open the main window and the ☰ menu → Settings, AI, Status, About panels; confirm they look exactly as before (the tokens were unused, so nothing should shift). Check the Visual Studio Output window for binding errors.
   - Done: removed `InputCornerRadius`, `InputBorderThickness`, `CardCornerRadius`, `CardPadding` from App.xaml. XamlContractTests needed no changes. Build 0 errors; 667 tests pass; reviewer PASS.
 
-## [ ] Slice 4: Dead code — drop unused IValueConverter from MessageTextConverter
+## [x] Slice 4: Dead code — drop unused IValueConverter from MessageTextConverter
 - Owner: frontend
 - Files: `MessageTextConverter.cs` (edit)
 - Requirements:
@@ -66,6 +66,7 @@
 - Acceptance: `dotnet build ... -c Debug` succeeds; `dotnet test ... -c Debug` passes; `grep MessageTextConverter` shows no remaining `IValueConverter` reference; chat rendering unchanged.
 - Verify: reviewer + preflight
 - Pause for user: yes (deletes code). Hand-test: send a message that produces a reply containing a URL, a bold/heading markdown fragment, and a list; confirm bubble rendering (links clickable, formatting) is identical to before. Check the Visual Studio Output window for binding errors.
+  - Done: removed IValueConverter interface + Convert/ConvertBack from MessageTextConverter; BuildInlines kept for MessageInlinesBehavior. Build 0 errors; 667 tests pass; reviewer PASS.
 
 ## [ ] Slice 5: Dead code — remove unused ResponsiveCardPanel.Span attached property
 - Owner: frontend

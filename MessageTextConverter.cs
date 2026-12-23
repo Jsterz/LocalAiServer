@@ -1,8 +1,6 @@
 using System;
-using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Windows;
-using System.Windows.Data;
 using System.Windows.Documents;
 using System.Windows.Media;
 using LocalAiServer.Services;
@@ -20,7 +18,7 @@ namespace LocalAiServer;
 /// tried first, but inside the bubble's StackPanel its layout recurses until
 /// StackOverflowException in PresentationCore.)
 /// </summary>
-public sealed class MessageTextConverter : IValueConverter
+public sealed class MessageTextConverter
 {
     private static readonly Regex LinkRegex = new(
         @"\[(?<label>[^\]]+)\]\((?<md>https?://[^\s)]+)\)" +
@@ -43,9 +41,6 @@ public sealed class MessageTextConverter : IValueConverter
         paragraphIndex % 2 == 0
             ? ThemeBrush("TextBrush", Color.FromRgb(0xFF, 0xFF, 0xFF))
             : ThemeBrush("LabelBrush", Color.FromRgb(0x9E, 0x9E, 0x9E));
-
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
-        BuildInlines(value as string ?? "");
 
     /// <summary>Builds the linkified inlines for <paramref name="text"/> as a Span (used by <see cref="MessageInlinesBehavior"/>).</summary>
     public static Span BuildInlines(string text)
@@ -80,9 +75,6 @@ public sealed class MessageTextConverter : IValueConverter
 
         return span;
     }
-
-    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
-        throw new NotSupportedException("Chat text is one-way.");
 
     private static void AppendLinked(InlineCollection inlines, string text, Brush brush)
     {
