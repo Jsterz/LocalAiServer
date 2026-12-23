@@ -25,10 +25,11 @@ namespace LocalAiServer;
 
 public partial class MainWindow : Window
 {
-    private const int MaxLogLength = 200_000;
+    private const int MaxLogLength = 128_000;
     private const int MaxPendingLogLines = 10_000;
-    private const int MaxPendingLogChars = 200_000;
-    private const int MaxLogLineChars = 4_000;
+    private const int MaxPendingLogChars = 64_000;
+    private const int MaxLogLineChars = 1_024;
+    private const int MaxLogTrimKeepChars = 64_000;
 
     private readonly SettingsService _settingsService;
     private readonly EngineServerManager _server;
@@ -50,6 +51,9 @@ public partial class MainWindow : Window
     private bool _suppressAutoLoad;
     private int _refreshModelsGeneration;
 
+    // One condenser instance sits in front of the queue: progress families,
+    // repeated warnings, successful-action diagnostics and similar-line coalescing.
+    private readonly LogCondenser _logCondenser = new();
     private string? _lastLogKey;
     private int _dupLogCount;
 
@@ -188,7 +192,8 @@ public partial class MainWindow : Window
             modelNameForChat: modelNameForChat,
             ownerProvider: () => _quickChat is { IsVisible: true } ? _quickChat : this,
             log: AppendLog,
-            trainingStore: (System.Windows.Application.Current as App)?.TrainingStore);
+            trainingStore: (System.Windows.Application.Current as App)?.TrainingStore,
+            systemLogExportProvider: BuildSystemLogExportForCommand);
         MainChatView.Controller = _chatController;
 
         // Network chat on the LAN (page served while the app is open).
@@ -232,6 +237,9 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             ThemeManager.ThemeChanged -= ThemeManager_ThemeChanged;
+            // Final queue flush: release pending condenser summaries before stopping the timer.
+            FlushLogCondenser();
+            FlushPendingLog();
             _logTimer.Stop();
             _statusWindow?.ForceClose();
             _hotkey?.Dispose();
@@ -2918,6 +2926,7 @@ public partial class MainWindow : Window
         EnginesFolderBox.Text = SettingsService.DisplayPath(settings.EnginesFolder);
         ResourcesFolderBox.Text = SettingsService.DisplayPath(settings.ResourcesFolder);
         TrainingFolderBox.Text = SettingsService.DisplayPath(settings.TrainingFolder);
+        LogFolderBox.Text = SettingsService.DisplayPath(settings.LogFolder);
         UpdateTrainingStatus(settings.TrainingFolder);
         PortBox.Text = EffectivePort(settings).ToString(CultureInfo.InvariantCulture);
 
@@ -3024,6 +3033,8 @@ public partial class MainWindow : Window
         TrainingBrowseBtn.IsEnabled = true;
         TrainingOpenBtn.IsEnabled = true;
         TrainingClearBtn.IsEnabled = true;
+        LogFolderBox.IsEnabled = true;
+        LogBrowseBtn.IsEnabled = true;
         PortBox.IsEnabled = !remote;
         UpdateEngineSettingsLock();
         _chatController.RefreshAvailability();
@@ -3283,6 +3294,21 @@ public partial class MainWindow : Window
 
         TrainingFolderBox.Text = SettingsService.DisplayPath(dialog.FolderName);
         ApplyTrainingFolder(dialog.FolderName);
+    }
+
+    private void BrowseLogFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Select the log folder"
+        };
+
+        var logInitial = SettingsService.ResolveRuntimePath(LogFolderBox.Text);
+        if (Directory.Exists(logInitial)) dialog.InitialDirectory = logInitial;
+        if (dialog.ShowDialog(this) != true) return;
+
+        LogFolderBox.Text = SettingsService.DisplayPath(dialog.FolderName);
+        ApplyLogFolder(dialog.FolderName);
     }
 
     // ---------------------------------------------------------------------
@@ -3783,6 +3809,35 @@ public partial class MainWindow : Window
         AppendLog("[app] Training folder changed to \"" + folder + "\".");
     }
 
+    private void LogFolderBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyLogFolder(LogFolderBox.Text);
+    }
+
+    private void ApplyLogFolder(string? text)
+    {
+        var settings = _settingsService.Settings;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            LogFolderBox.Text = SettingsService.DisplayPath(settings.LogFolder);
+            return;
+        }
+
+        var folder = SettingsService.ResolveRuntimePath(text);
+
+        if (string.Equals(folder, settings.LogFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            LogFolderBox.Text = SettingsService.DisplayPath(folder);
+            return;
+        }
+
+        settings.LogFolder = SettingsService.EnsureLogFolder(folder);
+        _settingsService.Save();
+        LogFolderBox.Text = SettingsService.DisplayPath(settings.LogFolder);
+        AppendLog("[app] Log folder changed to \"" + settings.LogFolder + "\".");
+    }
+
     private void RebindTrainingStore(string folder)
     {
         if (System.Windows.Application.Current is not App app) return;
@@ -3954,6 +4009,7 @@ public partial class MainWindow : Window
         settings.EnginesFolder = defaults.EnginesFolder;
         settings.ResourcesFolder = defaults.ResourcesFolder;
         settings.TrainingFolder = SettingsService.EnsureTrainingFolder(defaults.TrainingFolder);
+        settings.LogFolder = SettingsService.EnsureLogFolder(defaults.LogFolder);
         settings.LastModelPath = defaults.LastModelPath;
         settings.Port = defaults.Port;
         settings.ContextSize = defaults.ContextSize;
@@ -4107,9 +4163,13 @@ public partial class MainWindow : Window
         }
 
         FlushLogSummary();
-        QueueLogLine(line);
         _lastLogKey = key;
         _dupLogCount = 0;
+
+        // All lines pass through the single condenser before reaching the queue; it
+        // coalesces progress/similar lines and emits the same "... suppressed" convention.
+        var condensed = _logCondenser.Process(line);
+        if (condensed is not null) QueueLogLine(condensed);
     }
 
     private void FlushLogSummary()
@@ -4117,6 +4177,17 @@ public partial class MainWindow : Window
         if (_dupLogCount <= 0) return;
         QueueLogLine($"    ... ({_dupLogCount} similar lines suppressed)");
         _dupLogCount = 0;
+    }
+
+    /// <summary>Emits any pending condenser summaries (repeat/progress/coalesce) into the queue.</summary>
+    private void FlushLogCondenser()
+    {
+        FlushLogSummary();
+        foreach (var line in _logCondenser.Flush())
+        {
+            if (!string.IsNullOrEmpty(line)) QueueLogLine(line);
+        }
+        _lastLogKey = null;
     }
 
     private void QueueLogLine(string line)
@@ -4177,7 +4248,7 @@ public partial class MainWindow : Window
 
     private static string TrimLogText(string text)
     {
-        var start = Math.Max(0, text.Length - 100_000);
+        var start = Math.Max(0, text.Length - MaxLogTrimKeepChars);
         // Don't split a surrogate pair at the cut; skip its trailing low surrogate.
         if (start < text.Length && char.IsLowSurrogate(text[start])) start++;
         return text[start..];
@@ -4208,6 +4279,26 @@ public partial class MainWindow : Window
         LogBoxBig.Focus();
     }
 
+    /// <summary>Full system-log text for the /export log command (flush pending lines, keep Status log synced).</summary>
+    private string BuildSystemLogExportForCommand()
+    {
+        FlushLogCondenser();
+        FlushPendingLog();
+        if (_statusView is not null) _statusView.SetLogText(_logText);
+        return _statusView?.BuildSystemLogExportText() ?? _logText;
+    }
+
+    private string DefaultLogExportDirectory()
+    {
+        try
+        {
+            var folder = SettingsService.EnsureLogFolder(_settingsService.Settings.LogFolder);
+            if (Directory.Exists(folder)) return folder;
+        }
+        catch { /* fall back to the desktop */ }
+        return Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+    }
+
     private void ExportLog_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new SaveFileDialog
@@ -4215,14 +4306,16 @@ public partial class MainWindow : Window
             Title = "Export server log",
             Filter = "Log files|*.log|Text files|*.txt|All files|*.*",
             FileName = AppInfo.SystemLogExportFileName,
-            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
+            InitialDirectory = DefaultLogExportDirectory()
         };
 
         if (dialog.ShowDialog(this) != true) return;
 
         try
         {
-            // Include any lines batched in the last 120 ms, as before batching.
+            // Release pending condenser summaries and include any lines batched in
+            // the last 120 ms, as before batching.
+            FlushLogCondenser();
             FlushPendingLog();
             File.WriteAllText(dialog.FileName, _logText);
             AppendLog($"[app] Log exported to {dialog.FileName}");

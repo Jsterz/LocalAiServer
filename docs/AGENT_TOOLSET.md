@@ -1,94 +1,120 @@
-# Agent toolset
+# Agent toolset (developer map)
 
 The desktop AI agent is offered OpenAI-compatible `tools` definitions by
 `ChatClient` and executes them through `ChatController.ExecuteToolAsync`.
 Every advertised tool has a matching dispatcher case (verified by
-`AgentToolsetTests`).
+`AgentToolsetTests`). **Authoritative catalog, permission model, macros, vision
+tiers, guardrails, training and coverage matrix:
+[AGENT_GUIDE.md](AGENT_GUIDE.md).** This file is the short developer map.
 
-## Planning
+## Where things live
 
-| Tool | Purpose |
+| Area | Source |
 | --- | --- |
-| `set_plan` | Record an ordered task plan |
-| `update_plan` | Mark a plan step `in_progress`, `done`, `failed` or `blocked` |
+| Tool definitions | `Services/ChatClient.cs` (`PcToolDefinitions`, `ResourceToolDefinitions`, `WebToolDefinitions`, `BrowserReadToolDefinitions`) |
+| Dispatcher + confirmations + network read-only | `Services/ChatController.cs` (`ExecuteToolAsync`, `ConfirmToolAsync`, `ExecuteBrowserReadToolAsync`, `BrowserReadToolNames`) |
+| Task macros | `Services/ToolMacros.cs` (`MacroRegistry`, `ToolMacros`, built-in 16 macros incl. `play_youtube_playlist` alias) |
+| Vision tiers | `Services/PcTools.Vision.cs`, `Services/PcTools.cs`, `Services/PcTools.Agent.cs`, `Services/BrowserAutomation.cs` |
+| Loop/verification guards | `Services/ChatClient.cs` (`StreamRoundsAsync`), `Services/ChatController.cs`, `Services/PcTools.Agent.cs` |
+| Training | `Services/TrainingStore.cs`, `Services/TrainingIntegration.cs` |
+| Log condensation | `Services/LogCondenser.cs`, `MainWindow.xaml.cs`, `StatusView.xaml.cs` |
 
-## Files and folders
+## Toolset snapshot
 
-| Tool | Confirmation | Purpose |
-| --- | --- | --- |
-| `list_directory` | none | List files/folders with sizes |
-| `find_files` | none | Find files by name pattern recursively |
-| `search_text_files` | none | Search text-file contents with `file:line` snippets |
-| `read_text_file` | none | Read a text file (bounded, truncated) |
-| `get_file_info` | none | File/folder metadata: size, timestamps, attributes |
-| `write_text_file` | first action | Create or overwrite a text file |
-| `append_text_file` | first action | Append text to a file |
-| `edit_text_file` | first action | Replace one exact text snippet |
-| `copy_file` | first action | Copy a file (optional overwrite) |
-| `move_file` | first action | Move/rename a file (optional overwrite) |
-| `delete_file` | first action | Permanently delete a file |
-| `create_directory` | first action | Create a folder tree |
-| `download_file` | first action | Download an HTTPS URL (or generate a test file) |
-| `open_file` | first action | Open a file/folder with its default Windows app |
+- Planning: `set_plan`, `update_plan`.
+- Files/folders: list/find/search/read/info + write/append/edit/copy/move/delete/
+  create_directory/download/open (`open_file`).
+- PC/windows/input/media: system/process/display/window tools, screenshots,
+  mouse/keyboard input, `open_application`, `open_url`, `browser_back/forward`,
+  `wait`, `video_fullscreen`, volume/mute/media, `run_command`.
+- Web/resources/knowledge: `web_search`, `web_fetch`, `search_resources`,
+  `read_resource`, `list_bookmarks`, `list_history`, `search_training`.
+- Macros: `list_macros` (read-only catalog), `run_macro` (deterministic
+  built-ins: open bookmark/history, play playlist, search and open, news brief,
+  open settings page, reminder create/list/delete, clipboard copy/read,
+  notification show, lock workstation, open recycle bin/downloads/user folder).
+  Mutating macros follow first-action confirmation; `reminder_delete`,
+  `lock_workstation` and `clipboard_read` confirm every time; reads log length/
+  ok only; macros route browser opens through the same task-tab/guessed-URL
+  guards as `open_url` and never run in network chat.
 
-## PC, windows, input and media
+## Vision tiers and screenshots
 
-| Tool | Confirmation | Purpose |
-| --- | --- | --- |
-| `system_info` | none | CPU, RAM, GPU/VRAM, disks, OS, uptime |
-| `list_processes` | none | Running processes with PID, memory and window title |
-| `display_info` | none | Monitors, default audio, default browser |
-| `list_windows` | first action | Visible top-level windows and monitors |
-| `activate_window` | first action | Focus/restore a window |
-| `move_window` | always | Move window to a monitor |
-| `set_window_state` | always | Maximize/restore/minimize/fullscreen window |
-| `screenshot` | none | Capture screen (monitor/crop/zoom views with `view_id`) |
-| `mouse_move` | first action | Move cursor to normalized coordinates |
-| `click_at` | first action | Click/double-click/right-click at coordinates |
-| `scroll_at` | first action | Scroll wheel at coordinates |
-| `type_text` | first action | Type text or submit field |
-| `key_press` | first action | Press key or shortcut |
-| `open_application` | first action | Launch an app or executable |
-| `open_url` | first action | Open URL in the task's own browser tab |
-| `browser_back` / `browser_forward` | first action | Navigate the task browser tab history |
-| `wait` | none | Wait/poll until screen settles or page loads |
-| `video_fullscreen` | always | Fullscreen the video player itself |
-| `get_volume` | none | Read default output volume/mute |
-| `set_volume` | always | Set output volume (0-100%) |
-| `set_mute` | always | Mute/unmute output |
-| `media_control` | always | `play_pause`, `next`, `previous`, `stop` |
-| `run_command` | first action | Run PowerShell and return stdout/stderr/exit code |
+1. **Overview** — `screenshot` first (downscaled to `VisionOverviewMaxSide`,
+   default 1280); optional `monitor`/`region`.
+2. **Crop** — `screenshot` with `crop_x`/`crop_y`/`crop_width`/`crop_height`
+   (or chained parent `view_id` + `crop_*`) for one small control/label; up to
+   4x zoom, capped 1280.
+3. **Block scan** — `screenshot_blocks` for ambiguous overviews or scanning
+   several areas/items. Args: `monitor`/`region`, optional `focus_*`, `cols`,
+   `rows`, `overlap`, `detail_max_side` (default 1024, clamped 512-1600),
+   `max_total_image_tokens` (default 2400). Returns a manifest plus every block
+   image, each block with its own `view_id`; use that block's `view_id` for
+   `click_at`/`scroll_at`/`mouse_move` (coordinates 0-1000 across that block).
+   Blocks from one scan resolve together as a view group until the next
+   screenshot/scan/action/epoch/tab change. Never request more blocks than
+   needed; tight context returns manifest-only with a budget error.
 
-## Web, knowledge and resources
+- A newer `screenshot`/`screenshot_blocks`/action result makes older `view_id`s
+  stale; stale/unknown views and conflicting `crop_*`/`region` are refused.
+- Only the latest screenshot/scan message stays in history; all images are
+  registered in `ImageCostRegistry`; repeated scans do not accumulate images.
+- `VisionZoomTests`, `ScreenshotBlocksTests`, `BrowserViewGroupTests` cover
+  these rules.
 
-| Tool | Purpose |
-| --- | --- |
-| `web_search` | Search the web for current information |
-| `web_fetch` | Fetch readable text from a public HTTP(S) URL |
-| `search_resources` | Search the configured Resources folder |
-| `read_resource` | Read a resource file in chunks |
-| `search_training` | Look up learned skills/reflections in the Training store |
-| `list_bookmarks` | Read browser bookmarks (Firefox/Chromium backups) |
-| `list_history` | Read browser history, optionally `media_only` |
+## Safety and confirmation model (developer notes)
 
-## Safety and confirmation model
-
-- The first mutating/action tool in a reply asks Allow/Deny; approval covers
-  later actions in that reply. `move_window`, `set_window_state`,
-  `video_fullscreen`, audio and media controls always ask separately.
-- `BypassToolConfirmations` bypasses this when enabled in Settings.
+- First mutating/action tool in a reply asks Allow/Deny; approval
+  (`_agentActionsApproved`) covers later non-`alwaysAsk` actions in that reply.
+  `move_window`, `set_window_state`, `video_fullscreen`, `set_volume`,
+  `set_mute`, `media_control` always ask separately. `BypassToolConfirmations`
+  bypasses prompts only (unsafe; off by default).
+- Sensitive read `clipboard_read` (`RequiresConfirmation`) and `AlwaysAsk`
+  macros always confirm. Denied/refused actions do not consume retry budgets.
 - Network chat gets only the read-only subset in
-  `ChatClient.BrowserReadToolNames` plus Resources/Web tools; file-based read
-  tools are restricted to the configured Models, Engines, Resources and
-  Training folders. Mutating tools are never offered or executed there.
-- Agent tasks support planning, progress verification, duplicate-call guards,
-  inactivity timeouts, and an automatic compact continuation summary.
-- Loop circuit-breaker: the same observation (for example `list_windows` or
-  `screenshot`) repeated back-to-back with identical arguments is blocked on the
-  third consecutive call; bookmark/history lookups ignore paging/`media_only`
-  variations when detecting repeats; and a streak of failed or refused actions
-  gets a stall warning after 3 and stops the task after 5 instead of burning the
-  inactivity timeout. A stopped task keeps its compact continuation summary.
-- On small/medium context windows (for example 16k), tool schema descriptions are
-  shortened automatically (keeping every tool name and parameter schema) so the
-  fixed tool definitions do not consume most of the window.
+  `ChatClient.BrowserReadToolNames` (including `screenshot_blocks`) plus
+  Resources/Web tools; file-based reads are restricted to configured Models,
+  Engines, Resources and Training folders. Mutating tools, `run_macro` and
+  `list_macros` are never offered/executed there.
+- Browser task-tab guard (only the task's own tab), own-window guard, chrome
+  guard, address-bar refusal, guessed search URL refusal, loading gate, stale
+  view/crop conflicts, and confirmation revalidation (`RestoreAndRevalidate`)
+  run in `ChatController`/`PcTools.Agent`.
+
+## Loop circuit-breaker and guards
+
+- Duplicate identical tool call: 3rd identical dispatch in a reply is blocked
+  (observations/`wait` exempt; bookmark/history lookups ignore `limit`); refused/
+  denied calls do not consume the budget.
+- Consecutive observation guard: same observation back-to-back blocked on the
+  3rd; scans (`screenshot_blocks`) count as observations.
+- Near-duplicate click: 2nd click near the same point warns; 3rd blocked until
+  a fresh screenshot/plan change re-arms it.
+- Blind-hop + unverified navigation + step-done blockers + bounded navigation
+  retries; repeated site search ledger (`MaxTaskSearchesPerSite = 2`).
+- Stall warning at `StallWarningThreshold = 3` consecutive failed/refused
+  calls with no progress; stall stop at `StallStopThreshold = 5`
+  (`LastReplyStalled`) and keeps its compact continuation summary.
+- Plan nudges (`MaxPlanNudges = 3`), cutoff continuations
+  (`MaxCutoffContinuations = 3`), inactivity deadline (no-progress reset only
+  on real progress), context compaction (`CompactionThreshold = 0.65`, kept
+  recent results, 300-char compacted results), duplicate plan status not
+  counted as progress.
+- On small/medium context windows (e.g. 16k), `FitToolsToContext` shortens tool
+  descriptions (`ToolSchemaBudgetFraction = 0.35`) while keeping every tool
+  name/parameter schema.
+
+## Training and logs
+
+- Training stores generic template skills (`Training/Skills`, `Training/
+  Reflections`) keyed by `TemplateKey` with `Slots` and `ActionSteps` derived
+  from the real action trace (macro steps preferred), merged by template key
+  (`SuccessCount`, examples), noise-filtered, draft/established TTL 14/30 days,
+  GC caps `MaxSkills=200`/`MaxReflections=300`, injection capped at 1500 chars.
+- `LogCondenser` condenses UI/export logs (~512-char lines, progress/repeat
+  collapsing) while keeping errors/refusals/outcomes/training/confirmations;
+  typed text and clipboard contents are never logged.
+- Contract tests: `AgentToolsetTests`, `MacroDispatchTests`, `VisionZoomTests`,
+  `ScreenshotBlocksTests`, `BrowserViewGroupTests`, `AgentLoopGuardTests`,
+  `GenericSkillTests`, `ActionTraceTests`, `LogCondenserTests`, and
+  `ToolDocsContractTests` (keeps `AGENT_GUIDE.md` in sync).

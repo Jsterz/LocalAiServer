@@ -123,6 +123,15 @@ public sealed class VisionZoomTests
     }
 
     [Fact]
+    public void BlockBudget_FollowsContextShareAndRampsToManifestOnly()
+    {
+        Assert.Equal(0, PcTools.BlockTokenBudgetForContext(2400, 1024));
+        Assert.Equal(512, PcTools.BlockTokenBudgetForContext(2400, 4096));
+        Assert.Equal(2048, PcTools.BlockTokenBudgetForContext(2400, 16384));
+        Assert.Equal(300, PcTools.BlockTokenBudgetForContext(300, 16384));
+    }
+
+    [Fact]
     public void VisionSettings_Normalize()
     {
         var settings = new AppSettings { VisionMode = "", VisionOverviewMaxSide = 0 };

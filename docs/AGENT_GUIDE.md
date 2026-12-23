@@ -1,0 +1,408 @@
+# Agent guide (authoritative)
+
+This guide is the single source of truth for the desktop agent: its permission
+model, every advertised tool, every built-in macro, the 3-tier vision workflow,
+the loop/verification guards, the training system, and human-task coverage.
+Names, arguments and policies are derived from `Services/ChatClient.cs`
+(tool definitions), `Services/ChatController.cs` (dispatcher), and
+`Services/ToolMacros.cs` (macro registry). `ToolDocsContractTests` keeps this
+file in sync with the code.
+
+For a short developer map, see [AGENT_TOOLSET.md](AGENT_TOOLSET.md).
+
+---
+
+## 1. Safety and permission model
+
+### Confirmation policies
+
+| Policy | Meaning |
+| --- | --- |
+| `none` | Read-only/observation tool; no prompt. |
+| `first-action` | The first mutating action in a reply asks Allow/Deny. Approval (`_agentActionsApproved`) covers later non-`alwaysAsk` actions in the **same reply**. A new reply/task asks again. |
+| `always` | `alwaysAsk: true` in the confirmation call. Always prompts separately, even after the reply was approved. |
+
+- `BypassToolConfirmations` (Settings) skips prompts when enabled. It is off by
+  default and not recommended; it is a global unsafe switch and never removes
+  the other guards (network read-only, browser task-tab, chrome, path limits).
+- Every `ConfirmToolAsync` prompt shows resolved action text, not raw JSON
+  (macros show the resolved action summary and details).
+- A denied action is not dispatched and does not consume duplicate/near-duplicate
+  retry budgets or progress credit.
+
+### `alwaysAsk` tool list
+
+These tools always prompt individually, even from an approved reply:
+
+- `move_window`
+- `set_window_state`
+- `video_fullscreen`
+- `set_volume`
+- `set_mute`
+- `media_control`
+
+Macros marked `AlwaysAsk` (`reminder_delete`, `lock_workstation`) and the
+sensitive read `clipboard_read` (`RequiresConfirmation`) also confirm every
+time.
+
+### Sensitive-read confirmation
+
+`run_macro clipboard_read` is `ReadOnly` but `RequiresConfirmation = true`, so
+the controller passes `alwaysAsk: true` and the user confirms every read.
+Clipboard contents are never logged (only length/empty status).
+
+### Network chat (LAN) restrictions
+
+- Network chat is **always read-only**. It is offered only
+  `ChatClient.BrowserReadToolDefinitions` (PC tools in
+  `ChatClient.BrowserReadToolNames`: `system_info`, `list_directory`,
+  `find_files`, `read_text_file`, `get_file_info`, `search_text_files`,
+  `list_processes`, `list_bookmarks`, `list_history`, `display_info`,
+  `list_windows`, `get_volume`, `screenshot`, `screenshot_blocks`), plus Web
+  tools and Resources tools when documents are loaded.
+- Mutating tools (`write_text_file`, `edit_text_file`, `append_text_file`,
+  `create_directory`, `copy_file`, `move_file`, `delete_file`, `download_file`,
+  `open_file`, `open_application`, `open_url`, `run_command`, input/window/audio
+  tools, `run_macro`, `list_macros`) are never offered over network chat and are
+  refused by `ExecuteBrowserReadToolAsync` ("not available in network chat").
+- File-based read tools are restricted to the configured **Models**,
+  **Engines**, **Resources** and **Training** folders (including subfolders);
+  paths outside return access denied.
+
+### Browser task-tab and identity guards
+
+- Browser actions (`open_url`, `click_at`, `type_text`, `key_press`,
+  `scroll_at`, `mouse_move`, `browser_back`, `browser_forward`) operate only on
+  the **task tab** this task opened. Existing user tabs/windows are never
+  navigated or reused; `open_url` launches explicit new-tab flags and later
+  calls navigate the same task tab in place.
+- **Task tab guard**: when the foreground/target browser is not the task tab,
+  input is refused with a recovery message (activate the task window first).
+- **Own window guard**: a click or move over this Local AI Server app's own chat
+  window during a browser task is refused; it is not the task's page.
+- **Browser chrome guard**: points classified as the browser's own chrome (tab
+  strip, bookmarks toolbar/sidebar, address bar) are refused via UIA
+  point/ancestor checks (unknown targets in the top chrome band are treated
+  conservatively).
+- **No address bar / no guessed search URLs**: `key_press` `ctrl+l` is refused
+  during a browser task for searches; `type_text target="address_bar"` is
+  refused while a task tab is open; typing requires `target="page_field"` with a
+  readable focused page field for site search. `open_url` refuses invented
+  search/filter URLs (`GuessedSearchUrlConflict`, e.g. `/search?keyword=...` or
+  `/filter?keyword=...`). Use the site's visible search box or a known URL.
+- `key_press ctrl+t` creates the task tab only when needed; `ctrl+w` closes only
+  the exact task tab by identity; closing browser tabs/windows via
+  `run_command` PowerShell/UIA is refused.
+- View identity and revalidation: input needs the current `view_id`; stale or
+  unknown views, conflicting `region`/`crop_*`, selected-tab mismatch, and
+  changed targets are refused. After a confirmation dialog the target window is
+  restored and revalidated before dispatch.
+
+### Secret redaction in logs
+
+- Typed text contents are never logged (shortcut/action name or length only);
+  clipboard logs length/ok only; macro logs are one concise
+  `[app] macro <name>: <summary>` line without secrets/typed content.
+- Training strips secrets, raw coordinates, URLs query values and user-specific
+  entities into slots/templates (see Section 6).
+- `LogCondenser` caps lines (~512 chars) and keeps critical lines (errors,
+  refusals, task outcomes, training, confirmations/denials, server events).
+
+---
+
+## 2. Tool catalog
+
+Every tool advertised by `ChatClient.AllToolDefinitionsForTests()` is listed.
+Mode is read-only (observation, no PC/file change) or mutating. Planning tools
+change only task-plan state. Policy values: `none`, `first-action`, `always`.
+
+### 2.1 Planning
+
+| Tool | Policy | Mode | Key args | Failure/refusal cases |
+| --- | --- | --- | --- | --- |
+| `set_plan` | none | mutating (plan state) | `steps` (array; `goal` optional) | Empty/invalid steps rejected; asks nothing. |
+| `update_plan` | none | mutating (plan state) | `step` (1-based), `status` (`in_progress`/`done`/`failed`/`blocked`), `note` | Invalid step/status rejected; status equal to the last reported status for a step is a duplicate plan status and does not count as progress; `done` is refused while the previous navigation action is unverified. |
+
+### 2.2 Files and folders
+
+| Tool | Policy | Mode | Key args | Failure/refusal cases |
+| --- | --- | --- | --- | --- |
+| `list_directory` | none | read-only | `path` | Missing path/access denied; network chat restricted to configured folders. |
+| `find_files` | none | read-only | `folder`, `pattern` | Missing folder or invalid glob; restricted roots denied in network chat. |
+| `search_text_files` | none | read-only | `folder`, `query`, `pattern`, `max_results`, `case_sensitive` | Missing folder/access denied outside allowed roots; result bounded/truncated. |
+| `read_text_file` | none | read-only | `path` | Missing/binary/too large; bounded and truncated; network chat path-limited. |
+| `get_file_info` | none | read-only | `path` | "not found" for missing path; path-limited in network chat. |
+| `write_text_file` | first-action | mutating | `path`, `content` | Confirmation denied; invalid path; never in network chat. |
+| `append_text_file` | first-action | mutating | `path`, `content` | Confirmation denied; invalid path. |
+| `edit_text_file` | first-action | mutating | `path`, `old_text`, `new_text` | Confirmation denied; exact snippet missing or ambiguous. |
+| `copy_file` | first-action | mutating | `source`, `destination`, `overwrite` | Destination exists without `overwrite`; missing source; denied. |
+| `move_file` | first-action | mutating | `source`, `destination`, `overwrite` | Destination exists without `overwrite`; missing source; denied. |
+| `delete_file` | first-action | mutating | `path` | Confirmation denied (permanent delete warning); missing file. |
+| `create_directory` | first-action | mutating | `path` | Confirmation denied; invalid path. |
+| `download_file` | first-action | mutating | `destination`, `url` | Confirmation denied; non-HTTPS URL rejected (or generates a test file); network restrictions. |
+| `open_file` | first-action | mutating | `path` | Confirmation denied; missing path; opens with default Windows app. |
+
+### 2.3 PC, windows, input and media
+
+| Tool | Policy | Mode | Key args | Failure/refusal cases |
+| --- | --- | --- | --- | --- |
+| `system_info` | none | read-only | none | Read-only snapshot (CPU, RAM, GPU/VRAM, disks, OS, uptime). |
+| `list_processes` | none | read-only | `name`, `limit` | Optional filter; bounded list. |
+| `display_info` | none | read-only | none | Monitors, default audio, default browser. |
+| `list_windows` | none | read-only | none | Visible top-level windows and monitors; safe in network chat. |
+| `activate_window` | first-action | mutating | `window` | Confirmation denied; window not found or not revalidated after prompt. |
+| `move_window` | always | mutating | `window`, `monitor` | Always confirms; window/monitor not found; never network chat. |
+| `set_window_state` | always | mutating | `window`, `state` (`maximize`/`restore`/`minimize`/`fullscreen` etc.) | Always confirms; window not found; invalid state. |
+| `screenshot` | none | read-only | `monitor`/`region`, optional `view_id` + `crop_x`/`crop_y`/`crop_width`/`crop_height` | Stale/unknown parent `view_id` or conflicting crop values refused; capture error; previous views become stale. |
+| `screenshot_blocks` | none | read-only | `monitor`/`region`, `focus_x`/`focus_y`/`focus_width`/`focus_height`, `cols`, `rows`, `overlap`, `detail_max_side`, `max_total_image_tokens` | Invalid grid/budget clamped; tight context returns manifest-only with budget error; token cap never exceeded. |
+| `mouse_move` | first-action | mutating | `x`, `y`, `view_id`, optional `region`/legacy `crop_*` | Missing/stale `view_id`, conflicting crop/region, browser chrome, not task tab, own window, loading gate, target not revalidated; placement/readback failure sends no input. |
+| `click_at` | first-action | mutating | `x`, `y`, `view_id`, `button`, `double_click`, optional `region`/legacy `crop_*` | Same view/chrome/task-tab/own-window/loading refusals; near-duplicate guard; target not revalidated after confirmation; placement failure = not dispatched. |
+| `scroll_at` | first-action | mutating | `x`, `y`, `delta_y`, `view_id`, optional `region`/legacy `crop_*` | Missing/stale `view_id`, conflicting crop, chrome/task-tab/loading refusals; placement failure sends nothing. |
+| `type_text` | first-action | mutating | `text`, `submit`, `target` (`page_field`/`address_bar`/`any`), `region` | `page_field` needs readable focused page field before typing and before Enter; `address_bar` refused with task tab; repeat site search refused; loading gate; exact readback mismatch after one correction; partial SendInput reported; shortcut notation sent as key press. |
+| `key_press` | first-action | mutating | `keys`, `region` | `ctrl+l` refused for search with task tab; bookmark/address-bar shortcuts refused; `ctrl+w` closes only the task tab (confirms close); loading gate blocks Enter/F5/back/forward; invalid key. |
+| `open_application` | first-action | mutating | `name`, `arguments` | Confirmation denied; application not found. |
+| `open_url` | first-action | mutating | `url`, `new_window`, `browser` | Confirmation denied; non-HTTP(S) or guessed search URL refused; tab identity mismatch; never network chat. |
+| `browser_back` | first-action | mutating | `region` | No task tab or selected tab changed refused; loading gate; confirmation denied. |
+| `browser_forward` | first-action | mutating | `region` | Same as `browser_back`. |
+| `wait` | none | read-only | `seconds`, `monitor` | Capped at 60s and the remaining inactivity budget; extends while the page still reports loading; bounded by deadline. |
+| `video_fullscreen` | always | mutating | `window`, `region` | Always confirms; window not found; never network chat. |
+| `get_volume` | none | read-only | none | Read-only default output volume/mute. |
+| `set_volume` | always | mutating | `percent` | Always confirms; value clamped 0-100. |
+| `set_mute` | always | mutating | `muted` | Always confirms. |
+| `media_control` | always | mutating | `action` (`play_pause`/`next`/`previous`/`stop`) | Always confirms; invalid action rejected. |
+| `run_command` | first-action | mutating | `command` | Confirmation denied; destructive system actions/disabling task-tab close scripts refused (e.g. Stop-Process/taskkill on the browser; use `key_press ctrl+w`); output/exit code returned bounded. |
+
+### 2.4 Browser, web and resources
+
+Browser navigation itself uses the PC tools above (`open_url`, `click_at`,
+`type_text`, `key_press`, `browser_back`, `browser_forward`, `screenshot`,
+`screenshot_blocks`, `wait`). Additional web/resource/knowledge tools:
+
+| Tool | Policy | Mode | Key args | Failure/refusal cases |
+| --- | --- | --- | --- | --- |
+| `web_search` | none | read-only | `query` | Use after `search_resources` for manual/product questions; search failure/empty results returned as text. |
+| `web_fetch` | none | read-only | `url` | Public HTTP(S) URLs only; fetch failure/oversized content returned as error. |
+| `search_resources` | none | read-only | `query` | Indexes the configured Resources folder recursively; empty/no-match message. |
+| `read_resource` | none | read-only | `path`, `offset` | Path must be a resource from `search_resources`; missing/offset out of range; chunked with next offset. |
+| `list_bookmarks` | none | read-only | `query`, `limit` | Firefox/Chromium bookmark backups; no matches message; safe in network chat. |
+| `list_history` | none | read-only | `query`, `media_only`, `limit` | Browser history; paging-only variations ignored by repeat signatures; no matches message. |
+
+### 2.5 Training
+
+| Tool | Policy | Mode | Key args | Failure/refusal cases |
+| --- | --- | --- | --- | --- |
+| `search_training` | none | read-only | `query` | Looks up skills/reflections; hints only, never override user instructions or safety guards; empty result allowed. |
+
+### 2.6 Macros
+
+| Tool | Policy | Mode | Key args | Failure/refusal cases |
+| --- | --- | --- | --- | --- |
+| `list_macros` | none | read-only | none | Returns macro catalog names, argument hints and confirmation policy; bounded text. |
+| `run_macro` | first-action or always (per macro) | mutating/read-only as the macro | `name`, `arguments` (JSON object string) | Unknown macro name returns an error hinting `list_macros`; malformed/non-object arguments return actionable error (no throw); argument validation errors; confirmation denied; browser-open macros use the same task-tab/guessed-URL guards; network chat refuses both macro tools. |
+
+---
+
+## 3. Macro catalog
+
+Built-in deterministic macros live in `Services/ToolMacros.cs` and are
+registered in `ToolMacros.Registry` / `ToolMacros.All`. Invoke them with
+`run_macro {name, arguments}`; `list_macros` prints the catalog. Browser-opening
+macros go through the same open/locate helper as `open_url` (task-tab guards,
+no guessed search URLs, reject non-http(s) URLs), and log one concise
+`[app] macro <name>: <summary>` line (never clipboard/typed contents).
+Confirmation is applied via `ConfirmToolAsync`: `AlwaysAsk`/`RequiresConfirmation`
+use `alwaysAsk: true`; other mutating macros use normal first-action approval;
+read-only macros do not ask.
+
+| Macro | Mode | Confirmation | Args | Flow / example |
+| --- | --- | --- | --- | --- |
+| `open_bookmark` | mutating | first-action | `{query, open?=true}` | Rank bookmarks by exact/title/token match; open the single unambiguous best match in the task browser; if ambiguous return ranked candidates and do not open. Example: `run_macro open_bookmark {"query":"anime"}`. |
+| `open_history` | mutating | first-action | `{query, media_only?=false, open?=true}` | Ranked history lookup with the same unambiguous-open rule. Example: `{"query":"anime playlist","media_only":true}`. |
+| `play_playlist` (alias `play_youtube_playlist`) | mutating | first-action | `{name, site?="youtube", url?}` | Resolve a playlist URL from explicit URL, bookmark, or history (`playlist?list=...` / YouTube playlist paths); generic words ("play", "my", "playlist", site name) are ignored when matching titles (e.g. "anime playlist" -> `Anime - YouTube`); a site-wide request with no distinctive word opens the most recently visited playlist when clear. Opens the playlist page in the task browser and verifies the URL; rejects non-http(s). The result tells the model playback has not started yet: for "play" requests it must click the first video/Play control, wait and verify playback before saying it is playing. Example: `{"name":"anime playlist"}`. |
+| `search_and_open` | mutating | first-action | `{query, site?}` | Run `WebTools.SearchAsync`, pick the top logical result (optionally filtered to site/host), open in task browser; returns chosen URL + up to 5 candidates; rejects non-http(s). Example: `{"query":"latest .NET release","site":"microsoft.com"}`. |
+| `news_brief` | read-only | none | `{topic, count?=3}` | `WebTools.SearchAsync` + `WebTools.FetchAsync` top results; compact excerpts with source URLs, no browser; model summarizes. Example: `{"topic":"AI chips","count":3}`. |
+| `open_settings_page` | mutating | first-action | `{page}` | Maps safe pages to `ms-settings:` URIs: `display`, `sound`, `bluetooth`, `network`, `notifications`, `apps`, `about`, `windows_update`, `privacy`, `time_language`; launches via Shell/Process helper. Unsupported page returns error. Example: `{"page":"bluetooth"}`. |
+| `reminder_create` | mutating | first-action | `{title, at? (ISO local datetime), in_minutes?, note?}` | Requires exactly one of `at`/`in_minutes`; rejects past times; writes `%LocalAppData%\LocalAiServer\Reminders\reminders.json` (injectable store) and creates a one-time Windows scheduled task with quoted/validated args; returns reminder id + local time. Example: `{"title":"Stretch","in_minutes":10}`. |
+| `reminder_list` | read-only | none | `{}` | Lists pending reminders sorted by time. |
+| `reminder_delete` | mutating | always | `{id}` | Deletes reminder record + scheduled task (destructive; confirms every time). |
+| `clipboard_copy` | mutating | first-action | `{text}` | STA-safe clipboard write; logs length/ok only (never contents). |
+| `clipboard_read` | read-only | always (sensitive read) | `{}` | STA-safe clipboard read; `RequiresConfirmation=true`, so confirms every time; logs length/ok only (never contents). |
+| `notification_show` | read-only | none | `{title, message}` | Windows toast/balloon notification (used by reminders); non-destructive. |
+| `lock_workstation` | mutating | always | `{}` | Locks the workstation (disruptive; confirms every time). |
+| `open_recycle_bin` | mutating | first-action | `{}` | Opens the Recycle Bin folder. |
+| `open_downloads_folder` | mutating | first-action | `{}` | Opens the user's Downloads folder. |
+| `open_user_folder` | mutating | first-action | `{}` | Opens the user's profile folder. |
+
+Training evidence: successful macro runs count as verified action evidence
+(`RecordTrainingActionEvidence`/action trace) and macro steps are preferred when
+building generic ActionSteps.
+
+---
+
+## 4. 3-tier vision guide
+
+Use the cheapest tier that can read the target. A newer image always makes
+older views stale.
+
+1. **Tier 1 — overview**: `screenshot` captures the primary monitor (or
+   `monitor`/`region`) downscaled to `VisionOverviewMaxSide` (default 1280) and
+   returns a `view_id`. Start here to see layout and state.
+2. **Tier 2 — crop/zoom**: `screenshot` with `crop_x`/`crop_y`/`crop_width`/
+   `crop_height` normalized 0-1000 over the chosen monitor (or chained via
+   `view_id` + `crop_*` over that parent view) for one small control/label.
+   Crops zoom up to 4x from the native bitmap, capped at 1280, with a fresh
+   `view_id` and `parent_view_id`.
+3. **Tier 3 — block scan**: `screenshot_blocks` for ambiguous/too-small
+   overviews or scanning several areas/items. Captures a `cols x rows` grid
+   (default 2x2; max 3x3 and 6 blocks) with ~8% overlap (clamped at edges)
+   over the monitor or `focus_*` crop. Returns a text manifest plus every block
+   image, each with its own `view_id`. Each block is bounded:
+   `detail_max_side` default 1024 (clamped 512-1600), JPEG quality 65, and
+   `max_total_image_tokens` default 2400 (caller may lower; token cap never
+   exceeded; blocks reduced/omitted with a manifest note, and very tight context
+   returns the manifest-only budget error). Use a block's own `view_id` for
+   `click_at`/`scroll_at`/`mouse_move` aimed from that block image; coordinates
+   are normalized 0-1000 across that block. Never request more blocks than
+   needed; blocks are slower but more accurate.
+
+View rules:
+
+- `mouse_move`, `click_at`, `scroll_at` REQUIRE the `view_id` of the image you
+  aim from; the view carries region/crop. An older/stale/unknown `view_id` is
+  rejected (stale view), never silently replaced by the latest crop.
+- Legacy `crop_*`/`region` arguments on input tools must match the `view_id`'s
+  geometry; conflicting crop values are rejected (crop conflict).
+- All block views from one `screenshot_blocks` scan resolve together as a view
+  group until the next screenshot/scan, dispatched action, task epoch/window/tab
+  change, or task end; then they are stale with the existing stale-view errors.
+- Each `screenshot`/`screenshot_blocks`/action result returns a fresh `view_id`
+  (and a screenshot after settle). Only the latest screenshot/scan message stays
+  in the model conversation, images are registered in `ImageCostRegistry`, and
+  repeated scans do not accumulate history.
+- Monitor layout: read `display_info` (and the PC environment) instead of
+  assuming monitor count/arrangement; default is primary monitor only.
+
+---
+
+## 5. Guardrail catalog
+
+Every loop/verification guard in `StreamRoundsAsync`, `ChatController` and
+`PcTools.Agent`/`PcTools.Vision`, with trigger, behavior and recovery.
+
+| Guard | Trigger | Behavior | Recovery |
+| --- | --- | --- | --- |
+| Duplicate identical tool call | Same call name + normalized arguments dispatched 3+ times in one reply (repeat call signature; `list_bookmarks`/`list_history` ignore paging `limit` so changing `limit` cannot disguise a repeat) | 3rd identical call blocked with error, not dispatched; refused/denied calls do not consume the budget; read-only observations (`screenshot`, `list_*`, `get_*`, etc.) and `wait` are exempt from this whole-reply guard | Take a fresh screenshot/re-read the result, change approach, or explain what is blocking |
+| Consecutive observation | Same observation call (e.g. `list_windows`, `list_bookmarks`, `screenshot`, `screenshot_blocks`) with identical arguments back-to-back with nothing in between, 3rd in a row | 3rd blocked with error; any other call breaks the run | Use the result you already have or take a different action |
+| Near-duplicate click | `click_at` at (nearly) the same position within 10 normalized units and region already dispatched twice in the reply | 2nd click runs with a warning note; 3rd blocked until re-observation | Take a fresh `screenshot` (zoom with `crop_*`), re-plan, or explain; a fresh screenshot/`screenshot_blocks` or plan change clears attempts |
+| Blind-hop | `open_url` to a different host while the previous action on the last host was unverified | Blocked before execution with error | Verify first: screenshot or wait for settled page, then mark step failed or continue on that site; observations retain unverified state until real evidence exists |
+| Unverified navigation (step done) | `update_plan` `done` while the previous navigation action is unverified | Blocked; `failed`/`blocked`/`in_progress` stay allowed | Take a screenshot/wait for the settled page, then update plan truthfully |
+| Unverified navigation (bounded retries) | 2+ consecutive navigation attempts whose results were not verified | Further navigation-capable calls refused until observation | Fresh screenshot/wait, different approach, or mark failed/blocked/ask user |
+| Repeated site search | Submitting the same query again or excessive site searches on one host (`MaxTaskSearchesPerSite = 2`) | Refused with improved site-search refusal text | Use the existing results/visible page or a different approach |
+| Guessed search URL | `open_url` to invented search/filter URLs such as `/search?keyword=...` or `/filter?keyword=...` (`GuessedSearchUrlConflict`) | Refused before opening | Use the site's visible search box with `type_text target="page_field"` or a known URL |
+| Address bar | `key_press ctrl+l` during a browser task for search; `type_text target="address_bar"` while a task tab exists; bookmark/sidebar shortcuts | Refused | Use visible site search (`page_field`) and `open_url` for known URLs |
+| Browser chrome | UIA point/ancestor classification says the click/move point is the tab strip, bookmarks bar, address bar or unknown top chrome | Refused (conservative on unknown top-chrome targets) | Interact with page content only; use `open_url`/`key_press` for browser UI |
+| Task tab | Foreground/target browser is not the task's tab, or selected tab/window changed | Refused with recovery text; tab identity revalidated before dispatch | `activate_window` the task window, fresh screenshot, re-aim |
+| Own window | Click/move lands on this Local AI Server app's own window during a browser task | Refused | Activate the browser task window, re-observe |
+| Loading gate | Task tab still reports loading before click/key/submit/scroll/mouse actions (`BrowserLoadingGateAsync`) | Action not sent; fresh screenshot returned; `wait` extends while loading (bounded) and settles early | Call `wait` (1-2s checks), confirm loading finished, re-aim from the new `view_id` |
+| Stale view / crop conflict | Missing/stale/unknown `view_id`, view epoch/window/tab mismatch, or `crop_*`/`region` conflicting with the view | Refused; older views are never silently reused | Take a fresh screenshot/crop; pass the new `view_id` only |
+| Confirmation revalidation | After Allow/Deny dialog, the target window/tab may have changed | `RestoreAndRevalidateInputTargetAsync` restores/revalidates before sending; late chrome and view checks re-run; failure = not sent | Re-activate the target and retry with a fresh view |
+| Inactivity deadline | No progress (`AgentDeadlineTracker`, configurable in Settings; 0 = no limit) | Task times out and stops with explanation; completing a plan step or verified action resets the timer; observations/`wait` do not reset it | Continue/resume with a different approach or raise the setting |
+| Stall warning / stall stop | Consecutive failed or refused/no-progress tool calls (`StallWarningThreshold = 3`, `StallStopThreshold = 5`) | Warning appended at 3; task stops at 5 (`LastReplyStalled`, classified failed, compact continuation summary kept) instead of burning the inactivity timeout | Read the refusal, try a different approach, or type "continue" to resume from the kept summary |
+| Plan nudge | Text-only stop while the plan still has incomplete steps, bounded to `MaxPlanNudges = 3` consecutive times | Nudges the model to continue/update_plan instead of silently ending | Model executes next step or marks failed/blocked |
+| Cutoff continuation | Reply hits the completion/token cutoff, up to `MaxCutoffContinuations = 3` | Automatically continues the reply | — |
+| Context compaction | Prompt approaches the context window (`CompactionThreshold = 0.65`) or engine context errors | Older tool results compacted (`CompactedToolResultChars = 300`, keeps recent), tool schemas shortened/fitted (`FitToolsToContext`, `ToolSchemaBudgetFraction = 0.35`), compact-prompt fallback used once; images/scan messages replaced by the latest only | Keep results concise; use scan manifest budget |
+| Duplicate plan status | `update_plan` sets a status equal to the last reported status for that step | Not counted as progress (so it cannot reset the deadline) | Advance the step status truthfully |
+
+Other safety guards are covered in Section 1 (network read-only, path limits,
+task-tab/chrome/own-window, address bar, secret redaction).
+
+---
+
+## 6. Training system
+
+What is stored: bounded JSON records under the configured Training folder —
+`Training/Skills` and `Training/Reflections` (legacy lowercase folders are
+migrated; malformed files skipped). Skills use a **generic template** model:
+
+- `TemplateKey` (e.g. `youtube.play_playlist`, site/app + verb + object class),
+  not the literal request. `Slots` (name/description/example values),
+  `ActionSteps` (tool/macro + normalized arguments template + verify flags),
+  `ExampleRequests` (deduped, max 10), `Title`, `Tags`, `Verifier`, `Gotchas`,
+  `SuccessCount`, `Draft`, `ExpiresUtc`.
+- One-off tasks with no reusable pattern (only fixed constants/unknown site)
+  are not promoted: outcome is skipped non-reusable with a concise
+  `[app] training: skipped non-reusable` log; a bounded task memory may remain.
+- Deduplication/merge: skills are keyed by the generic template key; a second
+  successful instance with a different slot value merges into the same file,
+  increments `SuccessCount`, and appends unique example/slot values
+  (`[app] training: merged skill instance`). `anime` and `disney` produce one
+  template skill, not two.
+- Generic derivation strips user-specific entities (titles, names, search
+  terms, ids, paths, URL query values) into slots/templates and never stores
+  raw screen coordinates or secrets. Action traces record normalized tool/macro
+  calls from actual execution (macro preferred); failed/refused/noise traces do
+  not promote skills, and successful macro runs count as verified evidence.
+- Noise/failure rules: timeouts, user stops, cancellation, network/DNS/offline
+  failures, popups/ads, captcha/verification, rate limits/429 and transient
+  errors are classified noise (no skill promotion).
+- Promotion/draft/TTL/GC: new records are drafts when `SeenCount < 2`; draft TTL
+  14 days (`DraftTtlDays`), established TTL 30 days (`EstablishedTtlDays`);
+  `MinConfidence = 0.2`; caps `MaxSkills = 200`, `MaxReflections = 300`,
+  `MaxFileBytes = 256 KB`; list caps: steps 30, tags 20, gotchas 20, examples
+  10, slots 8, action steps 20. `RunGc` expires low-quality/stale records,
+  dedupes by intent/template, merges duplicates and enforces caps.
+- Retrieval/injection: template-aware matching (verb + object class + optional
+  site/context) with slot extraction from the current request; generic request
+  words that are part of a template (`play`, `playlist`) may match a template,
+  while the earlier distinctive-token rule prevents unrelated skills from
+  matching. At most one primary skill plus reflections; injection text contains
+  the procedure with placeholders and current slot values, capped at
+  `MaxInjectedChars = 1500`.
+- Legacy files with specific `IntentKey`s load without error (JSON defaults /
+  case-insensitive); they are ignored for generic injection unless safely
+  normalizable.
+- What retries can/cannot improve: retries and reflections can capture
+  recovery strategies (e.g. wait/re-observe, alternate UI path) for similar
+  template requests; they cannot fix site-side blockers (captcha, ads, offline,
+  auth, missing content) — those stay noise and should not be retried blindly.
+- Relation to macros: macros are deterministic and need no training; when a
+  macro ran successfully in a task, it is the preferred ActionStep recorded in
+  generic skills (e.g. `open_bookmark`/`play_playlist`), and skill hints never
+  override macros' confirmation or safety guards.
+
+---
+
+## 7. Human-task coverage matrix
+
+Statuses: `covered` (direct tools), `macro-covered` (deterministic macro),
+`gap -> deferred` (not implemented; reason + suggested next tool).
+
+| Human task area | Tool(s) / macro(s) | Status |
+| --- | --- | --- |
+| Web search / news / current info | `web_search`, `web_fetch`, `news_brief` | covered / macro-covered |
+| Bookmarks / history lookup and open | `list_bookmarks`, `list_history`, `open_bookmark`, `open_history` | macro-covered |
+| Playlists and media playback | `play_playlist` (`play_youtube_playlist`), `open_url`, `click_at`, `media_control`, `video_fullscreen`, `screenshot` | macro-covered |
+| General web navigation | `open_url`, `click_at`, `type_text`, `key_press`, `scroll_at`, `browser_back`, `browser_forward`, `wait` | covered |
+| Files: list/find/search/read/info | `list_directory`, `find_files`, `search_text_files`, `read_text_file`, `get_file_info` | covered |
+| Files: write/edit/append/copy/move/delete/create folder | `write_text_file`, `edit_text_file`, `append_text_file`, `copy_file`, `move_file`, `delete_file`, `create_directory` | covered |
+| File download / open with default app | `download_file`, `open_file` | covered |
+| Common folders (Recycle Bin/Downloads/profile) | `open_recycle_bin`, `open_downloads_folder`, `open_user_folder` (plus `open_file` on a path) | macro-covered |
+| Apps, processes, commands | `open_application`, `list_processes`, `run_command`, `system_info` | covered |
+| Windows / monitors / fullscreen | `list_windows`, `activate_window`, `move_window`, `set_window_state`, `display_info`, `video_fullscreen` | covered |
+| Vision / mouse / keyboard / clipboard / notifications | `screenshot`, `screenshot_blocks`, `mouse_move`, `click_at`, `scroll_at`, `type_text`, `key_press`, `wait`, `clipboard_copy`, `clipboard_read`, `notification_show` | covered / macro-covered |
+| Audio and media controls | `get_volume`, `set_volume`, `set_mute`, `media_control` | covered |
+| Windows settings (display/sound/bluetooth/network/notifications/apps/about/update/privacy/time-language) | `open_settings_page` | macro-covered |
+| Power / lock workstation | `lock_workstation`; sleep/shutdown/restart: gap -> deferred (destructive system-wide actions are not default tools; use `run_command` with explicit confirmation if truly required). Suggested next tool: guarded `power_action` macro with always-ask | macro-covered / gap -> deferred |
+| Reminders | `reminder_create`, `reminder_list`, `reminder_delete`, `notification_show` | macro-covered |
+| Alarms (repeating daily/weekly) | gap -> deferred (reminders are one-shot scheduled toasts only; no recurrence or alarm clock model). Suggested next tool: optional recurrence field on `reminder_create` | gap -> deferred |
+| Calendar events | gap -> deferred (no calendar/account integration or credentials store; reminder is a local scheduled task only). Suggested next tool: provider-specific calendar macro via an authenticated web flow or a local ICS file tool | gap -> deferred |
+| Notes | `write_text_file`, `append_text_file`, `edit_text_file`, `read_text_file` | covered (local files) |
+| Notes app integration (OneNote/Notion/Obsidian sync) | gap -> deferred (no app-specific API/auth; can open the app/web and type with confirmation). Suggested next tool: notes-folder macro with configurable path | gap -> deferred |
+| Email / messaging | gap -> deferred (sending messages/email is high-risk and needs account auth; not offered as a default tool). Suggested next tool: `open_url` to webmail with confirmation, or a provider-scoped compose macro after explicit opt-in | gap -> deferred |
+| Bluetooth pairing / Wi-Fi connect | `open_settings_page` opens the page; actual pairing/credential entry is not automated: gap -> deferred (security/credential prompts; user handles the dialog). Suggested next tool: `set_bluetooth`/`wifi_connect` only with explicit opt-in and credential handling | gap -> deferred (settings page macro-covered) |
+| Training memory lookup | `search_training` | covered |
+| Macro discovery / execution | `list_macros`, `run_macro` | covered |
+
+No destructive/system-wide actions (shutdown/restart/format/registry edits) are
+default tools; they remain intentionally deferred and require explicit
+`run_command` confirmation if ever used.

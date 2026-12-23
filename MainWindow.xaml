@@ -489,6 +489,23 @@
                                             Click="BrowseResourcesFolder_Click" />
                                 </Grid>
 
+                                <TextBlock Text="Log folder" Style="{StaticResource FieldLabel}" Margin="2,12,0,5" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="LogFolderBox"
+                                             LostFocus="LogFolderBox_LostFocus"
+                                             ToolTip="Default folder for exported server and chat logs. Relative to the app folder, default: Log next to the exe. Enter a full path for a folder elsewhere." />
+                                    <Button x:Name="LogBrowseBtn" MinWidth="96"
+                                            Grid.Column="1"
+                                            Content="Browse"
+                                            Style="{StaticResource BaseButton}"
+                                            Margin="8,0,0,0"
+                                            Click="BrowseLogFolder_Click" />
+                                </Grid>
+
                                 <TextBlock Text="Training folder" Style="{StaticResource FieldLabel}" Margin="2,12,0,5" />
                                 <Grid>
                                     <Grid.ColumnDefinitions>

@@ -691,6 +691,71 @@ public static partial class PcTools
     }
 
     /// <summary>
+    /// Registers every block view from one screenshot_blocks scan as a single current group:
+    /// all block view_ids resolve until the next screenshot/scan/action result replaces the
+    /// group or the task epoch/window/tab changes. Returns views in the same order as entries.
+    /// </summary>
+    internal static IReadOnlyList<BrowserViewRecord> RegisterScreenshotViewGroup(
+        IReadOnlyList<BrowserViewGroupEntry> entries)
+    {
+        var hwnd = _taskTabOwned && _taskBrowserHandle != IntPtr.Zero ? _taskBrowserHandle : IntPtr.Zero;
+        var normalized = new List<BrowserViewGroupEntry>(entries.Count);
+        foreach (var entry in entries)
+        {
+            var region = string.IsNullOrWhiteSpace(entry.Region) ? null : entry.Region.Trim();
+            var monitor = entry.MonitorBounds ?? GetScreenBounds(region);
+            var crop = entry.Crop;
+            var bounds = entry.Bounds;
+            if (bounds.Width <= 0 || bounds.Height <= 0)
+            {
+                bounds = crop?.ToBounds(monitor) ?? monitor;
+            }
+            if (crop is null && monitor.Width > 0 && monitor.Height > 0)
+            {
+                crop = ScreenshotCrop.FromBounds(monitor, bounds);
+            }
+            normalized.Add(new BrowserViewGroupEntry(region, crop, bounds, monitor));
+        }
+        return Views.RegisterGroup(normalized, hwnd, _taskTabEpoch,
+            hwnd != IntPtr.Zero ? CurrentTaskTabIdentityForViews() : null);
+    }
+
+    /// <summary>
+    /// Required prompt wording for each block manifest entry of a screenshot_blocks scan:
+    /// pass this block's view_id, normalized 0-1000 across that block image.
+    /// </summary>
+    internal static string ScreenshotBlockViewHint(string? viewId)
+    {
+        var id = string.IsNullOrWhiteSpace(viewId) ? "v?" : viewId.Trim();
+        return $"view_id=\"{id}\": pass this block's view_id with click_at/scroll_at/mouse_move aimed from that block; " +
+               "coordinates are normalized 0-1000 across that block image.";
+    }
+
+    /// <summary>
+    /// Whether a stored view still matches current screen geometry. Block-group views
+    /// revalidate the monitor bounds captured with them (a block is a tile of that
+    /// monitor, not a crop round-trip); single/crop views keep the exact stored-bounds
+    /// vs current-bounds comparison.
+    /// </summary>
+    internal static bool ViewGeometryStillMatches(
+        BrowserViewRecord view, System.Drawing.Rectangle currentMonitorBounds,
+        System.Drawing.Rectangle currentViewBounds)
+    {
+        if (view.MonitorBounds is { } monitorBounds)
+        {
+            return BrowserViewGeometry.BoundsMatch(monitorBounds, currentMonitorBounds);
+        }
+        return BrowserViewGeometry.BoundsMatch(view.Bounds, currentViewBounds);
+    }
+
+    private static bool ViewGeometryStillMatches(BrowserViewRecord view)
+    {
+        var monitorBounds = GetScreenBounds(view.Region);
+        var currentViewBounds = view.Crop?.ToBounds(monitorBounds) ?? monitorBounds;
+        return ViewGeometryStillMatches(view, monitorBounds, currentViewBounds);
+    }
+
+    /// <summary>
     /// Resolves a parent view_id for a chained zoom, rejecting stale/unknown/epoch/tab
     /// mismatches and geometry changes since the parent was captured.
     /// </summary>
@@ -702,8 +767,7 @@ public static partial class PcTools
         {
             return false;
         }
-        var currentBounds = GetViewBounds(parent.Region, parent.Crop);
-        if (!BrowserViewGeometry.BoundsMatch(parent.Bounds, currentBounds))
+        if (!ViewGeometryStillMatches(parent))
         {
             error = BrowserViewGeometry.GeometryChangedError(parent.ViewId);
             return false;
@@ -725,8 +789,7 @@ public static partial class PcTools
         // Revalidate the stored screenshot-time bounds against the current geometry
         // (monitor/window layout changes): conflict checks and dispatch must use the same
         // pixels; mismatched geometry is refused with a fresh-screenshot recovery.
-        var currentBounds = GetViewBounds(view.Region, view.Crop);
-        if (!BrowserViewGeometry.BoundsMatch(view.Bounds, currentBounds))
+        if (!ViewGeometryStillMatches(view))
         {
             error = BrowserViewGeometry.GeometryChangedError(view.ViewId);
             return false;
@@ -1066,30 +1129,7 @@ public static partial class PcTools
     {
         try
         {
-            var results = new List<(string Folder, string Title, string Url)>();
-            var sources = new List<string>();
-
-            var live = BookmarkReader.ReadFirefoxPlaces();
-            if (live.Count > 0)
-            {
-                results.AddRange(live.Select(b => (b.Folder, b.Title, b.Url)));
-                sources.Add("Firefox bookmarks (live)");
-            }
-            else
-            {
-                var firefox = FindNewestFirefoxBookmarkBackup();
-                if (firefox is not null)
-                {
-                    ReadFirefoxBookmarks(firefox, results);
-                    sources.Add("Firefox bookmark backup");
-                }
-            }
-
-            foreach (var chromium in FindChromiumBookmarkFiles())
-            {
-                ReadChromiumBookmarks(chromium.File, results);
-                sources.Add(chromium.Browser + " bookmarks");
-            }
+            var (results, sources) = GatherBookmarks();
 
             if (sources.Count == 0)
             {
@@ -1126,6 +1166,40 @@ public static partial class PcTools
         {
             return "Error reading bookmarks: " + ex.Message;
         }
+    }
+
+    /// <summary>
+    /// Structured bookmark gathering for callers (macros) that need raw entries instead of the
+    /// formatted list_bookmarks text. Existing ListBookmarks output is unchanged.
+    /// </summary>
+    internal static (List<(string Folder, string Title, string Url)> Items, List<string> Sources) GatherBookmarks()
+    {
+        var results = new List<(string Folder, string Title, string Url)>();
+        var sources = new List<string>();
+
+        var live = BookmarkReader.ReadFirefoxPlaces();
+        if (live.Count > 0)
+        {
+            results.AddRange(live.Select(b => (b.Folder, b.Title, b.Url)));
+            sources.Add("Firefox bookmarks (live)");
+        }
+        else
+        {
+            var firefox = FindNewestFirefoxBookmarkBackup();
+            if (firefox is not null)
+            {
+                ReadFirefoxBookmarks(firefox, results);
+                sources.Add("Firefox bookmark backup");
+            }
+        }
+
+        foreach (var chromium in FindChromiumBookmarkFiles())
+        {
+            ReadChromiumBookmarks(chromium.File, results);
+            sources.Add(chromium.Browser + " bookmarks");
+        }
+
+        return (results, sources);
     }
 
     /// <summary>

@@ -1122,6 +1122,9 @@ public sealed class WebChatServer : IDisposable
     // The page itself (single file, no external resources)
     // ---------------------------------------------------------------------
 
+    /// <summary>Raw network-chat page HTML for contract tests (slash commands, no export button layout).</summary>
+    internal static string HtmlPageForTests => HtmlPage;
+
     private const string HtmlPage = """
         <!doctype html>
         <html lang="en">
@@ -1195,7 +1198,7 @@ public sealed class WebChatServer : IDisposable
         <div id="pendingImages" aria-label="Attached photos"></div>
         <div id="mediaHint"></div>
         <form id="composer">
-          <textarea id="input" rows="1" placeholder="Message… (Enter to send, Shift+Enter for a new line)" autofocus></textarea>
+          <textarea id="input" rows="1" placeholder="Message… (/help for commands, Enter to send, Shift+Enter for a new line)" autofocus></textarea>
           <button id="micBtn" type="button" class="iconbtn" title="Voice input (dictate a message)" disabled>🎤</button>
           <button id="camBtn" type="button" class="iconbtn" title="Take a photo with the camera and attach it" disabled>📷</button>
           <button id="speakBtn" type="button" class="iconbtn" title="Read replies aloud">🔇</button>
@@ -1261,6 +1264,7 @@ public sealed class WebChatServer : IDisposable
         let hasCam = false;
         let micAvailable = false;
         let camAvailable = false;
+        let lastStatus = null;
 
         function scrollBottom() { messagesEl.scrollTop = messagesEl.scrollHeight; }
 
@@ -1397,6 +1401,7 @@ public sealed class WebChatServer : IDisposable
           try {
             const r = await fetch('/api/status', { cache: 'no-store', headers: clientHeaders() });
             const s = await r.json();
+            lastStatus = s;
             running = !!s.running;
             // Desktop Clear bumps clearEpoch: drop this page's remembered conversation too.
             if (typeof s.clearEpoch === 'number') {
@@ -1628,7 +1633,7 @@ public sealed class WebChatServer : IDisposable
         input.addEventListener('keydown', (ev) => {
           if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); form.requestSubmit(); }
         });
-        document.getElementById('clearBtn').addEventListener('click', () => {
+        function clearConversation() {
           if (controller) return;
           stopSpeaking();
           lastReplyText = '';
@@ -1639,11 +1644,112 @@ public sealed class WebChatServer : IDisposable
           messagesEl.querySelectorAll('.row').forEach((n) => n.remove());
           emptyEl.style.display = '';
           input.focus();
+        }
+        document.getElementById('clearBtn').addEventListener('click', () => {
+          clearConversation();
         });
+
+        // ----- Slash commands (client-side, never sent to the model) -----
+        function chatLogUsagePercent() {
+          const chars = history.reduce((sum, message) => sum + historyCost(message), 0);
+          const charsPercent = MAX_HISTORY_CHARS > 0 ? chars * 100 / MAX_HISTORY_CHARS : 0;
+          const countPercent = MAX_HISTORY_MESSAGES > 0 ? history.length * 100 / MAX_HISTORY_MESSAGES : 0;
+          return Math.max(0, Math.min(100, Math.round(Math.max(charsPercent, countPercent))));
+        }
+        function timestampForFile() {
+          const d = new Date();
+          const pad = (n) => String(n).padStart(2, '0');
+          return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' +
+                 pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds());
+        }
+        function networkHelpText() {
+          return [
+            'Network chat commands:',
+            '  /help                Show this list.',
+            '  /export              Download this conversation as a .txt file.',
+            '  /clear (or /new)     Clear this conversation.',
+            '  /status              Show connection, model and chat log usage.',
+            '',
+            'Macros (/macro, /macros) and host server-log export (/export log, /export all) are only available in desktop chat and quick chat.'
+          ].join('\n');
+        }
+        function exportConversationInBrowser() {
+          if (history.length === 0) {
+            addBubble('assistant', 'Nothing to export yet.');
+            return;
+          }
+          const lines = [];
+          lines.push('Local AI Server network chat export: ' + new Date().toLocaleString());
+          lines.push('');
+          for (const message of history) {
+            lines.push(message.role === 'user' ? 'You:' : 'Assistant:');
+            lines.push(plainChatText(message.content || ''));
+            if (message.images && message.images.length) lines.push('[photo x' + message.images.length + ']');
+            lines.push('');
+          }
+          const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          const filename = 'LocalAiServer-network-chat-' + timestampForFile() + '.txt';
+          link.href = url;
+          link.download = filename;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          addBubble('assistant', 'Downloaded this conversation as ' + filename + '.');
+        }
+        function statusTextForCommand() {
+          const lines = ['Status'];
+          if (lastStatus) {
+            lines.push('Engine: ' + (lastStatus.running ? 'Ready' : 'Not ready') +
+              ' (' + (lastStatus.remote
+                ? 'Remote API — ' + (lastStatus.provider || '')
+                : 'Local engine — ' + (lastStatus.state || '')) + ')');
+            lines.push('Model: ' + (lastStatus.model || 'local'));
+            lines.push('Online mode: ' + (lastStatus.onlineMode ? 'on' : 'off'));
+            lines.push('Network chat: port ' + (lastStatus.port || '') + (lastStatus.https ? ' (HTTPS)' : ' (HTTP)'));
+          } else {
+            lines.push('Status not loaded yet; try /status again in a moment.');
+          }
+          lines.push('Chat log: Log ' + chatLogUsagePercent() + '% full (' + history.length + ' message(s))');
+          return lines.join('\n');
+        }
+        function handleCommand(text) {
+          const match = /^\/([A-Za-z][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
+          if (!match) return false;
+          const rawName = match[1].toLowerCase();
+          const command = rawName === 'new' ? 'clear' : rawName;
+          const args = (match[2] || '').trim();
+          addBubble('user', text.trim());
+          if (command === 'help') {
+            addBubble('assistant', networkHelpText());
+          } else if (command === 'export') {
+            if (args && args.toLowerCase() !== 'chat') {
+              addBubble('assistant', 'Network chat can only export its own conversation with /export. Server log export (/export log, /export all) is only available in desktop chat.');
+            } else {
+              exportConversationInBrowser();
+            }
+          } else if (command === 'clear') {
+            clearConversation();
+          } else if (command === 'status') {
+            addBubble('assistant', statusTextForCommand());
+          } else if (command === 'macros' || command === 'macro') {
+            addBubble('assistant', 'Macros are only available in desktop chat and quick chat, not in network chat.');
+          } else {
+            addBubble('assistant', 'Unknown command /' + command + '. Type /help for commands.');
+          }
+          return true;
+        }
 
         async function send() {
           const text = input.value.trim();
           if ((!text && pendingImages.length === 0) || controller) return;
+          if (text.startsWith('/') && handleCommand(text)) {
+            input.value = '';
+            input.focus();
+            return;
+          }
           if (recognizing) { try { recognition.stop(); } catch (e) { /* ignore */ } }
           const images = pendingImages.slice();
           const userMessage = { role: 'user', content: text || '(photo)' };

@@ -115,7 +115,8 @@ public sealed class AgentToolsetTests
         foreach (var expected in new[]
                  {
                      "get_file_info", "search_text_files", "list_processes",
-                     "create_directory", "append_text_file", "copy_file", "move_file", "open_file"
+                     "create_directory", "append_text_file", "copy_file", "move_file", "open_file",
+                     "run_macro", "list_macros"
                  })
         {
             Assert.Contains(expected, names);

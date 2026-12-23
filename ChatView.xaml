@@ -55,14 +55,17 @@
                 <StackPanel Orientation="Horizontal"
                             HorizontalAlignment="Right"
                             VerticalAlignment="Center">
-                    <Button x:Name="ExportChatBtn"
-                            Content="Export"
-                            Style="{StaticResource GhostButton}"
-                            Click="ExportChat_Click" />
+                    <TextBlock x:Name="ChatLogUsageText"
+                               Text="Log 0% full"
+                               Foreground="{DynamicResource MutedBrush}"
+                               FontSize="11.5"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center"
+                               Margin="0,0,10,0"
+                               ToolTip="How full the chat log is (message/text retention caps). Older messages are dropped past 100%. Turns red when nearly full." />
                     <Button x:Name="ClearChatBtn"
                             Content="Clear"
                             Style="{StaticResource GhostButton}"
-                            Margin="6,0,0,0"
                             Click="ClearChat_Click" />
                 </StackPanel>
             </Grid>
@@ -208,6 +211,7 @@
                                                    local:MessageInlinesBehavior.Text="{Binding Text}"
                                                    HorizontalAlignment="Left"
                                                    IsReadOnly="True"
+                                                   IsDocumentEnabled="True"
                                                    Background="Transparent"
                                                    BorderThickness="0"
                                                    Padding="0"
@@ -366,7 +370,7 @@
                                  PreviewKeyDown="InputBox_PreviewKeyDown"
                                  TextChanged="InputBox_TextChanged" />
                         <TextBlock x:Name="InputPlaceholder"
-                                   Text="Message… (Enter to send, Shift+Enter for a new line)"
+                                   Text="Message… (Enter to send, Shift+Enter newline, /help for commands)"
                                    Foreground="{DynamicResource LabelBrush}"
                                    Margin="9,0,9,0"
                                    VerticalAlignment="Center"

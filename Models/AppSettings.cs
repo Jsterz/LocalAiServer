@@ -77,6 +77,12 @@ public sealed class AppSettings
     /// Defaults to Training next to the exe (stored relative, resolved on load).
     /// </summary>
     public string TrainingFolder { get; set; } = "Training";
+
+    /// <summary>
+    /// Log folder: default destination for exported server and chat logs. Defaults to Log
+    /// next to the exe (stored relative, resolved on load; created when missing).
+    /// </summary>
+    public string LogFolder { get; set; } = "Log";
     public string LastModelPath { get; set; } = "";
 
     public int Port { get; set; } = 8080;

@@ -1,230 +1,183 @@
-# Plan: Agent macros, 3-tier vision, complete tool guide, transferable skills, compact logs
+# Plan: Upgrade LocalAiServer chat app into a full AI harness / agent
+Rate-limited: backend
 
 ## Context
+- Stack: .NET 10 WPF app (`LocalAiServer.csproj`, `net10.0-windows`, xunit test project `LocalAiServer.Tests`). No DI container — `App.xaml.cs` wires services manually with `new()`. Build: `dotnet build LocalAiServer.slnx`. Tests: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj`.
+- Current architecture (from codebase): tool definitions are OpenAI-shaped anonymous-object arrays in `Services/ChatClient.cs` (`PcToolDefinitions`, `ResourceToolDefinitions`, `WebToolDefinitions`, `BrowserReadToolDefinitions`, `SelectTools`); dispatch is a giant `switch (call.Name)` in `Services/ChatController.cs` (`ExecuteToolAsync` → `ExecuteToolCoreAsync`); confirmation via `ConfirmToolAsync` (Allow/Deny `ConfirmDialog`, first-action approval `_agentActionsApproved`, `AppSettings.BypassToolConfirmations`). Macros already registry-based: `Services/ToolMacros.cs` (`MacroDefinition`, `MacroRegistry`, `BuiltInMacros`). Model selection: `Services/ChatTargetResolver.cs` (`ChatTarget`: local → `http://127.0.0.1:{8080}/v1`, remote → preset base URL); `ChatClient.StreamWithToolsAsync` POSTs OpenAI SSE `/chat/completions` (`StreamRoundsAsync` = multi-round tool loop). LAN server: `Services/WebChatServer.cs` (TcpListener, HTTPS via `LocalCertificateAuthority`, routes `GET /`, `/ca.cer`, `/api/status`, `/health`, `POST /api/chat` — NOT OpenAI-compatible). Settings: `Models/AppSettings.cs` + `Services/SettingsService.cs` (`LocalAiServer.json`). Contract tests keep docs in sync: `AgentToolsetTests`, `MacroDispatchTests`, `ToolDocsContractTests` (docs/AGENT_GUIDE.md must stay in sync with code).
+- Target architecture (per user's guideline image): `Services/Harness/` namespace with (1) `IChatModelClient` abstraction over llama.cpp/local + remote API, (2) `ITool` registry (Name, Description, JsonSchema, RiskLevel, ExecuteAsync), (3) single policy & execution gate (risk check, Allow/Deny, timeouts, CancellationToken, error-strings-not-exceptions), (4) artifact store (tool outputs to `Artifacts` folder, compact reference into chat history, rich preview in WPF), (5) OpenAI-compatible `/v1/chat/completions` + `/v1/models` endpoints on the existing server so external apps (opencode) can use this app as their AI engine, (6) ComfyUI adapter as a registered tool.
+- Conventions to follow: file-scoped `namespace LocalAiServer.Services.Harness`, `sealed` classes, records for DTOs, explicit `using`s (ImplicitUsings disabled), `internal` members where tests need access (`InternalsVisibleTo("LocalAiServer.Tests")` exists in AssemblyInfo.cs), `*Async` + `CancellationToken` everywhere, System.Text.Json for schemas.
+- Decisions: browser/vision tools (`screenshot`, `screenshot_blocks`, `click_at`, `type_text`, `key_press`, `scroll_at`, `mouse_move`, `browser_back`, `browser_forward`, and their guard logic in `PcTools.Agent`/`ChatController`) STAY on the bridge path — their guard logic is not migrated in this plan. Never inject the desktop toolset into external `/v1` API callers (opencode sends its own tools). All behavior changes must keep `AgentToolsetTests`, `MacroDispatchTests`, `ToolDocsContractTests` green.
 
-- Stack: .NET `net10.0-windows` WPF app (`UseWPF` + `UseWindowsForms`), `Nullable` enabled, `ImplicitUsings` disabled. Test project: `LocalAiServer.Tests` (xunit). `[assembly: InternalsVisibleTo("LocalAiServer.Tests")]` is set in `AssemblyInfo.cs`.
-- Build/test commands (run from repo root):
-  - `dotnet build LocalAiServer.slnx -c Debug`
-  - `dotnet test LocalAiServer.Tests\LocalAiServer.Tests.csproj --nologo -v q`
-- Current uncommitted state (do NOT revert): the worktree already contains prior session work. The most recent changes added an agent loop circuit-breaker to `Services/ChatClient.cs` (`StallWarningThreshold=3`, `StallStopThreshold=5`, `LastReplyStalled`, repeated-observation guard, `RepeatCallSignature`, `IsConsecutiveObservationGuarded`), a tight-context tool-schema budget (`ToolSchemaBudgetFraction = 0.35` in `FitToolsToContext`), distinctive-token skill matching in `Services/TrainingStore.cs` (plus `GenericRequestWords`), improved site-search refusal text in `Services/PcTools.Agent.cs`, `LastReplyStalled` handling in `Services/ChatController.cs`, `LocalAiServer.Tests/AgentLoopGuardTests.cs`, and `docs/AGENT_TOOLSET.md`. All 735 tests passed at the time this plan was written.
-- Key architecture files:
-  - `Services/ChatClient.cs`: OpenAI-compatible streaming, tool definitions (`PcToolDefinitions`, `ResourceToolDefinitions`, `WebToolDefinitions`), `ToolResult` record, `StreamRoundsAsync` (tool loop, guards, images, context budgeting/compaction, stall breaker), `FitToolsToContext`/`CompactToolDefinitions`, `BuildToolHint`.
-  - `Services/ChatController.cs`: `ExecuteToolAsync` dispatcher, confirmation (`ConfirmToolAsync`, `_agentActionsApproved`, `alwaysAsk`, bypass), plan state, training evidence snapshot/recording, task lifecycle/continuation summary, network read-only executor.
-  - `Services/PcTools.cs` + `Services/PcTools.Agent.cs` + `Services/PcTools.Vision.cs` can be added as a new partial (`PcTools` is `public static partial class PcTools`): screenshots (`ScreenshotCrop`, `CaptureScreenshotAsync`), vision sizing (`VisionOverviewMaxSide`, `ComputeOverviewSize`, `ComputeCropSize`), input, task tab, browser guards.
-  - `Services/BrowserAutomation.cs`: `BrowserViewRecord`, `BrowserViewRegistry` (currently single `_current` view; `TryResolve`, `TryMapPoint`), `BrowserTargetRevalidation`, UIA backend.
-  - `Services/BrowserPageInfo.cs`, `Services/WindowTools.cs`, `Services/WebTools.cs`, `Services/BookmarkReader.cs`, `Services/BrowserHistoryReader.cs`, `Services/AudioControl.cs`, `Services/LinkOpener.cs`.
-  - `Services/TrainingStore.cs`, `Services/TrainingIntegration.cs`: skill/reflection records, outcome building, generalization, retrieval, GC.
-  - `MainWindow.xaml.cs`: `AppendLog`, `QueueLogLine`, `LogKey`, `FlushPendingLog`, `MaxLogLength=200_000`, `MaxPendingLogChars=200_000`, `MaxLogLineChars=4_000`, export; `OnServerLog` catches context-fit errors before logging.
-  - `StatusView.xaml.cs`: second log buffer (`MaxLogLength=200_000`, `AppendLogBatch`, `BuildDiagnostics`).
-  - `docs/AGENT_TOOLSET.md`, `README.md`.
-- Standing constraints:
-  - Do not change UI layout, themes, colors, or window behavior; the log view/status panel may only change where this plan explicitly requires it.
-  - Preserve all safety behavior: confirmations, per-reply first-action approval, `alwaysAsk` tools (window move/state, fullscreen, volume, mute, media), `BypassToolConfirmations` handling, network chat read-only restrictions/path limits, browser task-tab guards, no address bar/guessed search URLs, no secrets in logs (never log typed text contents).
-  - `AgentToolsetTests` requires every advertised tool name to have a `case "<name>":` in `ChatController` (or the test must be extended for macro dispatch intentionally).
-  - `BrowserPromptContractTests` checks many exact substrings in `BuildToolHint` and `ToolContractsJsonForTests`; keep required contracts and update only deliberately when wording is intentionally changed.
-  - No reformatting/reordering unrelated code. Keep edits small.
+## [ ] Slice 1: Harness contracts — ITool, ToolResult, RiskLevel, ToolRegistry
+- Owner: builder
+- Files: Services/Harness/ITool.cs (create), Services/Harness/ToolRegistry.cs (create), LocalAiServer.Tests/HarnessContractsTests.cs (create)
+- Requirements:
+  - `namespace LocalAiServer.Services.Harness`.
+  - In ITool.cs: `enum RiskLevel { ReadOnly, SafeWrite, RequiresApproval }`; `sealed record ToolResult(bool Ok, string Summary, string? Error = null, string? ErrorKind = null)`; `sealed record ToolDefinition(string Name, string Description, JsonElement Parameters)` where `Parameters` is an OpenAI-style `{"type":"object","properties":{...},"required":[...]}` JSON element; interface `ITool` with: `string Name { get; }`, `string Description { get; }`, `ToolDefinition Definition { get; }`, `RiskLevel Risk { get; }`, `bool AlwaysAsk { get; }` (false default OK via interface default not needed — implement in each class), `bool NetworkAvailable { get; }` (true for read-only tools that are in today's `ChatClient.BrowserReadToolNames` set, false otherwise), `Task<ToolResult> ExecuteAsync(JsonElement args, ToolContext context, CancellationToken cancellationToken)`.
+  - In ITool.cs also: `sealed class ToolContext` with ctor params `(IAsyncOperation<bool> confirm, Action<string> log, IReadOnlyList<string>? allowedFolders, bool networkReadOnly, IArtifactStore artifacts, AppSettings settings)` where `IAsyncOperation<bool>` is a delegate `Func<string, string, bool, CancellationToken, Task<bool>>` named `ConfirmAsync(action, detail, alwaysAsk, ct)` — matching today's `ConfirmToolAsync(action, detail, alwaysAsk)` semantics. ToolContext exposes those as get-only properties.
+  - ToolRegistry.cs: `sealed class ToolRegistry` with `void Register(ITool tool)` (throws `InvalidOperationException` on duplicate name), `ITool? Get(string name)` (case-sensitive exact match), `IReadOnlyList<ITool> GetAll()`, `IReadOnlyList<ToolDefinition> GetDefinitions(bool networkReadOnlyOnly)` (filters by `NetworkAvailable` when the flag is set), `bool TryGetRisk(string name, out RiskLevel risk)`.
+  - AppSettings.cs is NOT touched in this slice; ToolContext takes `AppSettings` by reference (the type already exists in `LocalAiServer.Models` namespace — add the needed `using`).
+  - Tests in HarnessContractsTests.cs: duplicate registration throws; Get/GetAll round-trip; GetDefinitions filters network-available vs all; ToolResult default Error is null.
+- Acceptance: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj --filter HarnessContractsTests` passes and `dotnet build LocalAiServer.slnx` succeeds.
+- Verify: reviewer + preflight
+- Pause for user: no
 
-## Orchestration (full orchestra)
-
-Run in waves so concurrent agents never edit the same file. Shared files are the main conflict risk: `ChatClient.cs` and `ChatController.cs` are touched by several items.
-
-| Wave | Parallel lane | Slice(s) | Files owned |
-| --- | --- | --- | --- |
-| 1 | Macro core | M1 | new `Services/ToolMacros.cs` (or `Services/Macros/*`), new `LocalAiServer.Tests/ToolMacrosTests.cs` |
-| 1 | Vision core | V1 | new `Services/PcTools.Vision.cs` (partial), new `LocalAiServer.Tests/ScreenshotBlocksTests.cs` |
-| 1 | Training model | T1 | `Services/TrainingStore.cs`, new focused test file or additions to `TrainingStoreTests.cs` |
-| 1 | Log core | L1 | new `Services/LogCondenser.cs`, new `LocalAiServer.Tests/LogCondenserTests.cs` |
-| 1 | Vision view registry | V2 | `Services/BrowserAutomation.cs`, `Services/PcTools.Agent.cs`, `LocalAiServer.Tests/BrowserClickViewTests.cs` / new view tests |
-| 2 | Integration lane (single builder, sequential) | M2 → V3 → T2 | `Services/ChatClient.cs`, `Services/ChatController.cs` each step; update prompt/tool contracts/tests deliberately |
-| 2 | Log integration (parallel) | L2 | `MainWindow.xaml.cs`, `StatusView.xaml.cs`, `LocalAiServer.Tests/StatusViewTests.cs` + log tests |
-| 3 | Guide + gaps (after Wave 2) | G1, G2 | `docs/AGENT_GUIDE.md`, `docs/AGENT_TOOLSET.md`, `README.md`, new `ToolDocsContractTests.cs`; gap tools only after macros/vision/training APIs are stable |
-| 3 | Final verification | F1 | no code edits: build, full tests, log fixture check, reviewer/preflight |
-
-Rules: each slice must build and test its own touched area before handoff; the integration lane owns `ChatClient.cs`/`ChatController.cs` and re-runs the full suite after each step. If a later slice needs data from an earlier one, read it from disk rather than editing the other slice's new file concurrently.
-
----
-
-## [ ] Item 1 — Common task macros (deterministic, no training required)
-
-### [ ] Slice M1: Macro framework + macro catalog core
+## [ ] Slice 2: Policy & execution gate
 - Owner: backend
-- Files: new `Services/ToolMacros.cs` (may split into `Services/Macros/MacroRegistry.cs`, `Services/Macros/MacroModels.cs`, `Services/Macros/BuiltInMacros.cs`), new `LocalAiServer.Tests/ToolMacrosTests.cs`.
+- Files: Services/Harness/PolicyGate.cs (create), LocalAiServer.Tests/PolicyGateTests.cs (create)
 - Requirements:
-  - Define a `MacroDefinition` model with: `Name` (snake_case), optional aliases, `Summary` (one sentence), `ArgumentsSchema` (JSON-like object description), `ReadOnly`/`Mutating`, `AlwaysAsk` (for destructive/irreversible macros), and an async handler `Func<MacroContext, JsonElement args, CancellationToken, Task<ToolResult>>`.
-  - `MacroContext` must provide the existing task capabilities instead of duplicating safety logic: open URL in the task browser + remember screenshot region + page-history note, list matching bookmarks/history (structured), run web search/fetch, current task tab info, log sink, time/date provider (injectable for tests), reminder scheduler abstraction (injectable for tests), clipboard backend (injectable for tests), process launch/settings opener.
-  - Add structured helpers where needed (refactor small pieces of `PcTools.Agent.cs`: bookmark/history gathering currently formats strings; expose internal structured lists for macros without changing existing `list_bookmarks`/`list_history` output).
-  - Register at least these built-in macros (adjust names only if documented; keep a small stable catalog):
-    - `open_bookmark` `{query, open=true?}` — search bookmarks; exact/title/token match; opens the single best match in the task browser; if ambiguous returns ranked candidates and does not open.
-    - `open_history` `{query, media_only=false?, open=true?}` — ranked history lookup, same unambiguous-open rule.
-    - `play_playlist` `{name, site="youtube"?, url?}` — resolves a playlist URL from the given URL, bookmarks, or history (`playlist?list=...` / YouTube playlist paths), opens it in the task browser, verifies the URL; aliases `play_youtube_playlist`.
-    - `search_and_open` `{query, site?}` — runs `WebTools.SearchAsync`, picks top logical result (optionally filtered to the given site/host), opens it in the task browser; returns the chosen URL and up to 5 candidates.
-    - `news_brief` `{topic, count=3}` — `WebTools.SearchAsync` + `WebTools.FetchAsync` top results, returns compact excerpts with source URLs (no browser needed; model summarizes).
-    - `open_settings_page` `{page}` — maps safe pages (`display`, `sound`, `bluetooth`, `network`, `notifications`, `apps`, `about`, `windows_update`, `privacy`, `time_language`) to `ms-settings:` URIs and launches via existing Shell/Process helper.
-    - `reminder_create` `{title, at? (ISO local datetime), in_minutes?, note?}` — validates exactly one of `at`/`in_minutes`, writes a reminder record (`%LocalAppData%\LocalAiServer\Reminders\reminders.json` or an injectable store path) and creates a Windows scheduled one-time task (injectable scheduler; quote/validate args; reject past times; return reminder id + local time).
-    - `reminder_list` `{}` — lists pending reminders sorted by time.
-    - `reminder_delete` `{id}` — deletes record + scheduled task; `AlwaysAsk=true`.
-    - `clipboard_copy` `{text}` and `clipboard_read` `{}` — STA-safe clipboard access (WPF `Clipboard` on dispatcher/STA); `clipboard_read` is privacy-sensitive and requires confirmation (`RequiresConfirmation=true` even though read-only).
-    - `notification_show` `{title, message}` — tray/Windows notification or safe PowerShell toast/balloon; non-destructive; used by reminders; test pure argument builder.
-    - Optional common additions if low-risk: `lock_workstation` (always confirm), `open_recycle_bin`, `open_downloads_folder`, `open_user_folder` — implement via existing `open_application`/folder opening semantics.
-  - Confirmation policy: read-only non-sensitive macros (`open_bookmark`/`open_history`/`play_playlist` are browser-mutating → confirm; `news_brief`, `reminder_list` no confirm), mutating macros use the controller's normal first-action confirmation, `AlwaysAsk` macros ask every time, `RequiresConfirmation` sensitive reads ask every time. The prompt/detail must show resolved action text (not raw JSON).
-  - Logging: one concise line per macro execution `[app] macro <name>: <summary>` (no secrets/typed content; for clipboard only length/ok, never contents).
-  - Safety: macros must never bypass task-tab guards, path restrictions, address-bar/guessed-URL policies, or network-chat read-only rules. Opening browser URLs goes through the same open/locate helper as `open_url`. `play_playlist`/`search_and_open` must reject non-http(s) URLs.
-  - Tests (pure, no real scheduled task/clipboard required): macro matching/ranking/ambiguity, URL selection, settings URI mapping, reminder store CRUD/validation/scheduler command quoting, news/search parsing with fake HTTP/results, confirmation-policy metadata, and no secret text in generated logs. Use injected fakes for scheduler/clipboard/clock/browser opener.
-- Acceptance: `dotnet build LocalAiServer.slnx -c Debug` succeeds; new tests pass; macros can be invoked from a `MacroContext` test harness end to end without touching the UI.
+  - `sealed class PolicyGate` with method `Task<ToolResult> GateAsync(ITool tool, JsonElement args, ToolContext context, CancellationToken cancellationToken)`.
+  - Gate order (single gatekeeper, matches today's model): (1) if `context.NetworkReadOnly` and `!tool.NetworkAvailable` → return `new ToolResult(false, "", "not available in network chat", "refused")` without calling the tool; (2) confirmation: if `tool.AlwaysAsk` or `tool.Risk != RiskLevel.ReadOnly`, call `context.ConfirmAsync(tool.Name, tool.Description, tool.AlwaysAsk, ct)`; if it returns false → `ToolResult(false, "", "denied by user", "denied")`; a denied result must NOT be retried and must not throw; (3) execute: wrap `tool.ExecuteAsync(args, context, linkedCt)` where `linkedCt` links the caller's token with a per-tool timeout of 120 seconds via `CancellationTokenSource.CreateLinkedTokenSource`; on timeout return `ToolResult(false, "", "timed out after 120s", "timeout")`; on any exception return `ToolResult(false, "", exception.Message, "error")` — the gate NEVER lets an exception escape to the chat loop; on success return the tool's `ToolResult` unchanged; (4) when `cancellationToken` is already cancelled, return immediately with `("cancelled", "cancelled")` without executing.
+  - The gate must not log tool argument contents (convention: typed text/contents are never logged); logging goes through `context.Log` with the tool name only.
+  - Tests: read-only tool with no confirmation runs straight through; RequiresApproval tool with confirm=false returns denied and does NOT execute; AlwaysAsk confirms every call; exception inside ExecuteAsync surfaces as Ok=false with message; timeout (simulate with a tool that awaits a never-completing task honoring ct) returns timeout result; network gate blocks non-NetworkAvailable tool.
+- Acceptance: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj --filter PolicyGateTests` passes; full `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj` still green.
+- Verify: reviewer + preflight
+- Pause for user: no
 
-### [ ] Slice M2: Wire macros into the toolset, dispatcher, and prompt
-- Owner: builder (integration lane)
-- Files: `Services/ChatClient.cs`, `Services/ChatController.cs`, `LocalAiServer.Tests/AgentToolsetTests.cs`, `LocalAiServer.Tests/BrowserPromptContractTests.cs`, new tests for dispatcher/confirmation/session flow.
-- Requirements:
-  - Add compact tool definitions `run_macro` (`name`, `arguments`) and `list_macros` (`{}`) to `PcToolDefinitions`. `list_macros` returns catalog names + summaries + argument hints (bounded). Keep descriptions short so the tight-context schema budget still behaves.
-  - Add `case "run_macro":` and `case "list_macros":` to `ChatController.ExecuteToolAsync`. `list_macros` is read-only/no confirm. `run_macro` resolves the macro, validates args, applies confirmation policy (reuse `ConfirmToolAsync`; `AlwaysAsk`/`RequiresConfirmation` pass `alwaysAsk: true`), executes with a `MacroContext` wired to real helpers, logs `[app] macro ...`, records training/action evidence (`RecordTrainingActionEvidence` / verification signals) and returns `ToolResult`.
-  - Add `run_macro`/`list_macros` and macro guidance to `BuildToolHint` (mention `list_macros`, use macros first for common tasks such as open bookmark/history, play playlist, search and open, news brief, reminders, settings pages). Keep all strings required by existing `BrowserPromptContractTests` intact.
-  - Network chat: do not offer/execute `run_macro`/`list_macros`; add to forbidden-tool test lists. `ExecuteBrowserReadToolAsync` must refuse them.
-  - Add `[app]`-style auto-refusal/guard behavior for unknown macro names with a hint to call `list_macros`.
-  - Tests: tool contract JSON includes both tools with dispatcher cases; every registered macro documented/listable; confirmation invoked for mutating and `AlwaysAsk`, not for read-only; network chat excludes them; `run_macro` malformed JSON returns actionable error, no throw; macro open URL routes through task-browser open path (verify with fake opener or pure adapter test where possible).
-- Acceptance: full `dotnet test` passes; manual smoke (if app run): `list_macros`, `run_macro` `open_bookmark` and `play_playlist`, reminder create/list/delete, clipboard copy/read, notification.
-- Verify: reviewer + preflight.
-
----
-
-## [ ] Item 2 — 3-tier vision: overview → zoom crop → block scan
-
-Current behavior to preserve: `screenshot` captures a monitor overview downscaled by `VisionOverviewMaxSide` (default 1280) and returns a `view_id`; optional `crop_*` / chained `view_id` parent gives a zoomed crop (up to 4x, capped 1280) normalized 0-1000; all input tools must consume the current `view_id`; a newer image makes older views stale; one latest screenshot message is kept in the model conversation.
-
-### [ ] Slice V1: Block-tile planner/capture core
+## [ ] Slice 3: Artifact store
 - Owner: backend
-- Files: new `Services/PcTools.Vision.cs` (partial `PcTools`), new `LocalAiServer.Tests/ScreenshotBlocksTests.cs`.
+- Files: Services/Harness/ArtifactStore.cs (create), Models/AppSettings.cs (edit), Services/SettingsService.cs (edit), LocalAiServer.Tests/ArtifactStoreTests.cs (create)
 - Requirements:
-  - Define a `ScreenBlock`/`ScreenshotScan` model: block index/id (e.g., `A1`..), `ViewId`, monitor-relative normalized rect, screen pixel bounds, output pixel size, estimated image tokens, and text label.
-  - Add a pure tiling function: given monitor bounds, optional focus crop (`focus_x/y/width/height` normalized 0-1000 over the monitor, default full monitor), grid `cols x rows` (allowed e.g. 1x2, 2x1, 2x2, 2x3, 3x2; cap total blocks at 6 by default, configurable max 9), and overlap percentage (default ~8% of each block, clamped at monitor edges) produce non-duplicated overlapping tiles covering the region; clamp normalized coordinates and guarantee every pixel in focus is in at least one tile.
-  - Add capture: take one native monitor bitmap (`CopyFromScreen` like `CaptureScreenshotAsync`), then for each tile crop/scale/encode sequentially with `using` disposal (only one native + one tile/resized bitmap alive at a time; do not retain all bitmaps). Scale each block to at most `detail_max_side` (default 1024, allowed 512–1600; smaller on tiny context if passed) with bilinear/bicubic as existing; JPEG quality consistent with existing capture (65). Compute image tokens via `ChatClient.EstimateImageTokens`; enforce `max_total_image_tokens` (default 2400, caller may lower) by reducing block resolution or returning fewer blocks with a manifest note — never exceed the cap.
-  - Return both a text manifest and the list of images; do not allocate the full native bitmap per block. Each block has its own registered view; view ids must map a point in the block image back to the correct screen coordinates (`MapNormalizedToScreen` over block bounds).
-  - Also add a mid-tier helper if needed: keep existing tier-1/overview and tier-2 crop behavior unchanged; no changes to `screenshot` default output/contract tests.
-- Acceptance: pure tests pass for tiling coverage/overlap/clamps, block count/token caps, mapping block-normalized points to screen pixels, and that no block exceeds max side. Build succeeds.
+  - In ArtifactStore.cs: `interface IArtifactStore` with `Task<ArtifactRef> SaveAsync(string kind, string fileName, byte[] content, CancellationToken ct)` and `Task<ArtifactRef> SaveTextAsync(string kind, string fileName, string text, CancellationToken ct)`; `sealed record ArtifactRef(string Id, string RelativePath, string Kind, long Bytes)`; `sealed class ArtifactStore : IArtifactStore` — writes files under a root folder, generates `Id` as 8-char hex (RandomNumberGenerator or Guid substring), `RelativePath` uses forward slashes relative to the root, overwrites nothing (adds a numeric suffix `-1`, `-2` on collision), creates the folder on demand.
+  - `AppSettings`: add `public string ArtifactsFolder { get; set; } = "Artifacts";` (follow the existing folder-property pattern in AppSettings.cs, e.g. `LogFolder`).
+  - `SettingsService`: in the same place `LogFolder` is normalized/migrated to an absolute path, normalize `ArtifactsFolder` identically.
+  - ArtifactStore must refuse paths that escape the root (no `..` segments in fileName; sanitize to the file name only).
+  - Tests: SaveAsync writes the file and returns an existing relative path; second save of the same fileName yields `-1` suffix; path traversal attempt (`..\evil.png` as fileName) is contained inside the root; SaveTextAsync writes UTF-8 text.
+- Acceptance: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj --filter ArtifactStoreTests` passes and full test run green.
+- Verify: preflight
+- Pause for user: no
 
-### [ ] Slice V2: Multi-view registry for one scan
+## [ ] Slice 4: Registry bridge — all existing tools flow through ToolRegistry
+- Owner: builder
+- Files: Services/Harness/GenericTool.cs (create), Services/ChatClient.cs (edit), Services/ChatController.cs (edit), LocalAiServer.Tests/HarnessBridgeTests.cs (create)
+- Requirements:
+  - GenericTool.cs: `sealed class GenericTool : ITool` — ctor `(ToolDefinition definition, RiskLevel risk, bool alwaysAsk, bool networkAvailable, Func<JsonElement, ToolContext, CancellationToken, Task<ToolResult>> execute)`. ExecuteAsync delegates to the func unchanged.
+  - ChatClient.cs: add a method that builds the registry once per ChatClient instance: convert every entry of the existing definition arrays (`PcToolDefinitions`, `ResourceToolDefinitions`, `WebToolDefinitions`, `BrowserReadToolDefinitions`) into a `ToolDefinition` (serialize the existing anonymous objects with System.Text.Json into `ToolDefinition` — do NOT rewrite the schemas by hand) and register a `GenericTool` whose execute func calls back into a new delegate property `Func<ToolCall, CancellationToken, bool, Task<ToolResult>>? ToolDispatcher` set by ChatController (the bool mirrors `recordDesktopReplyState`). Risk/alwaysAsk/networkAvailable per tool: networkAvailable = name is in the existing `BrowserReadToolNames` set; ReadOnly risk + alwaysAsk=false for everything EXCEPT the names that today trigger `AlwaysAsk` (`move_window`, `set_window_state`, `video_fullscreen`, `set_volume`, `set_mute`, `media_control`) or `RequiresConfirmation` (`clipboard_read`) — those get `RequiresApproval` risk / `alwaysAsk=true`. Mutating/action tools (write/delete/copy/move/create_directory/download/open_file/open_application/open_url/run_command/input tools) get `RequiresApproval` risk, alwaysAsk=false (first-action confirmation stays in the existing confirmation flow).
+  - `SelectTools` now sources definitions from the registry via `GetDefinitions(networkReadOnlyOnly)` instead of reading the static arrays directly; the arrays remain as the seed data this slice. Keep `CompactToolDefinitions`/`FitToolsToContext` behavior unchanged.
+  - ChatController.cs: constructs/holds the registry (via ChatClient), sets `ToolDispatcher` to a shim that calls the existing `ExecuteToolCoreAsync` switch (unchanged), and routes every `ExecuteToolAsync` through the PolicyGate from slice 2 BEFORE the switch — the existing `ConfirmToolAsync`/`_agentActionsApproved` flow stays, so behavior must be identical: `PolicyGate`'s confirm callback delegates to `ConfirmToolAsync`. Network path (`ExecuteBrowserReadToolAsync`) keeps using the existing read-only executor; the gate's network check must not double-refuse (if the browser-read path is taken, construct ToolContext with networkReadOnly=false for it or skip gate — pick whichever keeps today's exact behavior and error strings).
+  - Tests (HarnessBridgeTests): registry contains every name that `AgentToolsetTests` expects advertised (assert count > 0 and that the 6 alwaysAsk names plus `clipboard_read` carry RequiresApproval/alwaysAsk, and that every `BrowserReadToolNames` entry has NetworkAvailable=true).
+- Acceptance: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj` fully green (especially `AgentToolsetTests`, `MacroDispatchTests`, `HarnessBridgeTests`); `dotnet build LocalAiServer.slnx` succeeds.
+- Verify: reviewer + preflight
+- Pause for user: yes (milestone: single gate + registry live with zero behavior change; user can review before tool migrations start)
+
+## [ ] Slice 5: Migrate file/content tools to ITool classes
 - Owner: backend
-- Files: `Services/BrowserAutomation.cs`, `Services/PcTools.Agent.cs`, tests `BrowserClickViewTests.cs` + new tests.
+- Files: Services/Harness/Tools/FileTools.cs (create), Services/ChatClient.cs (edit), Services/ChatController.cs (edit)
 - Requirements:
-  - Extend `BrowserViewRegistry` so a scan call can register a group of current views (all block `view_id`s from one `screenshot_blocks` result) that are simultaneously valid until the next screenshot/action or task epoch/window/tab change. Single-view callers/behavior and all existing stale-view error contracts stay byte-for-byte compatible for `screenshot`/actions (a normal screenshot still replaces the current view; old ids become stale).
-  - `TryResolve`/`TryMapPoint` accept a view in the current group when epoch/window/tab identity/region checks pass, and map using that block's bounds/crop; unknown/stale/epoch-mismatched ids keep clear error messages. After any dispatched action or new screenshot/scan, the previous group is stale (or a new scan replaces the group).
-  - Add registry methods used by `PcTools.Agent` (`RegisterScreenshotViewGroup`, `TryResolveViewPoint`) without breaking existing public/internal method signatures used by tests unless updating the call sites in the same slice.
-  - Prompt wording: result text for each block must say `pass this block's view_id with click_at/scroll_at/mouse_move aimed from that block; coordinates are normalized 0-1000 across that block image`. Keep `view_id`/stale/crop contract strings required by tests.
-  - Tests: all block views of a group resolve; mapping points lands inside block bounds; after an action or a new screenshot the old group ids are stale with the existing style error; epoch/window/tab mismatches rejected; existing `BrowserClickViewTests` still pass.
-- Acceptance: build + view tests pass.
+  - Move the file/content tool definitions and dispatch cases out of the static arrays and the `ExecuteToolCoreAsync` switch into `FileTools.cs`: `sealed class FileTools : ITool` per tool OR one `sealed class FileTools` registering multiple ITool instances via a static `IEnumerable<ITool> All()` — choose ONE file with a static `All()` returning: `list_directory`, `find_files`, `search_text_files`, `read_text_file`, `get_file_info`, `write_text_file`, `edit_text_file`, `append_text_file`, `copy_file`, `move_file`, `delete_file`, `create_directory`, `download_file`, `open_file`.
+  - Each ITool: hand-written `ToolDefinition` (copy the JSON schema of the current definition verbatim), RiskLevel per slice-4 rules (reads = ReadOnly, writes = RequiresApproval, `download_file`/`open_file` = RequiresApproval), NetworkAvailable=true only for `list_directory`, `find_files`, `search_text_files`, `read_text_file`, `get_file_info`.
+  - ExecuteAsync implementations call the SAME underlying static PcTools methods the switch cases call today; keep today's exact folder-restriction behavior using `context.AllowedFolders` (models/engines/resources/training folders) and today's success/error strings.
+  - Remove these 14 definitions from `ChatClient`'s arrays and their cases from the `ExecuteToolCoreAsync` switch; `ChatClient` seeds the registry with `FileTools.All()` plus the remaining GenericTools. The dispatcher shim in ChatController drops to the switch only for non-migrated names.
+  - AllowedFolders/byte limits, path guards and the exact tool result text must match the current switch cases (grep the case bodies in ChatController.cs; do not invent new messages).
+- Acceptance: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj` green (`AgentToolsetTests` still verifies every advertised tool dispatches); build succeeds.
+- Verify: preflight
+- Pause for user: no
 
-### [ ] Slice V3: Tool `screenshot_blocks` + multi-image transport + guidance
-- Owner: builder (integration lane; after M2)
-- Files: `Services/ChatClient.cs`, `Services/ChatController.cs`, `Services/PcTools.Vision.cs`, `docs/AGENT_TOOLSET.md`, new/extended tests (`VisionZoomTests.cs`, `ScreenshotBlocksTests.cs`, prompt contract tests).
-- Requirements:
-  - Extend `ToolResult` to carry multiple images for one result without breaking existing single-image callers: e.g., `IReadOnlyList<ToolImage>? Images` (or `IReadOnlyList<string>? ImageDataUris` + width/height/token info) while keeping `ImageDataUri`/`ImageWidth`/`ImageHeight` working for existing tools. `ChatClient` should register all images in `ImageCostRegistry`, add all to the next screenshot user message in one round, and still replace the previous screenshot message so history does not accumulate scans. Ensure image-count limit/context safety: for tight windows reduce block count/resolution or include only the manifest with an error explaining the budget.
-  - Add tool definition `screenshot_blocks` (or extend `screenshot` with a clearly documented `blocks` mode; prefer a separate compact tool for clarity): arguments `monitor`/`region`, optional `focus_x/focus_y/focus_width/focus_height`, `cols`, `rows`, `overlap`, `detail_max_side`, `max_total_image_tokens`. Returns the manifest text + all block images. Add `case "screenshot_blocks":` in `ChatController.ExecuteToolAsync`, log `[app] screenshot_blocks: N blocks ...` (not huge per-block lines; include block token total), remember screenshot region/current views, and update near-duplicate/observation guards so a scan counts as an observation (exempt from whole-reply duplicate guard; consecutive repeat guard applies via `IsConsecutiveObservationGuarded` if added to the set).
-  - Update `BuildToolHint` and `screenshot`/`screenshot_blocks` descriptions with tier guidance: (1) overview screenshot first; (2) `screenshot` with `crop_*` (or chained `view_id`) for one small control/label; (3) `screenshot_blocks` when the overview is too small/ambiguous or when scanning several areas/items; use the block's own `view_id` for click/scroll; never request more blocks than needed; blocks may be slower but more accurate and each block is bounded in pixels/tokens.
-  - Preserve `BrowserPromptContractTests` required substrings (`view_id`, `stale`, `crop_*`, etc.). Update docs and add tests.
-  - Tests: fake HTTP/chat layer sends multiple `image_url` parts for one scan and only the latest scan remains after another screenshot; `ToolResult` backward compatibility; block bounds/view resolution through `screenshot_blocks` handler; token cap honored; tool contract + dispatcher case; hint contains tier guidance; network chat behavior if screenshot_blocks offered there (read-only screen tool: decide explicitly; if offered to browser chat, add to `BrowserReadToolNames` tests and ensure executor allows screenshot only—simplest: include `screenshot_blocks` in read-only set if controller supports it; otherwise document not offered).
-- Acceptance: full tests pass; hand-test on multi-monitor/high-DPI: overview → crop → blocks reads a small label clearly; clicking with a block `view_id` lands on the intended control; memory does not grow across repeated scans; 16k model stays within context.
-- Verify: reviewer + preflight.
-
----
-
-## [ ] Item 3 — Complete consolidated guide, tool/macro catalog, guardrail/permission map, human-task coverage
-
-### [ ] Slice G1: Authoritative documentation + contract test
-- Owner: docs + reviewer (after M2/V3/T2/L2 final tool names known)
-- Files: new `docs/AGENT_GUIDE.md`, update `docs/AGENT_TOOLSET.md`, `README.md` (link), new `LocalAiServer.Tests/ToolDocsContractTests.cs`.
-- Requirements:
-  - `docs/AGENT_GUIDE.md` is the single source of truth covering, with concrete names/arguments/examples:
-    1. Safety and permission model: first-action approval semantics, `alwaysAsk` tool list, sensitive-read confirmation, `BypassToolConfirmations` warning, network chat read-only subset/path limits, browser task-tab/chrome/own-window guards, no address bar / guessed search URLs, secret redaction in logs.
-    2. Complete tool catalog grouped by domain: Planning; Files/folders; PC/windows/input/media; Browser & screenshots/vision; Web/Resources; Training; Macros. Every tool in `ChatClient.AllToolDefinitionsForTests()` must appear with its name, confirmation policy, read-only/mutating status, key args, and failure/refusal cases.
-    3. Macro catalog: every registered macro from `ToolMacros`, arguments, read-only/mutating/always-ask, examples, and the deterministic flow it uses (bookmark/history → open URL, reminders, etc.).
-    4. 3-tier vision guide: overview vs crop vs block scan, view identity/stale rules, coordinate mapping, token/context costs, when to use which.
-    5. Guardrail catalog: every loop/verification guard in `StreamRoundsAsync`/`ChatController`/`PcTools.Agent` (duplicate call, consecutive observation, near-duplicate click, blind-hop, unverified navigation, repeated site search, guessed search URL, address bar, browser chrome/task tab/own window, loading gate, stale view/crop conflict, confirmation revalidation, inactivity deadline, stall warning (`3`) / stop (`5`), plan nudges, cutoff continuations, context compaction, duplicate plan status), with trigger, behavior, and recovery.
-    6. Training system: what is stored, generic template/slot model (Item 4), promotion/dedupe/TTL/GC/noise rules, retrieval/injection caps, what retries can/cannot improve, relation to macros.
-    7. Human-task coverage matrix: rows for common human operations across web/news/bookmarks/history/playlists/media playback; files/search/edit/download; apps/processes/commands; windows/monitors/fullscreen; vision/input/clipboard/notifications; audio/media; system settings/network/Bluetooth/power/lock; reminders/alarms/calendar; notes; email/messaging; each with "Tool(s)/Macro(s)" and status (`covered`, `macro-covered`, `gap -> planned/deferred`). Mark any true gaps explicitly with reason and suggested next tool.
-  - Update `docs/AGENT_TOOLSET.md` to stay a concise developer map (link to the guide, include new tools/macros/vision tiers and loop breaker notes) and README's agent bullet to link the guide.
-  - `ToolDocsContractTests`: parse the guide tables/lists and assert every advertised tool name appears in `AGENT_GUIDE.md`; every macro name from the registry appears; every `case "..."` in `ChatController.ExecuteToolAsync` is documented (or explicitly listed as internal/non-advertised); required guard names/sections exist; guide is not stale relative to definitions. Keep test robust to formatting (Contains checks over normalized text / known headings).
-- Acceptance: build/tests pass including docs contract; reviewer confirms guide is accurate against code (no invented tools/claims).
-
-### [ ] Slice G2: Human-task gap closures (small, explicit)
-- Owner: backend (coordinate with macro/vision APIs)
-- Files: only files needed for agreed gaps (prefer macros registered in M1; otherwise `ChatClient`/`ChatController`/`PcTools` + tests).
-- Requirements:
-  - Implement the high-value gaps identified in G1 matrix that are safe and deterministic; at minimum verify macros cover: clipboard read/copy, notifications/reminders, settings pages, bookmark/history open, playlist playing, web search + open, news brief, folders/apps/files/processes/windows/media/volume already covered by existing tools.
-  - Do not add highly destructive/system-wide actions (shutdown/format/registry edits) as default tools; document them as intentionally requiring `run_command` + explicit confirmation, or defer. Record every deferred gap in the guide matrix with rationale.
-  - Add tests for any new tool/macro and update docs contract list.
-- Acceptance: full tests pass; guide coverage matrix matches implementations.
-
----
-
-## [ ] Item 4 — Transferable/generic training skills (templates + slots, not specific requests)
-
-### [ ] Slice T1: Generic skill schema + generalization + matching
+## [ ] Slice 6: Migrate web + resources tools to ITool classes
 - Owner: backend
-- Files: `Services/TrainingStore.cs`, `LocalAiServer.Tests/TrainingStoreTests.cs`, `LocalAiServer.Tests/TrainingIntegrationTests.cs`.
+- Files: Services/Harness/Tools/WebResourceTools.cs (create), Services/ChatClient.cs (edit), Services/ChatController.cs (edit)
 - Requirements:
-  - Extend `SkillRecord` (backward-compatible JSON defaults, `JsonSerializer` ignores missing new fields): add generic template data, e.g. `TemplateKey` (or make `IntentKey` the generic key going forward), `TemplateVersion`, `Slots` (`name`, `description`, `example`), `ActionSteps` (`Tool`, `ArgumentsTemplate`, `Verify`), `ExampleRequests` already exists (allow multiple; cap ~10, dedupe), and keep `Title`/`Tags`/`Verifier`/`Gotchas`.
-  - Generic intent/template derivation:
-    - Skills are keyed by a transferable procedure pattern, not the full literal request. Example: requests `"play my anime playlist"` and `"play my disney playlist"` map to one template such as `youtube.play_playlist` (site/app + verb + object class), with slot `playlist_name` = `anime` / `disney` stored as examples. Procedure steps: locate playlist via bookmarks/history/search → open playlist URL → start playback → verify.
-    - Generalize plan/action steps: strip/park user-specific entities (titles, names, search terms, ids, paths, URLs query values) into slots or templates; never store raw screen coordinates, raw playlist IDs that are not reusable, or secrets. If a task has no reusable pattern (e.g., a one-off task on an unknown site/file with only fixed constants), do not promote it to a skill: skip skill creation (return ignored/noise with a clear `[app] training:` log, keep only non-injected task memory if desired).
-    - Prefer recording actual tool calls/macro invocations (normalized) as `ActionSteps` when a macro ran; plan labels alone are insufficient (existing `BuildSkillSteps` only labels). Keep per-step verification metadata bounded.
-  - Dedupe/merge: `SameIntent`/dictionary key uses the generic template key; recording a second successful instance with a different slot value increments `SuccessCount`, appends unique example/slot values, and keeps a single skill file. Do not let `anime`/`disney` create two skills.
-  - Retrieval: template-aware matching (verb + object class + optional site/context) with slot extraction from the current request; generic request words that are part of a template (e.g., `play`, `playlist`) are allowed to match template patterns, while the earlier specificity rule still prevents unrelated skills from matching. Injected text includes the procedure with placeholders and the extracted current slot values; respect `MaxInjectedChars` (keep prompt small). If multiple templates match, prefer site/host match then `SuccessCount`/recency; return at most one primary skill.
-  - Legacy handling: old skill files with specific IntentKeys (`...play-my-anime-playlist`) load without error; either ignore for generic injection unless migratable or normalize only when safe. Tests must cover old JSON.
-  - Reflection generalization: strip/replace specific entities in lessons similarly; keep existing noise/TTL rules.
-  - Tests: anime + disney records produce one generic skill with `SuccessCount=2` and both examples; retrieval for `"play my workout playlist"` matches template and injects `playlist_name=workout`; unrelated request does not match; one-off non-reusable task is not stored as a skill; legacy JSON loads; JSON roundtrip; caps/GC unchanged; search/injection budget respected.
-- Acceptance: `TrainingStoreTests`/`TrainingIntegrationTests` (updated intentionally where schema changes) pass; build succeeds.
+  - New `WebResourceTools.cs` with static `All()` returning ITool instances for: `web_search`, `web_fetch` (backed by existing `Services/WebTools.SearchAsync/FetchAsync`), `search_resources`, `read_resource` (backed by existing `ResourceStore` methods used by today's switch cases).
+  - Schemas copied verbatim from current definitions; all four are RiskLevel.ReadOnly and NetworkAvailable=true (they are web/read tools offered in network chat today).
+  - Remove the four definitions and switch cases; registry seeds include `WebResourceTools.All()`.
+  - Resource-backed tools receive `ResourceStore` via a ctor parameter (ChatController already has it); no new settings.
+- Acceptance: full `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj` green; build succeeds.
+- Verify: preflight
+- Pause for user: no
 
-### [ ] Slice T2: Capture real action trace for generalization integration
-- Owner: builder (integration lane; after M2/V3)
-- Files: `Services/ChatController.cs`, `Services/TrainingIntegration.cs`, `Services/ChatClient.cs` (only if a tool-call callback/hook is needed), tests.
-- Requirements:
-  - Record a bounded per-task action trace during `ExecuteToolAsync` (and macro execution): tool/macro name, normalized semantic args (slots instead of concrete entities where detectable; no secrets/typed text contents), result class (verified success/refused/error), and verification flags. Reset at task start/end alongside `_taskVerificationSignals`.
-  - Pass the trace into `TrainingTaskEvidence` and `BuildOutcome` so verified successes build generic `ActionSteps`/template from what actually succeeded (macro name preferred when present). Keep outcome classification/noise rules; a stalled/timeout loop remains non-learning noise unless it produces an actionable generic lesson (do not promote failed tasks as skills).
-  - Update `TrainingIntegration` logging: `[app] training: promoted skill <template>` / `skipped non-reusable` / `merged skill instance` concise and useful.
-  - Ensure macros used in completed tasks count as verified action evidence (`TrainingIntegration.AddActionEvidence`/signals) so successful macro runs positively influence skill training as intended.
-  - Tests: simulated success trace with two slot values yields one generic template skill; a trace with failed/refused steps only does not promote; secret/typed text not retained in stored/action template; macro-based trace records macro step.
-- Acceptance: full tests pass; hand-check Training folder after two playlist requests shows one generic template skill and the injection text is short/transferable.
-- Verify: reviewer + preflight.
-
----
-
-## [ ] Item 5 — Log minimization / compaction (keep readability + integrity)
-
-### [ ] Slice L1: Pure log condenser + fixtures/tests
+## [ ] Slice 7: Migrate PC system/observation tools to ITool classes
 - Owner: backend
-- Files: new `Services/LogCondenser.cs`, new `LocalAiServer.Tests/LogCondenserTests.cs`, optional fixture text in test file.
+- Files: Services/Harness/Tools/SystemTools.cs (create), Services/ChatClient.cs (edit), Services/ChatController.cs (edit)
 - Requirements:
-  - Stateful, thread-safe-enough-for-UI-dispatch `LogCondenser` with: `string? Process(string line)` (returns condensed line or null when suppressed), `IReadOnlyList<string> Flush()` (flush pending repeat/progress summaries), and `Reset()`. Pure, no WPF dependencies; deterministic; configurable limits.
-  - Rules (ordered), preserving crucial info:
-    1. Normalize: strip ANSI escapes, trim CR/whitespace, collapse odd spacing; cap each emitted line to ~512 chars with a clear `…[truncated N]` marker (preserve beginning/ending of error lines sensibly; never drop the error keyword/status).
-    2. Drop/condense noisy progress families (match real log lines): `[health] Checking download links… n/44` / `[updates]` progress sequences → suppress intermediate lines and emit a single coalesced summary at milestone/completion (keep the existing final summary/error lines; if aborted, flush a line `… N intermediate progress lines`); `[app] Loading model… n%` → suppress intermediate percentages, keep start and final result/server-ready; `[server] live | s1 tg=…` periodic progress lines → drop intermediate live ticks (or keep at most one per ~5s/slot only if needed), always keep `[server] s1 done …` completion lines; `[server]` legend/ready/loaded/warning/error lines always kept; Compress repeated identical/near-identical warnings (e.g., `model has unused tensor …`) into a counted summary `… repeated Nx` (extend existing MainWindow `LogKey` behavior to pattern keys stripping numeric counters/percentages/timestamps).
-    3. Compact `[app] <tool> result:` diagnostic lines for successful actions: omit fields that are `-`/unchanged, only include target hwnd/tab/epoch when they changed or for the first action of a task; for errors/refusals include the full existing diagnostic fields + refusal text (never suppress error/refusal lines).
-    4. Coalesce consecutive progress/status lines using normalized pattern keys (digits/percentages/durations normalized) with a bounded pending window; emit `    ... (N similar lines suppressed)` summary on next non-matching line or flush.
-    5. Keep all critical event categories verbatim/compact-unchanged: errors/exceptions, refusals/guards, task outcomes/failures/continuation summaries, training promotions/changes, plan set/update, server start/stop/ready/port/context/model, training folder/clear, update/health final summaries, confirmations/denials (maybe compress detail but keep action + decision), exports.
-    6. Never log secret contents (typed text remains length only; clipboard shows length/ok only).
-  - Verify with a fixture built from the user's attached log patterns (~750 lines); assert output is readable and at least ~45–60% shorter in chars/lines while every critical line category (`Error`/`Refused`/`task failed`/`Server is ready`/`s1 done` totals/`training:`/`macro` etc.) is still identifiable; progress families are collapsed; error lines intact.
-- Acceptance: pure tests pass; `dotnet build` succeeds.
+  - New `SystemTools.cs` with static `All()` for: `system_info`, `list_processes`, `display_info`, `list_windows`, `get_volume`, `screenshot` (screenshot definition only — execution keeps using the existing PcTools vision path exactly as the current switch case does; `screenshot_blocks` and all click/type/scroll/input tools STAY as GenericTool bridge cases this slice).
+  - All ReadOnly; NetworkAvailable=true for all five (they are in today's `BrowserReadToolNames`); screenshot execution must preserve today's view-group/ImageCostRegistry behavior — implement ExecuteAsync by calling the same code path the switch case uses (extract the case body into an internal static method on the tool class if needed, and have the switch delegate or the shim call it — the vision code itself must not be rewritten).
+  - Remove these definitions/cases from the arrays/switch.
+- Acceptance: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj` green including `VisionZoomTests`, `ScreenshotBlocksTests`; build succeeds.
+- Verify: preflight
+- Pause for user: no
 
-### [ ] Slice L2: Apply condenser in the app + memory caps
-- Owner: frontend/integration lane (parallel with Wave 2; avoid ChatClient/ChatController edits)
-- Files: `MainWindow.xaml.cs`, `StatusView.xaml.cs`, `LocalAiServer.Tests/StatusViewTests.cs` + new tests if needed.
+## [ ] Slice 8: Macros as harness tools (user + AI callable)
+- Owner: backend
+- Files: Services/Harness/Tools/MacroTools.cs (create), Services/ChatController.cs (edit), Services/ToolMacros.cs (edit), LocalAiServer.Tests/MacroHarnessTests.cs (create)
 - Requirements:
-  - Route all log lines in `MainWindow.AppendLog` through a single `LogCondenser` instance before `QueueLogLine`; keep `OnServerLog`'s raw-line context-fit detection intact (it runs before `AppendLog`). Use `Flush()` when exporting and before final queue flush; ensure existing duplicate suppression `LogKey`/`FlushLogSummary` doesn't conflict (replace/merge cleanly, keep the `"    ... (N similar lines suppressed)"` convention). `WriteLog` callers and engine `LogReceived` continue to work unchanged.
-  - Reduce memory retention: lower `MaxLogLineChars` from 4_000 to ~512–1024 (condenser already caps), tune `MaxLogLength`/`MaxPendingLogChars` to ~128k/64k (keep enough history for debugging; update diagnostics/export tests if they assume 200k), and trim `StatusView.LogBox` consistently (`MaxLogLength` there should match/align with main log; still keep pop-out/expanded behavior and read-only display). Avoid adding any new duplicate full-log buffer.
-  - Export: write the condensed canonical log (`_logText` / status diagnostics) — no raw uncondensed buffer; ensure exported file still contains diagnostics header + condensed log.
-  - Tests/checks: `StatusViewTests` still pass after any cap updates; add tests for `AppendLog`/export behavior if accessible via existing test hooks (or rely on `LogCondenserTests` + hand-test); check no binding/UI behavior changes.
-- Acceptance: build/tests pass; hand-test Status page + expanded log + export: log stays readable, progress spam gone, errors/refusals/outcomes/server/training critical lines present, memory/text length bounded; compare before/after on a real run.
+  - MacroTools.cs: two ITool instances — `list_macros` (ReadOnly, NetworkAvailable=false) returning the existing `MacroRegistry.DescribeCatalog()` text, and `run_macro` (RequiresApproval; AlwaysAsk must mirror `MacroAlwaysAsks`/`RequiresConfirmation` per macro at call time) whose ExecuteAsync resolves the macro via `MacroRegistry.TryGet`, parses args with the existing `ToolMacros.TryParseArguments`, and invokes the existing execution path used by `RunMacroCoreAsync` (route through it — do not duplicate macro execution logic). User-calling already works via the `/macro <name> [json]` slash command and must keep working unchanged.
+  - run_macro's confirmation text stays the resolved action summary (existing behavior) — pass through the existing `MacroNeedsConfirmation` summary via `ConfirmAsync`.
+  - Macros never run in network chat (keep existing rule: NetworkAvailable=false for both tools).
+  - Remove the `list_macros`/`run_macro` definitions and cases from the ChatClient arrays/switch.
+  - Tests: run_macro with unknown macro name returns Ok=false with the existing error text; list_macros returns the catalog; ToolDocsContractTests stays green (docs already document these tools — no doc change needed this slice).
+- Acceptance: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj` green including `MacroDispatchTests`, `MacroHarnessTests`, `ToolDocsContractTests`.
+- Verify: preflight
+- Pause for user: yes (stable point: harness registry + gate + macros migrated; remaining slices add API surface and ComfyUI)
 
----
+## [ ] Slice 9: IChatModelClient abstraction
+- Owner: backend
+- Files: Services/Harness/IChatModelClient.cs (create), Services/ChatClient.cs (edit), Services/ChatController.cs (edit)
+- Requirements:
+  - IChatModelClient.cs: `interface IChatModelClient` with `IAsyncEnumerable<string> StreamWithToolsAsync(ChatTarget target, IReadOnlyList<ChatMessage> history, AppSettings settings, ToolDispatcher dispatcher, AgentDeadlineTracker deadline, long contextTokens, bool planIncomplete, Action<string> log, string? trainingContext, CancellationToken ct)` — copy the EXACT parameter list from the existing `ChatClient.StreamWithToolsAsync` (match real names/types from the code; do not invent parameters). `ChatClient : IChatModelClient` (existing implementation unchanged, just add the interface).
+  - `ChatController` field type changes to `IChatModelClient` (constructor still news `ChatClient`).
+  - Parsing differences between llama.cpp (local, port 8080, OpenAI-compatible) and remote APIs already live inside `ChatClient.ParseDelta`/`ParseObjectChunk` — add a brief comment at the interface documenting that adapters own parsing differences, so the harness loop is provider-agnostic. Do NOT split into separate adapter classes (both sources are OpenAI-SSE; ChatClient already abstracts them via ChatTarget).
+- Acceptance: build succeeds; full test suite green; swapping `AiSource` between Local and Remote requires no code changes (existing behavior — verified by existing tests).
+- Verify: preflight
+- Pause for user: no
 
-## Final verification (F1)
+## [ ] Slice 10: OpenAI-compatible API — /v1/models + non-streaming /v1/chat/completions
+- Owner: backend
+- Files: Services/OpenAiApiHandler.cs (create), Services/WebChatServer.cs (edit), Models/AppSettings.cs (edit), Services/SettingsService.cs (edit), LocalAiServer.Tests/OpenAiApiTests.cs (create)
+- Requirements:
+  - New routes on the existing WebChatServer (same TcpListener/HTTPS stack, same routing pattern as `/api/chat`): `GET /v1/models` and `POST /v1/chat/completions`.
+  - `GET /v1/models` → `{"object":"list","data":[{"id":"<resolved model name>","object":"model","owned_by":"local-ai-server"}]}` using the same model name `ChatTargetResolver` resolves for the desktop chat.
+  - `OpenAiApiHandler.cs`: `sealed class OpenAiApiHandler` with a method handling a chat-completions request: parse the OpenAI body (`model`, `messages[{role,content}]`, `stream`, `tools`, `temperature`, `max_tokens`), forward `tools` from the CALLER verbatim into the underlying payload (opencode sends its own tools — the desktop toolset is NEVER injected, and no PolicyGate/confirmation runs for API callers because no desktop tool executes), call `IChatModelClient` through the same `ChatTargetResolver` target as desktop chat, and (this slice) return NON-STREAMING format when `"stream":false` or absent: aggregate the full text into `{"id":"chatcmpl-<n>","object":"chat.completion","created":<unix>,"model":"<model>","choices":[{"index":0,"message":{"role":"assistant","content":"<text>"},"finish_reason":"stop"}],"usage":{...omitted ok}}`. Caller tool_calls made by the model must be surfaced in `message.tool_calls` in OpenAI format if the model emits them (use the existing ToolCallCollector parsing).
+  - Auth: add `public string LocalApiToken { get; set; } = "";` to AppSettings (normalized in SettingsService like other strings); if non-empty, requests to `/v1/*` must carry `Authorization: Bearer <token>` else 401. Empty = no auth (matches LAN chat posture; documented in a later docs slice).
+  - HTTP status codes: 400 on unparseable body, 401 on bad token, 503 when the local engine is not started and AiSource is Local (message "engine not started"), 200 otherwise.
+  - Tests: non-stream happy path returns chat.completion JSON with the assistant text; caller tools are passed through (assert payload construction); 401 with token set and missing/bad header; 400 on bad JSON.
+- Acceptance: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj` green including new OpenAiApiTests; build succeeds.
+- Verify: reviewer + preflight
+- Pause for user: no
 
-- Run `dotnet build LocalAiServer.slnx -c Debug` and full `dotnet test LocalAiServer.Tests\LocalAiServer.Tests.csproj --nologo -v q`; all tests pass (update contract tests intentionally where wording/fields changed; never delete coverage).
-- Confirm no uncommitted temp files (`TempMeasureTests.cs`, fixture dumps) remain.
-- Reviewer pass on each slice: safety/confirmation invariants preserved, network chat still read-only, no secret logging, prompt contract strings kept, no UI regressions.
-- Hand-test checklist (when app is runnable):
-  1. `list_macros` + `run_macro open_bookmark` / `play_playlist` for two playlists (anime and disney) → single generic skill recorded, short injection, no loop.
-  2. `screenshot` overview → crop → `screenshot_blocks` on a small UI target; click via block `view_id` lands correctly; memory stays bounded.
-  3. Reminder create/list/delete + notification; clipboard copy/read + confirmation; settings page open.
-  4. Long task log: Status page + export readable/condensed; error/refusal/training/server info intact.
-  5. Trigger a refused-action loop and confirm stall warning at 3, stop at 5, compact continuation summary kept.
+## [ ] Slice 11: SSE streaming for /v1/chat/completions
+- Owner: backend
+- Files: Services/OpenAiApiHandler.cs (edit), Services/WebChatServer.cs (edit)
+- Requirements:
+  - When the request body has `"stream":true`, respond `Content-Type: text/event-stream` and emit OpenAI-format SSE chunks: `data: {"id":"chatcmpl-<n>","object":"chat.completion.chunk","created":<unix>,"model":"<model>","choices":[{"index":0,"delta":{"role":"assistant","content":"<delta>"}}]}` per delta from the underlying stream, reusing the existing `WebChatServer.WriteChunkAsync` chunked-response pattern for transport, then `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` and `data: [DONE]`.
+  - Respect client `Authorization`/401 and cancellation (client disconnect cancels the CancellationToken passed into the model stream).
+  - Non-streaming path from slice 10 remains unchanged.
+  - Manual check (acceptance note): run app, point a raw HTTP client at `https://<LAN-IP>:<port>/v1/chat/completions` with stream:true and observe incremental chunks.
+- Acceptance: full `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj` green; build succeeds.
+- Verify: preflight
+- Pause for user: yes (external API complete; user can wire opencode against the endpoint here)
+
+## [ ] Slice 12: ComfyUI adapter tool (generate_image)
+- Owner: backend
+- Files: Services/Harness/Tools/ComfyUiTool.cs (create), Models/AppSettings.cs (edit), Services/SettingsService.cs (edit), LocalAiServer.Tests/ComfyUiToolTests.cs (create)
+- Requirements:
+  - AppSettings additions: `ComfyUiEnabled` (bool, default false), `ComfyUiBaseUrl` (default `http://127.0.0.1:8188`), `ComfyUiWorkflowJsonPath` (default ""). SettingsService normalizes `ComfyUiWorkflowJsonPath` like other folder/file paths.
+  - `ComfyUiTool : ITool` — Name `comfyui_generate_image`, RiskLevel.ReadOnly (it only renders an image; no PC mutation), NetworkAvailable=false, AlwaysAsk=false. Schema parameters: `prompt` (string, required), `seed` (integer, optional), optional `negative_prompt` (string).
+  - ExecuteAsync flow: (1) if `!ComfyUiEnabled` → `ToolResult(false, "", "ComfyUI is not enabled in settings", "refused")`; (2) load the workflow template JSON file at `ComfyUiWorkflowJsonPath` (ComfyUI "API format" export); if missing/unset → `ToolResult(false, "", "set ComfyUiWorkflowJsonPath in settings to an API-format workflow export", "refused")`; (3) inject `prompt` into the first `CLIPTextEncode` class-type node's `text` input and `seed` (if provided) into any node input named `seed`; (4) `POST {ComfyUiBaseUrl}/prompt` with `{"prompt": workflow}`; on non-success return a clear error string with the status code; (5) poll `GET /history/{prompt_id}` every 1s up to 180s; (6) download the first output image via `GET /view?filename=...&subfolder=...&type=output`; (7) save through `IArtifactStore.SaveAsync("image", filename, bytes, ct)`; (8) return `ToolResult(true, "generated image [artifact:<id>] <relativePath> (<bytes> bytes)", artifact compact reference — the LLM history receives ONLY this short summary, never base64)`.
+  - All HTTP via HttpClient with the linked CancellationToken; network/HTTP errors become `ToolResult(false, ...)` error strings, never exceptions to the loop.
+  - Tests: disabled → refused result; missing workflow path → refused; workflow injection puts the prompt into the CLIPTextEncode node text (use a fixture workflow JSON string in the test); error responses become error strings.
+- Acceptance: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj --filter ComfyUiToolTests` green; full suite green; build succeeds.
+- Verify: reviewer + preflight
+- Pause for user: no
+
+## [ ] Slice 13: Chat UI artifact rendering + settings exposure
+- Owner: frontend
+- Files: ChatView.xaml (edit), ChatView.xaml.cs (edit), MainWindow.xaml.cs (edit)
+- Requirements:
+  - When an assistant message contains a `[artifact:<id>] <relativePath>` reference (pattern produced by ComfyUiTool/ArtifactStore), the chat renders a clickable image card for kind `image` — follow the EXISTING image-rendering pattern in ChatView (links in replies already open/expand images via `ImageViewerWindow`/`MessageTextConverter`); clicking opens the artifact file in the existing viewer. The compact reference text stays in the message (that is what goes to the model).
+  - ChatController: when an ITool result carries an artifact summary, the existing tool-outcome rendering path displays it (no change to what the model receives — only the local history/appended message may hold the compact reference).
+  - MainWindow menu ☰ → AI: add a "ComfyUI" entry opening a small settings row in the EXISTING settings UI pattern used for AI source (enabled checkbox, base URL, workflow path browse). Follow existing settings-page controls conventions (no new frameworks).
+- Acceptance: build succeeds; full test suite green; manual: enabling ComfyUI and running `comfyui_generate_image` renders the image card in chat and only the compact reference is appended to history.
+- Verify: preflight
+- Pause for user: no
+
+## [ ] Slice 14: Docs + README sync (harness, API, opencode usage, ComfyUI)
+- Owner: frontend
+- Files: README.md (edit), docs/AGENT_TOOLSET.md (edit), docs/AGENT_GUIDE.md (edit)
+- Requirements:
+  - `ToolDocsContractTests` keeps AGENT_GUIDE.md in sync with tool names — add `comfyui_generate_image` to the tool catalog in docs/AGENT_GUIDE.md (and AGENT_TOOLSET.md catalog section) with its arguments, read-only risk and "never in network chat" note; `ToolDocsContractTests` must pass unchanged after the edit.
+  - README: new section "Use from other apps (OpenAI-compatible API)" — when the server is started, external apps such as opencode point at `https://<LAN-IP>:<port>/v1` (OpenAI-compatible provider, model = the app's active model, optional bearer token via `LocalApiToken` setting, set in `LocalAiServer.json`); example opencode provider JSON block; warning that LAN API has no password unless a token is set; desktop toolset is NOT exposed to API callers.
+  - README: document the ComfyUI settings (enable, base URL, API-format workflow export path) and that generated images save to the `Artifacts` folder and appear as image cards in chat.
+  - AGENT_TOOLSET.md: update the "Where things live" table to add `Services/Harness/` (ITool, ToolRegistry, PolicyGate, ArtifactStore, IChatModelClient) and note the registry-based dispatch.
+- Acceptance: `dotnet test LocalAiServer.Tests/LocalAiServer.Tests.csproj --filter ToolDocsContractTests` green; README/doc text matches implemented behavior.
+- Verify: docs + preflight
+- Pause for user: yes (final slice)

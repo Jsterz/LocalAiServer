@@ -45,11 +45,29 @@ public sealed class SkillStep
     public string ExpectedState { get; set; } = "";
 }
 
-/// <summary>A verified, reusable procedure for one normalized intent key.</summary>
+/// <summary>A named template slot; Example holds the unique slot values seen (comma-separated).</summary>
+public sealed class SkillSlot
+{
+    public string Name { get; set; } = "";
+    public string Description { get; set; } = "";
+    public string Example { get; set; } = "";
+}
+
+/// <summary>A normalized tool/action step with placeholders instead of concrete entities.</summary>
+public sealed class SkillActionStep
+{
+    public string Tool { get; set; } = "";
+    public string ArgumentsTemplate { get; set; } = "";
+    public string Verify { get; set; } = "";
+}
+
+/// <summary>A verified, reusable procedure for one normalized intent/template key.</summary>
 public sealed class SkillRecord
 {
     public string Id { get; set; } = "";
     public string IntentKey { get; set; } = "";
+    public string TemplateKey { get; set; } = "";
+    public int TemplateVersion { get; set; } = 1;
     public string Title { get; set; } = "";
     public List<string> Tags { get; set; } = new();
     public string IntentPattern { get; set; } = "";
@@ -59,7 +77,9 @@ public sealed class SkillRecord
     public string App { get; set; } = "";
     public string Environment { get; set; } = "";
     public List<string> Preconditions { get; set; } = new();
+    public List<SkillSlot> Slots { get; set; } = new();
     public List<SkillStep> Steps { get; set; } = new();
+    public List<SkillActionStep> ActionSteps { get; set; } = new();
     public List<string> Verifier { get; set; } = new();
     public List<string> Gotchas { get; set; } = new();
     public int SuccessCount { get; set; }
@@ -94,6 +114,7 @@ public sealed class TaskOutcome
     public OutcomeKind Kind { get; set; }
     public FailureReason Reason { get; set; }
     public string IntentKey { get; set; } = "";
+    public string TemplateKey { get; set; } = "";
     public string Site { get; set; } = "";
     public string Host { get; set; } = "";
     public string App { get; set; } = "";
@@ -102,7 +123,9 @@ public sealed class TaskOutcome
     public List<string> Tags { get; set; } = new();
     public List<string> ExampleRequests { get; set; } = new();
     public List<string> Preconditions { get; set; } = new();
+    public List<SkillSlot> Slots { get; set; } = new();
     public List<SkillStep> Steps { get; set; } = new();
+    public List<SkillActionStep> ActionSteps { get; set; } = new();
     public List<string> Verifier { get; set; } = new();
     public List<string> Gotchas { get; set; } = new();
     public string Gotcha { get; set; } = "";
@@ -139,11 +162,15 @@ public sealed class TrainingStore
     public const double MinConfidence = 0.2;
     public const string SkillsFolderName = "Skills";
     public const string ReflectionsFolderName = "Reflections";
+    public const int CurrentTemplateVersion = 1;
     private const string LegacySkillsFolderName = "skills";
     private const string LegacyReflectionsFolderName = "reflections";
     private const int MaxSkillSteps = 30;
     private const int MaxSkillTags = 20;
     private const int MaxSkillGotchas = 20;
+    private const int MaxSkillExamples = 10;
+    private const int MaxSkillSlots = 8;
+    private const int MaxSkillActionSteps = 20;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -160,6 +187,12 @@ public sealed class TrainingStore
     private static readonly Regex CoordWords = new(@"\b(?:at|coords?|coordinates?)\s*-?\d{1,5}\s*,\s*-?\d{1,5}\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex NoiseText = new(
         @"timeout|timed out|time limit|stopped by user|user (?:stop|stopped)|cancelled|canceled|aborted|network|connection (?:lost|failed|reset|refused)|dns|socket|offline|no internet|unreachable|popup|pop-up|advert|\bads?\b|overlay|captcha|recaptcha|human verification|verify you are human|robot check|random guess|transient|temporarily unavailable|try again|service unavailable|rate limit|\b429\b",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex UrlRegex = new(@"https?://[^\s""']+", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex WinPathRegex = new(@"\b[A-Za-z]:\\[^\s""']+", RegexOptions.Compiled);
+    private static readonly Regex QueryParamRegex = new(@"([?&])([A-Za-z0-9_\-]+)=([^&\s""']+)", RegexOptions.Compiled);
+    private static readonly Regex SecretValueRegex = new(
+        @"\b(password|passwd|pwd|passcode|pin|secret|token|api[_-]?key|apikey|authorization|cookie|otp)\b\s*[:=]\s*(""[^""]*""|'[^']*'|\S+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly HashSet<string> StopWords = new(StringComparer.Ordinal)
@@ -186,6 +219,29 @@ public sealed class TrainingStore
         "now", "again", "one", "some", "any", "all", "playlist", "video", "song", "songs",
         "music", "file", "files", "folder", "page", "site", "website", "tab", "window", "app",
         "screen", "browser"
+    };
+
+    private static readonly HashSet<string> VerbSet = new(StringComparer.Ordinal)
+    {
+        "play", "open", "export", "download", "search", "create", "edit", "delete", "send",
+        "book", "buy", "upload", "save", "find", "watch", "listen", "install", "launch",
+        "run", "navigate", "visit", "post", "share", "print", "convert", "extract",
+        "summarize", "check", "join", "schedule", "cancel", "update", "remove", "move",
+        "copy", "rename", "backup", "sync", "login", "sign", "start", "stop", "pause",
+        "resume", "read", "write", "list", "show", "view", "browse", "type", "click"
+    };
+
+    private static readonly HashSet<string> GenericModifiers = new(StringComparer.Ordinal)
+    {
+        "my", "our", "your", "the", "a", "an", "this", "that", "these", "those", "new",
+        "latest", "current", "today", "now", "again", "one", "some", "any", "all", "please",
+        "me", "for", "to", "of", "in", "on", "at", "from", "with", "and", "or", "then"
+    };
+
+    private static readonly HashSet<string> CommonTlds = new(StringComparer.Ordinal)
+    {
+        "com", "org", "net", "edu", "gov", "io", "co", "example", "ai", "dev", "app",
+        "tv", "me", "info", "biz", "invalid"
     };
 
     private static bool IsDistinctiveRequestToken(string token) =>
@@ -315,6 +371,412 @@ public sealed class TrainingStore
     }
 
     // ---------------------------------------------------------------------
+    // Generic template derivation
+    // ---------------------------------------------------------------------
+
+    private sealed record TemplateParts(string Site, string Verb, List<string> ObjectTokens);
+
+    private sealed record OutcomeDerivation(
+        string IntentKey, string TemplateKey, List<SkillSlot> Slots, bool Reusable, bool Derived);
+
+    private static string NormalizeTemplateKey(string? value, int maxLen = 140)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        var raw = value.Trim().ToLowerInvariant();
+        var sb = new StringBuilder(Math.Min(raw.Length, maxLen));
+        foreach (var ch in raw)
+        {
+            if (char.IsLetterOrDigit(ch) || ch is '.' or '_' or '-')
+            {
+                sb.Append(ch);
+            }
+            else if (sb.Length > 0 && sb[^1] is not ('.' or '_' or '-'))
+            {
+                sb.Append('-');
+            }
+
+            if (sb.Length >= maxLen) break;
+        }
+
+        var text = sb.ToString().Trim('.', '_', '-');
+        while (text.Contains("--", StringComparison.Ordinal)) text = text.Replace("--", "-", StringComparison.Ordinal);
+        while (text.Contains("..", StringComparison.Ordinal)) text = text.Replace("..", ".", StringComparison.Ordinal);
+        return text;
+    }
+
+    private static string CanonicalTemplateKey(string? value)
+    {
+        var normalized = NormalizeTemplateKey(value);
+        return normalized.Replace('.', '-').Replace('_', '-');
+    }
+
+    private static bool SameTemplate(string? left, string? right)
+    {
+        var a = CanonicalTemplateKey(left);
+        var b = CanonicalTemplateKey(right);
+        return a.Length > 0 && a.Equals(b, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string SiteToken(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        var text = value.Trim().ToLowerInvariant();
+        var scheme = text.IndexOf("://", StringComparison.Ordinal);
+        if (scheme >= 0) text = text[(scheme + 3)..];
+        var cut = text.IndexOfAny(new[] { '/', '?', '#' });
+        if (cut >= 0) text = text[..cut];
+        if (text.StartsWith("www.", StringComparison.Ordinal)) text = text[4..];
+        var labels = text.Split('.', StringSplitOptions.RemoveEmptyEntries);
+        if (labels.Length == 0) return "";
+        var chosen = labels.Length >= 2 && CommonTlds.Contains(labels[^1]) ? labels[^2] : labels[^1];
+        return Slug(chosen, 40);
+    }
+
+    private static string Singularize(string token)
+    {
+        if (token.Length <= 3) return token;
+        if (token.EndsWith("ies", StringComparison.Ordinal) && token.Length > 4)
+            return token[..^3] + "y";
+        if (token.EndsWith("sses", StringComparison.Ordinal) ||
+            token.EndsWith("ches", StringComparison.Ordinal) ||
+            token.EndsWith("shes", StringComparison.Ordinal) ||
+            token.EndsWith("xes", StringComparison.Ordinal) ||
+            token.EndsWith("zes", StringComparison.Ordinal))
+            return token[..^2];
+        if (token.EndsWith("s", StringComparison.Ordinal) &&
+            !token.EndsWith("ss", StringComparison.Ordinal) &&
+            !token.EndsWith("us", StringComparison.Ordinal) &&
+            !token.EndsWith("is", StringComparison.Ordinal))
+            return token[..^1];
+        return token;
+    }
+
+    private static bool IsFixedConstant(string token)
+    {
+        if (token.Length == 0) return true;
+        if (token.All(char.IsDigit)) return true;
+        if (token.Length >= 16 && token.All(c => Uri.IsHexDigit(c))) return true;
+        if (token.Length >= 8 && token.Any(char.IsDigit) && token.All(c => char.IsLetterOrDigit(c) || c is '-' or '_'))
+            return true;
+        return false;
+    }
+
+    private static string StripFixedEntities(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var cleaned = UrlRegex.Replace(text, " ");
+        cleaned = WinPathRegex.Replace(cleaned, " ");
+        return cleaned;
+    }
+
+    private static TemplateParts? ParseTemplateKey(string? templateKey)
+    {
+        var key = NormalizeTemplateKey(templateKey);
+        if (key.Length == 0) return null;
+        string site;
+        string action;
+        var dot = key.IndexOf('.');
+        if (dot > 0)
+        {
+            site = key[..dot].Replace('_', '-');
+            action = key[(dot + 1)..];
+        }
+        else
+        {
+            site = "";
+            action = key;
+        }
+
+        var tokens = action.Split(new[] { '_', '-', '.' }, StringSplitOptions.RemoveEmptyEntries).ToList();
+        if (tokens.Count == 0) return null;
+        var verbIndex = tokens.FindIndex(t => VerbSet.Contains(t));
+        if (verbIndex < 0) verbIndex = 0;
+        var verb = tokens[verbIndex];
+        if (site.Length == 0 && verbIndex > 0)
+        {
+            site = string.Join("-", tokens.Take(verbIndex));
+        }
+
+        var objects = tokens.Skip(verbIndex + 1)
+            .Select(Singularize)
+            .Where(t => t.Length > 0)
+            .ToList();
+        if (objects.Count == 0) return null;
+        return new TemplateParts(site, verb, objects);
+    }
+
+    private static string SlotNameForHead(string head) => head + "_name";
+
+    private static List<SkillSlot> SanitizeSlots(IEnumerable<SkillSlot>? slots)
+    {
+        var result = new List<SkillSlot>();
+        if (slots is null) return result;
+        foreach (var slot in slots)
+        {
+            if (slot is null) continue;
+            var name = NormalizeSlotName(slot.Name);
+            if (name.Length == 0) continue;
+            var description = Clean(slot.Description, 160);
+            var example = Clean(slot.Example, 200);
+            MergeSlot(result, new SkillSlot { Name = name, Description = description, Example = example });
+        }
+
+        return result;
+    }
+
+    private static string NormalizeSlotName(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        var lower = value.Trim().ToLowerInvariant();
+        var sb = new StringBuilder();
+        foreach (var ch in lower)
+        {
+            if (char.IsLetterOrDigit(ch)) sb.Append(ch);
+            else if (sb.Length > 0 && sb[^1] != '_') sb.Append('_');
+            if (sb.Length >= 40) break;
+        }
+
+        return sb.ToString().Trim('_');
+    }
+
+    private static List<string> SplitSlotExamples(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return new List<string>();
+        return value.Split(',', StringSplitOptions.RemoveEmptyEntries)
+            .Select(v => Clean(v, 120))
+            .Where(v => v.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private static void MergeSlot(List<SkillSlot> slots, SkillSlot incoming)
+    {
+        var existing = slots.FirstOrDefault(s => s.Name.Equals(incoming.Name, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
+        {
+            if (slots.Count >= MaxSkillSlots) return;
+            slots.Add(new SkillSlot
+            {
+                Name = incoming.Name,
+                Description = incoming.Description,
+                Example = Clean(string.Join(", ", SplitSlotExamples(incoming.Example)), 200)
+            });
+            return;
+        }
+
+        if (existing.Description.Length == 0 && incoming.Description.Length > 0) existing.Description = incoming.Description;
+        var values = SplitSlotExamples(existing.Example);
+        foreach (var value in SplitSlotExamples(incoming.Example))
+        {
+            if (!values.Any(v => v.Equals(value, StringComparison.OrdinalIgnoreCase))) values.Add(value);
+        }
+
+        existing.Example = Clean(string.Join(", ", values.Take(8)), 200);
+    }
+
+    private static List<SkillSlot> MergeSkillSlots(IEnumerable<SkillSlot>? existing, IEnumerable<SkillSlot>? incoming)
+    {
+        var result = SanitizeSlots(existing);
+        if (incoming is null) return result;
+        foreach (var slot in incoming)
+        {
+            if (slot is not null) MergeSlot(result, slot);
+        }
+
+        return result;
+    }
+
+    private static List<string> ExtractSlotValueTokens(string? text, TemplateParts tpl, SkillRecord? skill = null)
+    {
+        var tokens = Tokenize(text);
+        var remove = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var generic in GenericRequestWords) remove.Add(generic);
+        foreach (var generic in GenericModifiers) remove.Add(generic);
+        foreach (var stop in StopWords) remove.Add(stop);
+        remove.Add(tpl.Verb);
+        remove.Add(Singularize(tpl.Verb));
+        foreach (var obj in tpl.ObjectTokens)
+        {
+            remove.Add(obj);
+            remove.Add(obj + "s");
+        }
+
+        if (tpl.Site.Length > 0)
+        {
+            remove.Add(tpl.Site);
+            foreach (var token in Tokenize(tpl.Site)) remove.Add(token);
+        }
+
+        foreach (var tld in CommonTlds) remove.Add(tld);
+        if (skill is not null)
+        {
+            foreach (var field in new[] { skill.Site, skill.Host, skill.App })
+            {
+                foreach (var token in Tokenize(field)) remove.Add(token);
+            }
+        }
+
+        var values = new List<string>();
+        foreach (var token in tokens)
+        {
+            if (remove.Contains(token)) continue;
+            if (remove.Contains(Singularize(token))) continue;
+            if (IsFixedConstant(token)) continue;
+            values.Add(token);
+        }
+
+        return values;
+    }
+
+    private static List<SkillSlot> ExtractSlotsFromText(string? text, TemplateParts tpl, List<SkillSlot> provided, SkillRecord? skill = null)
+    {
+        var result = SanitizeSlots(provided);
+        var values = ExtractSlotValueTokens(text, tpl, skill);
+        if (values.Count == 0) return result;
+        var defaultName = SlotNameForHead(tpl.ObjectTokens[^1]);
+        var targetName = result.Any(s => s.Name.Equals(defaultName, StringComparison.OrdinalIgnoreCase))
+            ? defaultName
+            : result.Count == 1
+                ? result[0].Name
+                : defaultName;
+        var existing = result.FirstOrDefault(s => s.Name.Equals(targetName, StringComparison.OrdinalIgnoreCase));
+        var description = existing?.Description ?? $"Requested {tpl.ObjectTokens[^1]} name";
+        MergeSlot(result, new SkillSlot
+        {
+            Name = targetName,
+            Description = description,
+            Example = string.Join(" ", values)
+        });
+        return result;
+    }
+
+    private static OutcomeDerivation? TryDeriveTemplate(TaskOutcome outcome, List<SkillSlot> providedSlots)
+    {
+        var siteSource = !string.IsNullOrWhiteSpace(outcome.Site)
+            ? outcome.Site
+            : !string.IsNullOrWhiteSpace(outcome.Host)
+                ? outcome.Host
+                : outcome.App;
+        var siteToken = SiteToken(siteSource);
+        if (siteToken.Length == 0) return null;
+
+        var textSource = !string.IsNullOrWhiteSpace(outcome.TaskPattern)
+            ? outcome.TaskPattern
+            : !string.IsNullOrWhiteSpace(outcome.Title)
+                ? outcome.Title
+                : outcome.ExampleRequests?.FirstOrDefault();
+        var text = StripFixedEntities(textSource);
+        if (text.Length == 0) return null;
+        var tokens = Tokenize(text);
+        if (tokens.Count == 0) return null;
+
+        var verbIndex = tokens.FindIndex(t => VerbSet.Contains(t));
+        if (verbIndex < 0) return null;
+        var verb = tokens[verbIndex];
+        var content = tokens.Skip(verbIndex + 1)
+            .Where(t => !GenericModifiers.Contains(t) && t != siteToken)
+            .ToList();
+        if (content.Count == 0) return null;
+        var headRaw = content[^1];
+        if (IsFixedConstant(headRaw)) return null;
+        var head = Singularize(headRaw);
+        if (head.Length < 2) return null;
+        var modifiers = content.Take(content.Count - 1).Where(t => !IsFixedConstant(t)).ToList();
+
+        var templateKey = $"{siteToken}.{verb}_{head}";
+        var derived = new OutcomeDerivation(Slug(templateKey, 140), templateKey, SanitizeSlots(providedSlots), true, true);
+        var parsed = ParseTemplateKey(templateKey);
+        if (parsed is null) return null;
+        var allSlots = SanitizeSlots(providedSlots);
+        if (modifiers.Count > 0)
+        {
+            MergeSlot(allSlots, new SkillSlot
+            {
+                Name = SlotNameForHead(head),
+                Description = $"Requested {head} name",
+                Example = string.Join(" ", modifiers)
+            });
+        }
+
+        // Also pick up slot values from example requests when the task pattern had none.
+        foreach (var example in outcome.ExampleRequests ?? new List<string>())
+        {
+            if (string.IsNullOrWhiteSpace(example)) continue;
+            if (StripFixedEntities(example).Length == 0) continue;
+            allSlots = ExtractSlotsFromText(StripFixedEntities(example), parsed, allSlots);
+        }
+
+        return derived with { Slots = allSlots };
+    }
+
+    private static OutcomeDerivation ResolveSuccessDerivation(TaskOutcome outcome)
+    {
+        var explicitTemplate = NormalizeTemplateKey(outcome.TemplateKey);
+        var explicitIntent = Slug(outcome.IntentKey, 140);
+        var providedSlots = SanitizeSlots(outcome.Slots);
+
+        if (explicitTemplate.Length > 0)
+        {
+            var parsed = ParseTemplateKey(explicitTemplate);
+            var slots = SanitizeSlots(providedSlots);
+            if (parsed is not null)
+            {
+                var textSource = !string.IsNullOrWhiteSpace(outcome.TaskPattern) ? outcome.TaskPattern : outcome.Title;
+                slots = ExtractSlotsFromText(StripFixedEntities(textSource), parsed, slots);
+                foreach (var example in outcome.ExampleRequests ?? new List<string>())
+                {
+                    if (!string.IsNullOrWhiteSpace(example))
+                        slots = ExtractSlotsFromText(StripFixedEntities(example), parsed, slots);
+                }
+            }
+
+            var intent = explicitIntent.Length > 0 ? explicitIntent : Slug(explicitTemplate, 140);
+            return new OutcomeDerivation(intent, explicitTemplate, slots, true, true);
+        }
+
+        if (explicitIntent.Length > 0)
+        {
+            return new OutcomeDerivation(explicitIntent, "", providedSlots, true, false);
+        }
+
+        var derived = TryDeriveTemplate(outcome, providedSlots);
+        return derived ?? new OutcomeDerivation("", "", providedSlots, false, false);
+    }
+
+    private static string ResolveFailureIntent(TaskOutcome outcome, out string templateKey, out List<SkillSlot> slots)
+    {
+        templateKey = "";
+        slots = new List<SkillSlot>();
+        var explicitTemplate = NormalizeTemplateKey(outcome.TemplateKey);
+        var explicitIntent = Slug(outcome.IntentKey, 140);
+        if (explicitTemplate.Length > 0)
+        {
+            templateKey = explicitTemplate;
+            slots = SanitizeSlots(outcome.Slots);
+            var parsed = ParseTemplateKey(explicitTemplate);
+            if (parsed is not null)
+            {
+                var textSource = !string.IsNullOrWhiteSpace(outcome.TaskPattern) ? outcome.TaskPattern : outcome.Title;
+                slots = ExtractSlotsFromText(StripFixedEntities(textSource), parsed, slots);
+            }
+
+            return explicitIntent.Length > 0 ? explicitIntent : Slug(explicitTemplate, 140);
+        }
+
+        if (explicitIntent.Length > 0) return explicitIntent;
+
+        var derived = TryDeriveTemplate(outcome, SanitizeSlots(outcome.Slots));
+        if (derived is not null)
+        {
+            templateKey = derived.TemplateKey;
+            slots = derived.Slots;
+            return derived.IntentKey;
+        }
+
+        return ResolveIntentKey(outcome);
+    }
+
+    // ---------------------------------------------------------------------
     // Outcome recording
     // ---------------------------------------------------------------------
 
@@ -326,12 +788,22 @@ public sealed class TrainingStore
         {
             EnsureFolders();
             var now = NowUtc();
-            var intentKey = ResolveIntentKey(outcome);
-            if (intentKey.Length == 0) return new OutcomeResult(null, null, true);
+            if (outcome.Kind == OutcomeKind.VerifiedSuccess)
+            {
+                var derivation = ResolveSuccessDerivation(outcome);
+                if (!derivation.Reusable)
+                {
+                    var label = Clean(!string.IsNullOrWhiteSpace(outcome.Title) ? outcome.Title : outcome.TaskPattern, 100);
+                    Log($"[app] training: skipped non-reusable task{(label.Length > 0 ? " (" + label + ")" : "")}");
+                    return new OutcomeResult(null, null, true);
+                }
 
-            return outcome.Kind == OutcomeKind.VerifiedSuccess
-                ? HandleSuccess(outcome, intentKey, now)
-                : HandleFailure(outcome, intentKey, now);
+                return HandleSuccess(outcome, derivation, now);
+            }
+
+            var intentKey = ResolveFailureIntent(outcome, out var templateKey, out var slots);
+            if (intentKey.Length == 0) return new OutcomeResult(null, null, true);
+            return HandleFailure(outcome, intentKey, templateKey, slots, now);
         }
         finally
         {
@@ -339,11 +811,24 @@ public sealed class TrainingStore
         }
     }
 
-    private OutcomeResult HandleSuccess(TaskOutcome outcome, string intentKey, DateTime now)
+    private static bool MatchesSkillKey(SkillRecord record, string intentKey, string templateKey)
     {
+        if (!string.IsNullOrWhiteSpace(templateKey))
+        {
+            var effective = !string.IsNullOrWhiteSpace(record.TemplateKey) ? record.TemplateKey : record.IntentKey;
+            if (SameTemplate(effective, templateKey)) return true;
+        }
+
+        return SameIntent(record.IntentKey, intentKey);
+    }
+
+    private OutcomeResult HandleSuccess(TaskOutcome outcome, OutcomeDerivation derivation, DateTime now)
+    {
+        var intentKey = derivation.IntentKey;
+        var templateKey = derivation.TemplateKey;
         var skills = LoadSkillsList();
         var matches = skills
-            .Where(x => SameIntent(x.Record.IntentKey, intentKey))
+            .Where(x => MatchesSkillKey(x.Record, intentKey, templateKey))
             .OrderByDescending(x => x.Record.SuccessCount)
             .ThenByDescending(x => x.Record.LastVerifiedUtc)
             .ThenByDescending(x => x.Record.LastUsedUtc)
@@ -358,13 +843,26 @@ public sealed class TrainingStore
 
         var rawTitle = Clean(outcome.Title, 200);
         var title = rawTitle.Length > 0 ? rawTitle : Clean(outcome.TaskPattern, 200);
-        if (title.Length == 0) title = intentKey;
+        if (title.Length == 0) title = templateKey.Length > 0 ? templateKey : intentKey;
 
         var steps = SanitizeSteps(outcome.Steps);
         var preconditions = CleanList(outcome.Preconditions, 12, 200);
         var verifier = CleanList(outcome.Verifier, 10, 200);
         var tags = CleanList(outcome.Tags, MaxSkillTags, 60);
-        var examples = CleanList(outcome.ExampleRequests, 10, 200);
+        var examples = CleanList(outcome.ExampleRequests, MaxSkillExamples, 200);
+        if (examples.Count == 0)
+        {
+            examples = CleanList(new[] { outcome.TaskPattern, outcome.Title }.Where(v => !string.IsNullOrWhiteSpace(v)), MaxSkillExamples, 200);
+        }
+
+        var slots = derivation.Slots;
+        if (derivation.Derived && slots.Count > 0)
+        {
+            title = GeneralizeTitle(title, slots);
+            rawTitle = GeneralizeTitle(rawTitle, slots);
+        }
+
+        var actionSteps = BuildActionSteps(outcome, derivation);
         var newGotchas = CleanList(outcome.Gotchas, MaxSkillGotchas, 240);
         var note = SanitizeGotcha(outcome.Gotcha);
         if (note.Length > 0) newGotchas.Insert(0, note);
@@ -378,6 +876,8 @@ public sealed class TrainingStore
             {
                 Id = "skill-" + Guid.NewGuid().ToString("N"),
                 IntentKey = intentKey,
+                TemplateKey = templateKey,
+                TemplateVersion = CurrentTemplateVersion,
                 Title = title,
                 Tags = tags,
                 IntentPattern = Clean(outcome.TaskPattern, 200),
@@ -387,7 +887,9 @@ public sealed class TrainingStore
                 App = Clean(outcome.App, 120),
                 Environment = Clean(outcome.Environment, 200),
                 Preconditions = preconditions,
+                Slots = SanitizeSlots(slots),
                 Steps = steps,
+                ActionSteps = actionSteps,
                 Verifier = verifier,
                 Gotchas = CleanList(newGotchas, MaxSkillGotchas, 240),
                 SuccessCount = 1,
@@ -410,15 +912,23 @@ public sealed class TrainingStore
             if (rawTitle.Length > 0) skill.Title = rawTitle;
             var taskPattern = Clean(outcome.TaskPattern, 200);
             if (taskPattern.Length > 0) skill.IntentPattern = taskPattern;
+            if (templateKey.Length > 0)
+            {
+                if (string.IsNullOrWhiteSpace(skill.TemplateKey)) skill.TemplateKey = templateKey;
+                skill.TemplateVersion = Math.Max(skill.TemplateVersion, CurrentTemplateVersion);
+            }
+
             if (outcome.Site?.Trim().Length > 0) skill.Site = Clean(outcome.Site, 120);
             if (outcome.Host?.Trim().Length > 0) skill.Host = Clean(outcome.Host, 120);
             if (outcome.App?.Trim().Length > 0) skill.App = Clean(outcome.App, 120);
             var environment = Clean(outcome.Environment, 200);
             if (environment.Length > 0) skill.Environment = environment;
             if (tags.Count > 0) skill.Tags = CleanList(skill.Tags.Concat(tags), MaxSkillTags, 60);
-            if (examples.Count > 0) skill.ExampleRequests = CleanList(skill.ExampleRequests.Concat(examples), 10, 200);
+            if (examples.Count > 0) skill.ExampleRequests = CleanList(skill.ExampleRequests.Concat(examples), MaxSkillExamples, 200);
             if (preconditions.Count > 0) skill.Preconditions = preconditions;
+            if (slots.Count > 0) skill.Slots = MergeSkillSlots(skill.Slots, slots);
             if (steps.Count > 0) skill.Steps = steps;
+            if (actionSteps.Count > 0) skill.ActionSteps = MergeActionSteps(skill.ActionSteps, actionSteps);
             if (verifier.Count > 0) skill.Verifier = verifier;
             if (newGotchas.Count > 0) skill.Gotchas = CleanList(skill.Gotchas.Concat(newGotchas), MaxSkillGotchas, 240);
             if (evidence.Length > 0) skill.SourceEvidence = evidence;
@@ -435,7 +945,7 @@ public sealed class TrainingStore
 
         // Promoted/verified skill supersedes every reflection/failure draft for the intent.
         var reflections = LoadReflectionsList();
-        foreach (var reflection in reflections.Where(r => SameIntent(r.Record.IntentKey, intentKey)))
+        foreach (var reflection in reflections.Where(r => MatchesSkillKeyIntentOrTemplate(r.Record.IntentKey, intentKey, templateKey)))
         {
             DeleteFile(reflection.Path);
         }
@@ -443,17 +953,22 @@ public sealed class TrainingStore
         return new OutcomeResult(skill, null, false);
     }
 
-    private OutcomeResult HandleFailure(TaskOutcome outcome, string intentKey, DateTime now)
+    private static bool MatchesSkillKeyIntentOrTemplate(string reflectionIntent, string intentKey, string templateKey) =>
+        SameIntent(reflectionIntent, intentKey) ||
+        (!string.IsNullOrWhiteSpace(templateKey) && SameTemplate(reflectionIntent, templateKey));
+
+    private OutcomeResult HandleFailure(TaskOutcome outcome, string intentKey, string templateKey, List<SkillSlot> slots, DateTime now)
     {
         if (IsNoise(outcome)) return new OutcomeResult(null, null, true);
 
-        var lesson = Clean(outcome.Lesson, 300);
+        var rawLesson = Clean(outcome.Lesson, 300);
+        var lesson = GeneralizeLesson(rawLesson, slots);
         if (lesson.Length == 0) return new OutcomeResult(null, null, true);
 
         // A verified skill beats a reflection: record the failure on the skill instead.
         var skills = LoadSkillsList();
         var skill = skills
-            .Where(x => SameIntent(x.Record.IntentKey, intentKey))
+            .Where(x => MatchesSkillKey(x.Record, intentKey, templateKey))
             .OrderByDescending(x => x.Record.SuccessCount)
             .FirstOrDefault();
         if (skill is not null)
@@ -572,6 +1087,147 @@ public sealed class TrainingStore
     }
 
     // ---------------------------------------------------------------------
+    // Action steps / reflection generalization
+    // ---------------------------------------------------------------------
+
+    private static List<SkillActionStep> BuildActionSteps(TaskOutcome outcome, OutcomeDerivation derivation)
+    {
+        var raw = outcome.ActionSteps ?? new List<SkillActionStep>();
+        var parsed = ParseTemplateKey(derivation.TemplateKey);
+        if (raw.Count == 0 && derivation.Derived && parsed is not null &&
+            parsed.Verb == "play" && parsed.ObjectTokens.Contains("playlist"))
+        {
+            raw = new List<SkillActionStep>
+            {
+                new() { Tool = "search", ArgumentsTemplate = "query={playlist_name}; sources=bookmarks,history,web", Verify = "playlist URL resolved" },
+                new() { Tool = "open_url", ArgumentsTemplate = "url={playlist_url}", Verify = "playlist page open" },
+                new() { Tool = "click", ArgumentsTemplate = "label=Play", Verify = "playback started" },
+                new() { Tool = "verify", ArgumentsTemplate = "state=playing", Verify = "playback confirmed" }
+            };
+        }
+
+        return SanitizeActionSteps(raw, derivation.Slots);
+    }
+
+    private static List<SkillActionStep> SanitizeActionSteps(IEnumerable<SkillActionStep>? steps, IEnumerable<SkillSlot>? slots)
+    {
+        var result = new List<SkillActionStep>();
+        if (steps is null) return result;
+        var slotList = SanitizeSlots(slots);
+        foreach (var step in steps)
+        {
+            if (result.Count >= MaxSkillActionSteps) break;
+            if (step is null) continue;
+            var tool = Clean(step.Tool, 80);
+            var args = CleanNoCoords(step.ArgumentsTemplate, 400);
+            args = GeneralizeActionText(args, slotList);
+            var verify = CleanNoCoords(step.Verify, 160);
+            verify = GeneralizeActionText(verify, slotList);
+            if (tool.Length == 0 && args.Length == 0 && verify.Length == 0) continue;
+            if (result.Any(existing =>
+                    existing.Tool.Equals(tool, StringComparison.OrdinalIgnoreCase) &&
+                    existing.ArgumentsTemplate.Equals(args, StringComparison.OrdinalIgnoreCase) &&
+                    existing.Verify.Equals(verify, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            result.Add(new SkillActionStep { Tool = tool, ArgumentsTemplate = args, Verify = verify });
+        }
+
+        return result;
+    }
+
+    private static List<SkillActionStep> MergeActionSteps(IEnumerable<SkillActionStep>? existing, IEnumerable<SkillActionStep>? incoming)
+    {
+        var result = SanitizeActionSteps(existing, null);
+        if (incoming is null) return result;
+        foreach (var step in incoming)
+        {
+            if (step is null || result.Count >= MaxSkillActionSteps) continue;
+            if (result.Any(existingStep =>
+                    existingStep.Tool.Equals(step.Tool, StringComparison.OrdinalIgnoreCase) &&
+                    existingStep.ArgumentsTemplate.Equals(step.ArgumentsTemplate, StringComparison.OrdinalIgnoreCase) &&
+                    existingStep.Verify.Equals(step.Verify, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            result.Add(new SkillActionStep
+            {
+                Tool = Clean(step.Tool, 80),
+                ArgumentsTemplate = CleanNoCoords(step.ArgumentsTemplate, 400),
+                Verify = CleanNoCoords(step.Verify, 160)
+            });
+        }
+
+        return result;
+    }
+
+    private static string GeneralizeActionText(string? text, List<SkillSlot> slots)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var result = RedactSecrets(text);
+        result = QueryParamRegex.Replace(result, m => m.Groups[1].Value + m.Groups[2].Value + "={" + NormalizeSlotName(m.Groups[2].Value) + "}");
+        foreach (var slot in slots)
+        {
+            foreach (var value in SplitSlotExamples(slot.Example))
+            {
+                if (value.Length < 2) continue;
+                result = Regex.Replace(result, Regex.Escape(value), "{" + slot.Name + "}", RegexOptions.IgnoreCase);
+            }
+        }
+
+        return Clean(result, 320);
+    }
+
+    private static string GeneralizeTitle(string? title, List<SkillSlot> slots)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return "";
+        var result = Clean(title, 200);
+        foreach (var slot in slots)
+        {
+            foreach (var value in SplitSlotExamples(slot.Example))
+            {
+                if (value.Length < 2) continue;
+                result = Regex.Replace(result, Regex.Escape(value), "{" + slot.Name + "}", RegexOptions.IgnoreCase);
+            }
+        }
+
+        return Clean(result, 200);
+    }
+
+    private static string GeneralizeLesson(string? lesson, List<SkillSlot> slots)
+    {
+        if (string.IsNullOrWhiteSpace(lesson)) return "";
+        var result = RedactSecrets(lesson);
+        result = QueryParamRegex.Replace(result, m => m.Groups[1].Value + m.Groups[2].Value + "={" + NormalizeSlotName(m.Groups[2].Value) + "}");
+        result = UrlRegex.Replace(result, m => CleanGeneralizedUrl(m.Value));
+        foreach (var slot in slots)
+        {
+            foreach (var value in SplitSlotExamples(slot.Example))
+            {
+                if (value.Length < 2) continue;
+                result = Regex.Replace(result, Regex.Escape(value), "{" + slot.Name + "}", RegexOptions.IgnoreCase);
+            }
+        }
+
+        return Clean(result, 300);
+    }
+
+    private static string CleanGeneralizedUrl(string url)
+    {
+        var result = QueryParamRegex.Replace(url, m => m.Groups[1].Value + m.Groups[2].Value + "={" + NormalizeSlotName(m.Groups[2].Value) + "}");
+        return result.Length > 160 ? result[..160] : result;
+    }
+
+    private static string RedactSecrets(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        return SecretValueRegex.Replace(text, m => m.Groups[1].Value + "=[redacted]");
+    }
+
+    // ---------------------------------------------------------------------
     // Retrieval
     // ---------------------------------------------------------------------
 
@@ -586,15 +1242,16 @@ public sealed class TrainingStore
             if (tokens.Count == 0) return Array.Empty<SkillRecord>();
 
             var skills = LoadSkillsList().Select(x => x.Record).ToList();
-            var ranked = new List<(SkillRecord Skill, int Score)>();
+            var ranked = new List<(SkillRecord Skill, int Score, bool SiteMatch)>();
             foreach (var skill in skills)
             {
-                var (score, strong) = ScoreSkill(skill, combined, tokens);
-                if (strong && score > 0) ranked.Add((skill, score));
+                var (score, strong, siteMatch) = ScoreSkill(skill, combined, tokens);
+                if (strong && score > 0) ranked.Add((skill, score, siteMatch));
             }
 
             return ranked
-                .OrderByDescending(x => x.Score)
+                .OrderByDescending(x => x.SiteMatch)
+                .ThenByDescending(x => x.Score)
                 .ThenByDescending(x => x.Skill.SuccessCount)
                 .ThenByDescending(x => x.Skill.LastVerifiedUtc)
                 .Take(10)
@@ -619,17 +1276,19 @@ public sealed class TrainingStore
 
             var now = NowUtc();
             var skills = LoadSkillsList().Select(x => x.Record).ToList();
-            var rankedSkills = new List<(SkillRecord Skill, int Score)>();
+            var rankedSkills = new List<(SkillRecord Skill, int Score, bool SiteMatch)>();
             foreach (var skill in skills)
             {
-                var (score, strong) = ScoreSkill(skill, combined, tokens);
-                if (strong && score > 0) rankedSkills.Add((skill, score));
+                var (score, strong, siteMatch) = ScoreSkill(skill, combined, tokens);
+                if (strong && score > 0) rankedSkills.Add((skill, score, siteMatch));
             }
 
             var bestSkill = rankedSkills
-                .OrderByDescending(x => x.Score)
+                .OrderByDescending(x => x.SiteMatch)
+                .ThenByDescending(x => x.Score)
                 .ThenByDescending(x => x.Skill.SuccessCount)
                 .ThenByDescending(x => x.Skill.LastVerifiedUtc)
+                .ThenByDescending(x => x.Skill.LastUsedUtc)
                 .Select(x => x.Skill)
                 .FirstOrDefault();
 
@@ -679,7 +1338,7 @@ public sealed class TrainingStore
 
             if (bestSkill is null && pickedReflections.Count == 0) return EmptyInjection();
 
-            var text = BuildInjectionText(bestSkill, pickedReflections);
+            var text = BuildInjectionText(bestSkill, pickedReflections, combined);
             if (text.Length == 0) return EmptyInjection();
             return new TrainingInjection(bestSkill, pickedReflections, text);
         }
@@ -700,20 +1359,37 @@ public sealed class TrainingStore
         return q + " " + c;
     }
 
-    private static (int Score, bool Strong) ScoreSkill(SkillRecord skill, string combined, List<string> queryTokens)
+    private static (int Score, bool Strong, bool SiteMatch) ScoreSkill(SkillRecord skill, string combined, List<string> queryTokens)
     {
-        var parts = new List<string?> { skill.IntentKey, skill.Title, skill.IntentPattern, skill.Site, skill.Host, skill.App };
+        var parts = new List<string?> { skill.IntentKey, skill.TemplateKey, skill.Title, skill.IntentPattern, skill.Site, skill.Host, skill.App };
         parts.AddRange(skill.Tags ?? new List<string>());
         parts.AddRange(skill.ExampleRequests ?? new List<string>());
+        foreach (var slot in skill.Slots ?? new List<SkillSlot>())
+        {
+            parts.Add(slot.Name);
+            parts.Add(slot.Description);
+            parts.Add(slot.Example);
+        }
+
         var metaText = Clean(string.Join(" ", parts.Where(p => !string.IsNullOrWhiteSpace(p))), 4000).ToLowerInvariant();
         var metaTokens = new HashSet<string>(Tokenize(metaText));
         var phrase = combined.ToLowerInvariant();
+        var templateParts = ParseTemplateKey(skill.TemplateKey);
+        var hasTemplate = !string.IsNullOrWhiteSpace(skill.TemplateKey);
+        var siteMatch = false;
 
-        // A skill matches only when the request shares at least one distinctive word
-        // (not just generic verbs like play/open/my/playlist). Without this, "play my
-        // disney playlist" matched the anime-playlist skill through play/my/playlist and
-        // injected the wrong recipe. Phrase containment is likewise gated so a generic
-        // prefix cannot match a longer stored example/title.
+        if (templateParts is not null)
+        {
+            if (MatchesTemplate(templateParts, skill, phrase, queryTokens, out var tplSiteMatch))
+            {
+                siteMatch = tplSiteMatch;
+                var bonus = 20 + (tplSiteMatch ? 15 : 0) + templateParts.ObjectTokens.Count * 2;
+                return (bonus, true, siteMatch);
+            }
+        }
+
+        // Legacy skills (no TemplateKey) use distinctive-token matching; template skills
+        // also fall back to exact phrase containment only for their stored examples/title.
         var hasDistinctiveQuery = HasDistinctiveRequestToken(combined);
         var phraseStrong = false;
         var intentLower = (skill.IntentKey ?? "").ToLowerInvariant();
@@ -772,10 +1448,47 @@ public sealed class TrainingStore
 
         score += matched * matched;
         if (phraseStrong) score += 20;
-        var strong = phraseStrong ||
-                     (matched >= 2 && distinctiveMatched >= 1) ||
-                     (matched == 1 && queryTokens.Count == 1 && matchedTokenInMeta && distinctiveMatched >= 1);
-        return (score, strong);
+        var tokenStrong = (matched >= 2 && distinctiveMatched >= 1) ||
+                          (matched == 1 && queryTokens.Count == 1 && matchedTokenInMeta && distinctiveMatched >= 1);
+        var strong = phraseStrong || (!hasTemplate && tokenStrong);
+        return (score, strong, siteMatch);
+    }
+
+    private static bool MatchesTemplate(TemplateParts tpl, SkillRecord? skill, string phrase, List<string> queryTokens, out bool siteMatch)
+    {
+        siteMatch = false;
+        if (!queryTokens.Any(t => Singularize(t) == Singularize(tpl.Verb))) return false;
+        if (!tpl.ObjectTokens.All(obj => queryTokens.Any(t => Singularize(t) == obj))) return false;
+
+        if (tpl.Site.Length > 0)
+        {
+            if (phrase.Contains(tpl.Site, StringComparison.Ordinal))
+            {
+                siteMatch = true;
+            }
+            else if (skill is not null)
+            {
+                foreach (var field in new[] { skill.Host, skill.Site, skill.App })
+                {
+                    if (string.IsNullOrWhiteSpace(field)) continue;
+                    var lower = field.ToLowerInvariant();
+                    if (phrase.Contains(lower, StringComparison.Ordinal))
+                    {
+                        siteMatch = true;
+                        break;
+                    }
+
+                    var token = SiteToken(field);
+                    if (token.Length > 0 && phrase.Contains(token, StringComparison.Ordinal))
+                    {
+                        siteMatch = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        return true;
     }
 
     private static (int Score, bool Strong) ScoreReflection(ReflectionRecord reflection, string combined, List<string> queryTokens)
@@ -784,6 +1497,12 @@ public sealed class TrainingStore
         var metaText = Clean(string.Join(" ", parts.Where(p => !string.IsNullOrWhiteSpace(p))), 2000).ToLowerInvariant();
         var metaTokens = new HashSet<string>(Tokenize(metaText));
         var phrase = combined.ToLowerInvariant();
+        var reflectionTemplate = ParseTemplateKey(reflection.IntentKey);
+        if (reflectionTemplate is not null &&
+            MatchesTemplate(reflectionTemplate, null, phrase, queryTokens, out var tplSite))
+        {
+            return (15 + (tplSite ? 10 : 0), true);
+        }
 
         var hasDistinctiveQuery = HasDistinctiveRequestToken(combined);
         var phraseStrong = false;
@@ -818,7 +1537,7 @@ public sealed class TrainingStore
         return (score, strong);
     }
 
-    private static string BuildInjectionText(SkillRecord? skill, List<ReflectionRecord> reflections)
+    private static string BuildInjectionText(SkillRecord? skill, List<ReflectionRecord> reflections, string query)
     {
         var sb = new StringBuilder();
         void Append(string? line)
@@ -845,18 +1564,39 @@ public sealed class TrainingStore
 
         if (skill is not null)
         {
-            Append($"Skill: {skill.Title} [{skill.IntentKey}]");
+            var keyLabel = string.IsNullOrWhiteSpace(skill.TemplateKey) ? skill.IntentKey : skill.TemplateKey;
+            Append($"Skill: {skill.Title} [{keyLabel}]");
+
+            var slotLines = BuildCurrentSlotLines(skill, query);
+            if (slotLines.Count > 0)
+            {
+                Append("Slots: " + string.Join("; ", slotLines));
+            }
+
             if (skill.Preconditions.Count > 0)
             {
                 Append("Preconditions: " + string.Join("; ", skill.Preconditions));
             }
 
-            for (var i = 0; i < skill.Steps.Count; i++)
+            if (skill.ActionSteps.Count > 0)
             {
-                var step = skill.Steps[i];
-                var label = step.VisibleLabel.Length > 0 ? step.VisibleLabel : "-";
-                var expected = step.ExpectedState.Length > 0 ? step.ExpectedState : "-";
-                Append($"{i + 1}. {step.Tool}: {label} -> {expected}");
+                for (var i = 0; i < skill.ActionSteps.Count; i++)
+                {
+                    var step = skill.ActionSteps[i];
+                    var args = step.ArgumentsTemplate.Length > 0 ? step.ArgumentsTemplate : "-";
+                    var verify = step.Verify.Length > 0 ? step.Verify : "-";
+                    Append($"{i + 1}. {step.Tool}: {args} -> {verify}");
+                }
+            }
+            else
+            {
+                for (var i = 0; i < skill.Steps.Count; i++)
+                {
+                    var step = skill.Steps[i];
+                    var label = step.VisibleLabel.Length > 0 ? step.VisibleLabel : "-";
+                    var expected = step.ExpectedState.Length > 0 ? step.ExpectedState : "-";
+                    Append($"{i + 1}. {step.Tool}: {label} -> {expected}");
+                }
             }
 
             if (skill.Verifier.Count > 0) Append("Verify: " + string.Join("; ", skill.Verifier));
@@ -872,6 +1612,33 @@ public sealed class TrainingStore
         if (result.Length > MaxInjectedChars) result = result[..MaxInjectedChars];
         if (result.Length > 0 && char.IsHighSurrogate(result[^1])) result = result[..^1];
         return result;
+    }
+
+    private static List<string> BuildCurrentSlotLines(SkillRecord skill, string query)
+    {
+        var lines = new List<string>();
+        var tpl = ParseTemplateKey(skill.TemplateKey);
+        if (tpl is null && (skill.Slots is null || skill.Slots.Count == 0)) return lines;
+        if (string.IsNullOrWhiteSpace(query)) return lines;
+        if (tpl is null)
+        {
+            // Legacy skill with explicit slots but no template: extract nothing safely.
+            return lines;
+        }
+
+        var tokens = Tokenize(query);
+        var values = ExtractSlotValueTokens(query, tpl, skill);
+        if (values.Count == 0 && tokens.Count == 0) return lines;
+        if (values.Count == 0) return lines;
+
+        var defaultName = SlotNameForHead(tpl.ObjectTokens[^1]);
+        var slotName = skill.Slots is { Count: > 0 }
+            ? (skill.Slots.Any(s => s.Name.Equals(defaultName, StringComparison.OrdinalIgnoreCase))
+                ? defaultName
+                : skill.Slots.Count == 1 ? skill.Slots[0].Name : defaultName)
+            : defaultName;
+        lines.Add($"{slotName}={string.Join(" ", values)}");
+        return lines;
     }
 
     // ---------------------------------------------------------------------
@@ -1284,16 +2051,20 @@ public sealed class TrainingStore
     {
         record.Id = Clean(record.Id, 120);
         record.IntentKey = Slug(record.IntentKey, 140);
+        record.TemplateKey = NormalizeTemplateKey(record.TemplateKey);
+        if (record.TemplateVersion <= 0) record.TemplateVersion = CurrentTemplateVersion;
         record.Title = Clean(record.Title, 200);
         record.Tags = CleanList(record.Tags, MaxSkillTags, 60);
         record.IntentPattern = Clean(record.IntentPattern, 200);
-        record.ExampleRequests = CleanList(record.ExampleRequests, 10, 200);
+        record.ExampleRequests = CleanList(record.ExampleRequests, MaxSkillExamples, 200);
         record.Site = Clean(record.Site, 120);
         record.Host = Clean(record.Host, 120);
         record.App = Clean(record.App, 120);
         record.Environment = Clean(record.Environment, 200);
         record.Preconditions = CleanList(record.Preconditions, 12, 200);
+        record.Slots = SanitizeSlots(record.Slots);
         record.Steps = SanitizeSteps(record.Steps);
+        record.ActionSteps = SanitizeActionSteps(record.ActionSteps, record.Slots);
         record.Verifier = CleanList(record.Verifier, 10, 200);
         record.Gotchas = CleanList(record.Gotchas, MaxSkillGotchas, 240);
         record.SourceEvidence = CleanEvidence(record.SourceEvidence);

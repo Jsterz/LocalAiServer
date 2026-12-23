@@ -19,6 +19,9 @@ namespace LocalAiServer.Services;
 /// <summary>A tool call emitted by the model (OpenAI function-calling shape).</summary>
 public sealed record ToolCall(string Id, string Name, string Arguments, JsonElement? ExtraContent = null, string? ThoughtSignature = null);
 
+/// <summary>One image returned by a tool, with optional dimensions/token cost for budgeting.</summary>
+public sealed record ToolImage(string ImageDataUri, int? ImageWidth = null, int? ImageHeight = null, int? ImageTokens = null);
+
 /// <summary>
 /// Outcome of one tool call: the text fed back to the model, plus optionally an
 /// image (a screenshot) shown to it as a user-style image message, the shape
@@ -40,7 +43,8 @@ public sealed record ToolResult(
     bool? Dispatched = null,
     long? TargetHwnd = null,
     int? ImageWidth = null,
-    int? ImageHeight = null)
+    int? ImageHeight = null,
+    IReadOnlyList<ToolImage>? Images = null)
 {
     public static implicit operator ToolResult(string text) => new(text);
 }
@@ -207,8 +211,15 @@ public sealed class ChatClient : IDisposable
     {
         "system_info", "list_directory", "find_files", "read_text_file", "get_file_info",
         "search_text_files", "list_processes", "list_bookmarks", "list_history",
-        "display_info", "list_windows", "get_volume", "screenshot"
+        "display_info", "list_windows", "get_volume", "screenshot", "screenshot_blocks"
     };
+
+    private const string VisionTierGuidance =
+        "Vision tiers: (1) take an overview screenshot first; (2) use screenshot with crop_* (or a chained view_id) " +
+        "for one small control/label; (3) use screenshot_blocks when the overview is too small/ambiguous or when " +
+        "scanning several areas/items. For a block scan, use each block's own view_id for click_at/scroll_at/mouse_move; " +
+        "never request more blocks than needed; blocks may be slower but are more accurate, and each block is bounded " +
+        "in pixels/tokens.";
 
     private readonly HttpClient _http;
 
@@ -613,7 +624,7 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "screenshot",
-                description = "Take a screenshot and look at it (the image is returned to you to see). Every screenshot and action result returns a view_id bound to its region, crop, physical bounds, target window, task epoch and selected-tab identity. Call this before clicking anything and after actions that change the screen, to verify the result. Coordinates for click_at/scroll_at are normalized 0-1000 across the returned image and MUST be passed with that image's view_id: a newer screenshot/action image makes older view_ids stale and they are rejected (an older crop/view is never silently reused). Before choosing a monitor, read the live Display layout in the PC environment (it lists every monitor's app number, relative position, orientation, resolution, and Windows display number; do not assume a 3-monitor or portrait layout). Use monitor to target one physical display ('primary', '1', '2', ... for the 2nd monitor, etc., see display_info for the layout) or region 'virtual' for all monitors at once. The default is the PRIMARY monitor only: if the app/window you need is not visible there, it is most likely on another monitor (or behind this app), NOT failed to open - use open_url/open_application's reported monitor, or check list_windows (each window is labelled with its monitor) and display_info, activate the window, and screenshot its monitor. To read a small control (a dropdown label, a bookmark name), pass crop_x/crop_y/crop_width/crop_height (normalized 0-1000 over the chosen monitor) to get a zoomed view; the zoom/crop belongs to that returned view_id, so pass the view_id with click_at/scroll_at and omit crop_* (conflicting crop_* values are rejected). For a chained zoom (a tighter crop of the current image), pass view_id (the parent screenshot's view_id) together with crop_x/crop_y/crop_width/crop_height normalized 0-1000 over that parent view; the result carries a fresh view_id and parent_view_id, and stale/unknown parent view_ids are rejected. The overview is downscaled to a token-light cap while crops are taken from the native bitmap and upscaled within the cap.",
+                description = "Take a screenshot and look at it (the image is returned to you to see). Every screenshot and action result returns a view_id bound to its region, crop, physical bounds, target window, task epoch and selected-tab identity. Call this before clicking anything and after actions that change the screen, to verify the result. Coordinates for click_at/scroll_at are normalized 0-1000 across the returned image and MUST be passed with that image's view_id: a newer screenshot/action image makes older view_ids stale and they are rejected (an older crop/view is never silently reused). Before choosing a monitor, read the live Display layout in the PC environment (it lists every monitor's app number, relative position, orientation, resolution, and Windows display number; do not assume a 3-monitor or portrait layout). Use monitor to target one physical display ('primary', '1', '2', ... for the 2nd monitor, etc., see display_info for the layout) or region 'virtual' for all monitors at once. The default is the PRIMARY monitor only: if the app/window you need is not visible there, it is most likely on another monitor (or behind this app), NOT failed to open - use open_url/open_application's reported monitor, or check list_windows (each window is labelled with its monitor) and display_info, activate the window, and screenshot its monitor. To read a small control (a dropdown label, a bookmark name), pass crop_x/crop_y/crop_width/crop_height (normalized 0-1000 over the chosen monitor) to get a zoomed view; the zoom/crop belongs to that returned view_id, so pass the view_id with click_at/scroll_at and omit crop_* (conflicting crop_* values are rejected). For a chained zoom (a tighter crop of the current image), pass view_id (the parent screenshot's view_id) together with crop_x/crop_y/crop_width/crop_height normalized 0-1000 over that parent view; the result carries a fresh view_id and parent_view_id, and stale/unknown parent view_ids are rejected. The overview is downscaled to a token-light cap while crops are taken from the native bitmap and upscaled within the cap. " + VisionTierGuidance,
                 parameters = new
                 {
                     type = "object",
@@ -626,6 +637,33 @@ public sealed class ChatClient : IDisposable
                         crop_y = new { type = "number", description = "Optional zoom crop: top edge, normalized 0-1000 over the chosen monitor" },
                         crop_width = new { type = "number", description = "Optional zoom crop: width in normalized units (default: to the monitor's right edge)" },
                         crop_height = new { type = "number", description = "Optional zoom crop: height in normalized units (default: to the monitor's bottom edge)" }
+                    }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "screenshot_blocks",
+                description = "Tier-3 vision scan: capture the chosen monitor (or a focus_x/focus_y/focus_width/focus_height crop normalized 0-1000 over it) as a cols x rows grid (default 2x2, max 3x3 and 6 blocks) of overlapping zoomed block images, returning a text manifest plus every block image. Each block is a separate image with its own view_id and is bounded in pixels and image tokens (detail_max_side default 1024, clamped 512-1600; total image tokens capped by max_total_image_tokens default 2400, and further reduced for tight context windows). " + VisionTierGuidance + " Use focus_* to scan only the relevant area; blocks may be omitted/reduced when the token budget is tight, and a very tight context returns only the budget manifest.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        region = new { type = "string", description = "Legacy 'primary'/'virtual'" },
+                        monitor = new { type = "string", description = "'primary', '1', '2', ..." },
+                        focus_x = new { type = "number", description = "Focus left 0-1000" },
+                        focus_y = new { type = "number", description = "Focus top 0-1000" },
+                        focus_width = new { type = "number", description = "Focus width 0-1000" },
+                        focus_height = new { type = "number", description = "Focus height 0-1000" },
+                        cols = new { type = "number", description = "Columns (default 2, max 3)" },
+                        rows = new { type = "number", description = "Rows (default 2, max 3)" },
+                        overlap = new { type = "number", description = "Percent (default 8, 0-50)" },
+                        detail_max_side = new { type = "number", description = "Px (default 1024, 512-1600)" },
+                        max_total_image_tokens = new { type = "number", description = "Token cap (default 2400)" }
                     }
                 }
             }
@@ -982,6 +1020,35 @@ public sealed class ChatClient : IDisposable
                     required = new[] { "query" }
                 }
             }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "list_macros",
+                description = "List built-in task macros with names, argument hints and confirmation policy. Read-only; call before run_macro when unsure of a macro name or its arguments.",
+                parameters = new { type = "object", properties = new { } }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "run_macro",
+                description = "Run a built-in deterministic task macro by name (for example open_bookmark, open_history, play_playlist, search_and_open, news_brief, reminder_create/reminder_list/reminder_delete, open_settings_page, clipboard_copy/clipboard_read, notification_show). Pass arguments as a JSON object string (for example name play_playlist with arguments {\"name\":\"anime playlist\",\"site\":\"youtube\"}). Mutating macros follow normal confirmation; sensitive/always-ask macros confirm every time. Call list_macros for names and argument hints.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        name = new { type = "string", description = "Macro name from list_macros" },
+                        arguments = new { type = "string", description = "JSON object string of macro arguments, for example {\"query\":\"anime\"}" }
+                    },
+                    required = new[] { "name" }
+                }
+            }
         }
     ];
 
@@ -1060,7 +1127,7 @@ public sealed class ChatClient : IDisposable
                             ? property.Value.GetString() ?? ""
                             : "";
                         var limit = minimal
-                            ? (isFunctionObject ? 110 : 0)
+                            ? (isFunctionObject ? 72 : 0)
                             : (isFunctionObject ? 220 : 70);
                         if (limit <= 0) continue;
                         var shortened = ShortenToolDescription(text, limit);
@@ -1615,11 +1682,12 @@ public sealed class ChatClient : IDisposable
               "The Resources tools read the indexed reference folder on demand. "
             : "No reference material is currently loaded; use web search (when available) and general knowledge. ";
         var pcHint =
-              "You can READ this PC through read-only tools (system_info, list_directory/find_files/search_text_files/read_text_file/get_file_info, list_processes, list_bookmarks, list_history, display_info, list_windows, get_volume, screenshot): " +
-              "take a screenshot to look at the screen before answering questions about what is on it. " +
+              "You can READ this PC through read-only tools (system_info, list_directory/find_files/search_text_files/read_text_file/get_file_info, list_processes, list_bookmarks, list_history, display_info, list_windows, get_volume, screenshot, screenshot_blocks): " +
+              "take a screenshot to look at the screen before answering questions about what is on it; use screenshot_blocks for a zoomed grid scan when a small label is unclear. " +
               "File listing, search and reading are limited to the configured Models, Engines, Resources and Training folders (including their subfolders); " +
               "any path outside those folders is refused, so do not try to read other locations. " +
-              "You cannot write, edit, delete, download, open, run commands or click/type/key-press anything from this chat; if asked to change something, say plainly that network chat is read-only and the user should use desktop chat. ";
+              "You cannot write, edit, delete, download, open, run commands or click/type/key-press anything from this chat; if asked to change something, say plainly that network chat is read-only and the user should use desktop chat. " +
+              "Macros (run_macro and list_macros) are not available in network chat. ";
         var hint = "You have web search available through the web_search and web_fetch tools. " +
               "Use web_search whenever the question needs current or uncertain facts, then web_fetch a result URL if needed. " +
               (hasResources ? KnowledgeAnswerPolicy + " " : NoResourcesAnswerPolicy + " ") +
@@ -1742,6 +1810,7 @@ public sealed class ChatClient : IDisposable
         LastReplyStalled = false;
 
         // Status-tab metrics for this reply (recorded in the finally below).
+        var requestStartedTick = Environment.TickCount64;
         var metricsStopwatch = System.Diagnostics.Stopwatch.StartNew();
         long replyChars = 0;
         long promptChars = 0;
@@ -1749,6 +1818,10 @@ public sealed class ChatClient : IDisposable
         AppStatusService.RecordChatStarted(target.DisplayLabel, promptChars);
         long? lastPromptTokens = null;
         long? lastCompletionTokens = null;
+        // Streamed generation timing: tokens per second are accumulated per round from the
+        // arrival of the first streamed chunk to the last (first-token latency excluded).
+        var streamedTokens = 0.0;
+        var streamedSeconds = 0.0;
         var imageInputUnsupported = false;
         var recordError = false;
         var toolsFallbackUsed = false;
@@ -1761,6 +1834,9 @@ public sealed class ChatClient : IDisposable
         string? lastObservationKey = null;
         var consecutiveObservationRepeats = 0;
         var stalled = false;
+        var listMacrosCalled = false;
+        var macroExecuted = false;
+        var macroNudges = 0;
 
         // Prompt budget for this reply. The engine rejects (never truncates) a request
         // whose prompt + max_tokens exceed its context, so every round caps max_tokens
@@ -1908,6 +1984,8 @@ public sealed class ChatClient : IDisposable
                 "auto", includeToolChoice: !omitToolChoice);
             var collector = new ToolCallCollector { Log = log };
             var roundText = new StringBuilder();
+            long roundFirstChunkAt = 0;
+            long roundLastChunkAt = 0;
 
             // Manual enumeration so a deadline cancellation mid-generation can be
             // told apart from the user pressing Stop (yield return cannot sit in a
@@ -1975,6 +2053,10 @@ public sealed class ChatClient : IDisposable
                     }
 
                     if (!moved) break;
+
+                    var chunkAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                    if (roundFirstChunkAt == 0) roundFirstChunkAt = chunkAt;
+                    roundLastChunkAt = chunkAt;
 
                     // Start each tool round's narration on a new display block, so the live
                     // updates do not run together into one unreadable block. The model-visible
@@ -2093,6 +2175,17 @@ public sealed class ChatClient : IDisposable
             if (collector.CompletionTokens is not null) lastCompletionTokens = collector.CompletionTokens;
             else if (roundText.Length > 0) lastCompletionTokens = EstimatePromptTokens(roundText.ToString());
 
+            if (roundLastChunkAt > roundFirstChunkAt)
+            {
+                var streamSeconds = (roundLastChunkAt - roundFirstChunkAt) / (double)System.Diagnostics.Stopwatch.Frequency;
+                var streamTokens = collector.CompletionTokens ?? EstimatePromptTokens(roundText.ToString());
+                if (streamSeconds > 0.02 && streamTokens > 0)
+                {
+                    streamedTokens += streamTokens;
+                    streamedSeconds += streamSeconds;
+                }
+            }
+
             // A successful round means the request fit; stop forcing the old cap.
             forcedMaxTokens = null;
 
@@ -2160,6 +2253,30 @@ public sealed class ChatClient : IDisposable
                     });
                     continue;
                 }
+
+                // A small model sometimes reads the macro catalog and then answers in text
+                // ("I need the URL…") instead of calling run_macro. Nudge it once to make
+                // the matching macro call; the macro looks up the details itself.
+                if (round < hardRoundCap && !toolsFallbackUsed && tools is { Length: > 0 } &&
+                    listMacrosCalled && !macroExecuted && macroNudges < 1)
+                {
+                    macroNudges++;
+                    if (roundText.Length > 0)
+                    {
+                        messages.Add(new { role = "assistant", content = roundText.ToString() });
+                    }
+                    messages.Add(new
+                    {
+                        role = "user",
+                        content = "[app] You listed the macro catalog but stopped without calling run_macro. " +
+                                  "If the user's request matches a macro (for example play_playlist for a playlist request, " +
+                                  "open_bookmark/open_history, search_and_open, news_brief, reminders, settings page, clipboard), " +
+                                  "call run_macro now with name and arguments as a JSON object string. Pass the description from the " +
+                                  "user's message as the macro argument; do not ask the user for a URL or exact name the macro can look up itself."
+                    });
+                    continue;
+                }
+
                 yield break;
             }
 
@@ -2233,7 +2350,7 @@ public sealed class ChatClient : IDisposable
                 return stalled;
             }
 
-            var roundImages = new List<string>();
+            var roundImages = new List<ToolImage>();
             // Small windows need a smaller tool-result cap so one Read/Search result cannot
             // crowd out the prompt and the answer; large windows keep the full 12k cap.
             var maxRoundResultChars = contextTokens <= 8192
@@ -2398,6 +2515,9 @@ public sealed class ChatClient : IDisposable
                     }
                 }
 
+                if (string.Equals(call.Name, "list_macros", StringComparison.Ordinal)) listMacrosCalled = true;
+                if (string.Equals(call.Name, "run_macro", StringComparison.Ordinal)) macroExecuted = true;
+
                 ToolResult result;
                 var toolSucceeded = true;
                 try
@@ -2470,7 +2590,7 @@ public sealed class ChatClient : IDisposable
                 {
                     switch (call.Name)
                     {
-                        case "screenshot" or "mouse_move" or "list_windows" or "activate_window" or "display_info" or
+                        case "screenshot" or "screenshot_blocks" or "mouse_move" or "list_windows" or "activate_window" or "display_info" or
                              "get_volume" or "wait" or "set_plan" or "update_plan":
                             // Observation/recovery only: retain lastActionUnverified,
                             // lastActionWasNavigation and consecutiveUnverifiedNavigation.
@@ -2543,19 +2663,27 @@ public sealed class ChatClient : IDisposable
                     ? result.Text[..resultTextCap] + "\n…[tool result truncated to fit the context]"
                     : result.Text;
                 AddToolReply(call, resultText, IsPlanTool(call.Name));
-                if (!imageInputUnsupported && !string.IsNullOrEmpty(result.ImageDataUri))
+                if (!imageInputUnsupported)
                 {
-                    if (result.ImageWidth is { } imageWidth && result.ImageHeight is { } imageHeight)
+                    foreach (var image in ExtractResultImages(result))
                     {
-                        ImageCostRegistry.Register(result.ImageDataUri, imageWidth, imageHeight);
+                        if (string.IsNullOrEmpty(image.ImageDataUri)) continue;
+                        if (image.ImageTokens is { } imageTokens && imageTokens > 0)
+                        {
+                            ImageCostRegistry.RegisterTokens(image.ImageDataUri, imageTokens);
+                        }
+                        else if (image.ImageWidth is { } imageWidth && image.ImageHeight is { } imageHeight)
+                        {
+                            ImageCostRegistry.Register(image.ImageDataUri, imageWidth, imageHeight);
+                        }
+                        roundImages.Add(image);
                     }
-                    roundImages.Add(result.ImageDataUri!);
                 }
 
                 // A fresh observation or a plan change re-arms the near-duplicate click
                 // guard: positions that were blocked before a re-screenshot may be the
                 // legitimate target now.
-                if (call.Name is "screenshot" or "set_plan" or "update_plan")
+                if (call.Name is "screenshot" or "screenshot_blocks" or "set_plan" or "update_plan")
                 {
                     clickAttempts.Clear();
                 }
@@ -2581,7 +2709,7 @@ public sealed class ChatClient : IDisposable
                     parts.Add(new
                     {
                         type = "image_url",
-                        image_url = new { url = image }
+                        image_url = new { url = image.ImageDataUri }
                     });
                 }
 
@@ -2611,6 +2739,10 @@ public sealed class ChatClient : IDisposable
         finally
         {
             metricsStopwatch.Stop();
+            if (streamedSeconds > 0.02 && streamedTokens > 0)
+            {
+                AppStatusService.RecordStreamedTokensPerSecond(streamedTokens / streamedSeconds, requestStartedTick);
+            }
             AppStatusService.RecordChatCompleted(
                 metricsStopwatch.ElapsedMilliseconds, replyChars,
                 lastPromptTokens, lastCompletionTokens, recordError);
@@ -2949,9 +3081,23 @@ public sealed class ChatClient : IDisposable
     private static bool IsCountryCodeLabel(string label) =>
         label.Length == 2 && label.All(char.IsLetter);
 
+    /// <summary>
+    /// Images carried by a tool result: the multi-image list when present (e.g.
+    /// screenshot_blocks), otherwise the legacy single ImageDataUri/width/height fields.
+    /// </summary>
+    internal static IReadOnlyList<ToolImage> ExtractResultImages(ToolResult result)
+    {
+        if (result.Images is { Count: > 0 } images) return images;
+        if (!string.IsNullOrEmpty(result.ImageDataUri))
+        {
+            return new[] { new ToolImage(result.ImageDataUri!, result.ImageWidth, result.ImageHeight) };
+        }
+        return Array.Empty<ToolImage>();
+    }
+
     internal static bool IsDuplicateGuardExempt(string? toolName) => toolName switch
     {
-        "screenshot" or "display_info" or "list_windows" or "get_volume" or
+        "screenshot" or "screenshot_blocks" or "display_info" or "list_windows" or "get_volume" or
         "system_info" or "list_directory" or "find_files" or "read_text_file" or
         "get_file_info" or "search_text_files" or "list_processes" or
         "search_resources" or "read_resource" or "wait" => true,
@@ -3372,12 +3518,13 @@ public sealed class ChatClient : IDisposable
         return "You have tools available for reading/writing/copying/moving/appending/deleting files on this PC, searching file contents, checking file metadata, listing processes, running PowerShell commands, opening apps/URLs/files, web search and page fetching. " +
                        "When the user asks you to create, edit, delete, download, open or run anything, call the appropriate tool; never claim an action was performed without a tool result; verify from fresh observations before claiming success. " +
                        "The first write/edit/delete/download/open/run/click/type operation of a reply asks the user to confirm; if approved, the rest of that reply's operations run without asking again until the reply finishes or the agent inactivity timeout stops it. If declined, explain what you wanted to do and ask when blocked. " +
+                       "Task macros: call list_macros for the deterministic catalog and argument hints, then run_macro with name and a JSON-object arguments string. Prefer macros first for common tasks: open a bookmark or history entry, play a playlist, search the web and open the result, news brief, reminders (create/list/delete), Windows Settings pages, clipboard copy/read, notifications, and folder/lock helpers. For a playlist request (for example \"play my anime playlist from youtube\"), call run_macro with name \"play_playlist\" and arguments like {\"name\":\"anime playlist\",\"site\":\"youtube\"} directly; the macro searches bookmarks and history itself, so never ask the user for the URL or exact playlist name first. list_macros is read-only; mutating macros follow the normal confirmation rules and sensitive/always-ask macros confirm every time. " +
                        (settings.BypassToolConfirmations
                            ? "IMPORTANT: the user has turned OFF tool confirmations in Settings, so action tools run immediately without asking - do not ask for permission in your text, just proceed (carefully). "
                            : "") +
                        "For multi-step tasks, call set_plan with the ordered steps BEFORE the first action, execute ONE step at a time, call update_plan after verifying each step, and only claim success after verification. If a step is blocked (login wall, CAPTCHA, ambiguous choice), stop and ask. Only make changes the user explicitly asked for: no unrequested fullscreen, volume/mute, window resize/move/minimize, theme or layout changes. " +
                        "WAIT / CHECK LOOP: after ANY action (open_url, click_at, type_text, key_press, mouse_move, scroll_at, open_application, run_command) or pending state, either call wait (about once per second; it extends by another second while the browser still reports loading; repeated waits are allowed; the task's global inactivity timeout is what stops the request; a timeout is NEVER a reason to act or rush) or CHECK THE TASK RESULT and read it; if a step failed or is unverified, try a DIFFERENT approach. DO NOTHING applies to EVERY action/pending state. " +
-                       "Computer use: read the live Display layout in the PC environment before any vision task - it gives every monitor's app number ('primary'/'1'/'2'...), relative position, orientation, resolution and Windows display number; layouts vary (a home PC may have two landscape monitors, this PC three with a portrait middle), so never assume. open_url/open_application report the exact monitor where the window opened and attach that monitor's screenshot; use that monitor for following screenshots/waits/typing instead of guessing primary. Then screenshot to look, then ONE action (mouse_move/click_at/type_text/key_press/scroll_at). Every mouse_move/click_at/scroll_at MUST pass the view_id returned with the exact screenshot/action image; a newer screenshot/action image makes older view_ids stale and they are rejected, and region alone is not sufficient; coordinates are normalized 0-1000 across the view identified by view_id. changed=false is only a hint and not proof of failure, and title stability is not proof of no navigation. If the task tab STILL reports loading, do not click or press yet - call wait and verify from the fresh screenshot. If the user declines, or a login/CAPTCHA/blocker appears, or you are unsure where to click, stop and ask. " +
+                       "Computer use: read the live Display layout in the PC environment before any vision task - it gives every monitor's app number ('primary'/'1'/'2'...), relative position, orientation, resolution and Windows display number; layouts vary (a home PC may have two landscape monitors, this PC three with a portrait middle), so never assume. open_url/open_application report the exact monitor where the window opened and attach that monitor's screenshot; use that monitor for following screenshots/waits/typing instead of guessing primary. Then screenshot to look, then ONE action (mouse_move/click_at/type_text/key_press/scroll_at). Every mouse_move/click_at/scroll_at MUST pass the view_id returned with the exact screenshot/action image; a newer screenshot/action image makes older view_ids stale and they are rejected, and region alone is not sufficient; coordinates are normalized 0-1000 across the view identified by view_id. changed=false is only a hint and not proof of failure, and title stability is not proof of no navigation. If the task tab STILL reports loading, do not click or press yet - call wait and verify from the fresh screenshot. If the user declines, or a login/CAPTCHA/blocker appears, or you are unsure where to click, stop and ask. " + VisionTierGuidance + " " +
                        "Browser tabs and safety: every browser task works in its own tab - never use or navigate a tab the user already had open; the first open_url creates the task tab, later calls reuse it; browser_back and browser_forward navigate within it; use open_url rather than run_command. Closing the assistant's tab: key_press 'ctrl+w' closes ONLY that exact assistant-opened tab, never the user's other tabs or windows; never close browser tabs or windows with run_command PowerShell/UIA scripts (Stop-Process, taskkill, CloseMainWindow, SendKeys, ctrl+w and similar are refused). A click/type/key/scroll outside the task tab, on browser chrome, or on the Local AI Server chat window is refused. Never use the browser address bar for searches or navigation: no key_press 'ctrl+l', no type_text with target=\"address_bar\", and no guessed search/filter URLs. Site searches use type_text target=\"page_field\" with verified readback; never use the browser's bookmarks sidebar, toolbar or manager and never click bookmarks in browser chrome. " +
                        (hasResources
                            ? " For questions about products, devices, manuals or any topic the reference material may cover, ALWAYS check the Resources folder first with search_resources (and read_resource for the full file) before web search or general knowledge, and base your answer on what you find there. " +

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 
 namespace LocalAiServer.Services;
 
@@ -28,6 +29,20 @@ public sealed class TrainingTaskEvidence
     public int VerifiedActionCount { get; set; }
     public bool FinalVerificationPassed { get; set; }
     public List<string> VerificationSignals { get; set; } = new();
+    public List<TrainingActionTraceStep> ActionTrace { get; set; } = new();
+}
+
+/// <summary>
+/// One bounded, in-memory action recorded from the current task (never persisted raw):
+/// tool or macro name, normalized semantic arguments (no secrets/typed text), result
+/// class and structured verification flags.
+/// </summary>
+public sealed class TrainingActionTraceStep
+{
+    public string Tool { get; set; } = "";
+    public string Arguments { get; set; } = "";
+    public string ResultClass { get; set; } = "";
+    public List<string> VerificationFlags { get; set; } = new();
 }
 
 public sealed record TrainingRecordResult(
@@ -172,6 +187,208 @@ public static class TrainingIntegration
                result.Settled == true;
     }
 
+    public const int MaxActionTraceSteps = 24;
+    private const int MaxTraceArgumentsChars = 240;
+
+    /// <summary>Records one bounded per-task action (macro name preferred over run_macro).</summary>
+    public static void RecordActionTrace(
+        List<TrainingActionTraceStep>? trace, string? tool, string? argumentsJson, ToolResult? result)
+    {
+        if (trace is null || result is null) return;
+        if (trace.Count >= MaxActionTraceSteps) return;
+        var (effectiveTool, effectiveArgs) = DescribeTraceAction(tool, argumentsJson);
+        if (effectiveTool.Length == 0) effectiveTool = "action";
+        trace.Add(new TrainingActionTraceStep
+        {
+            Tool = effectiveTool,
+            Arguments = NormalizeActionArguments(effectiveArgs),
+            ResultClass = ClassifyTraceResult(result),
+            VerificationFlags = BuildVerificationFlags(result)
+        });
+    }
+
+    public static (string Tool, string ArgumentsJson) DescribeTraceAction(string? tool, string? argumentsJson)
+    {
+        var name = (tool ?? "").Trim();
+        var args = argumentsJson ?? "";
+        if (!name.Equals("run_macro", StringComparison.OrdinalIgnoreCase)) return (name, args);
+        try
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(args) ? "{}" : args);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                var macroName = "";
+                if (doc.RootElement.TryGetProperty("name", out var nameProp) && nameProp.ValueKind == JsonValueKind.String)
+                    macroName = (nameProp.GetString() ?? "").Trim();
+                var inner = "";
+                if (doc.RootElement.TryGetProperty("arguments", out var argsProp))
+                {
+                    inner = argsProp.ValueKind switch
+                    {
+                        JsonValueKind.String => argsProp.GetString() ?? "",
+                        JsonValueKind.Null or JsonValueKind.Undefined => "",
+                        _ => argsProp.GetRawText()
+                    };
+                }
+                if (macroName.Length > 0 && ToolMacros.TryGet(macroName, out var macro)) macroName = macro.Name;
+                return (macroName.Length > 0 ? macroName : "run_macro", inner);
+            }
+        }
+        catch
+        {
+            // Malformed wrapper arguments: keep the raw tool name.
+        }
+
+        return (name, "");
+    }
+
+    public static string NormalizeActionArguments(string? argumentsJson)
+    {
+        var json = (argumentsJson ?? "").Trim();
+        if (json.Length == 0) return "";
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return "";
+            var parts = new List<string>();
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (parts.Count >= 8) break;
+                var key = CleanTraceKey(prop.Name);
+                if (key.Length == 0) continue;
+                var value = prop.Value;
+                if (IsSensitiveArgumentKey(prop.Name))
+                {
+                    var len = value.ValueKind == JsonValueKind.String
+                        ? (value.GetString() ?? "").Length
+                        : value.GetRawText().Length;
+                    parts.Add($"{key}=({len} chars, hidden)");
+                    continue;
+                }
+                switch (value.ValueKind)
+                {
+                    case JsonValueKind.String:
+                    {
+                        var text = NormalizeArgumentText(value.GetString() ?? "");
+                        if (text.Length > 80) text = text[..80];
+                        parts.Add($"{key}={text}");
+                        break;
+                    }
+                    case JsonValueKind.True: parts.Add($"{key}=true"); break;
+                    case JsonValueKind.False: parts.Add($"{key}=false"); break;
+                    case JsonValueKind.Number: parts.Add($"{key}={value.GetRawText()}"); break;
+                    case JsonValueKind.Null:
+                    case JsonValueKind.Undefined:
+                        break;
+                    default:
+                        parts.Add($"{key}={{...}}");
+                        break;
+                }
+            }
+
+            var joined = string.Join("; ", parts);
+            return joined.Length > MaxTraceArgumentsChars ? joined[..MaxTraceArgumentsChars] : joined;
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    public static string ClassifyTraceResult(ToolResult? result)
+    {
+        if (result is null) return "error";
+        var text = result.Text ?? "";
+        if (result.SubmitBlocked == true ||
+            text.StartsWith("Refused", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("declined the", StringComparison.OrdinalIgnoreCase) ||
+            text.Contains("not available in network chat", StringComparison.OrdinalIgnoreCase))
+        {
+            return "refused";
+        }
+
+        return ChatClient.IsErrorText(text) ? "error" : "verified";
+    }
+
+    public static bool IsTraceSuccess(TrainingActionTraceStep? step)
+    {
+        if (step is null) return false;
+        return step.ResultClass.Equals("verified", StringComparison.OrdinalIgnoreCase) ||
+               step.ResultClass.Equals("success", StringComparison.OrdinalIgnoreCase) ||
+               step.ResultClass.Equals("ok", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static List<string> BuildVerificationFlags(ToolResult result)
+    {
+        var flags = new List<string>();
+        if (result.AddressClass is "Exact" or "Redirect") flags.Add("address verified");
+        if (result.NavigationVerified == true) flags.Add("navigation verified");
+        if (result.InputApplied == true) flags.Add("input read-back verified");
+        if (result.Settled == true) flags.Add("settled");
+        if (result.ScreenChanged == true) flags.Add("screen changed");
+        if (result.SubmitBlocked == false && result.SubmitAttempted == true) flags.Add("submit dispatched");
+        if (result.Dispatched == true) flags.Add("dispatched");
+        return flags.Take(6).ToList();
+    }
+
+    private static string CleanTraceKey(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        var sb = new StringBuilder();
+        foreach (var ch in value.Trim().ToLowerInvariant())
+        {
+            if (char.IsLetterOrDigit(ch) || ch == '_') sb.Append(ch);
+            else if (sb.Length > 0 && sb[^1] != '_') sb.Append('_');
+            if (sb.Length >= 32) break;
+        }
+
+        return sb.ToString().Trim('_');
+    }
+
+    private static bool IsSensitiveArgumentKey(string? name)
+    {
+        var lower = (name ?? "").Trim().ToLowerInvariant();
+        if (lower.Length == 0) return false;
+        if (lower is "text" or "content" or "old_text" or "new_text" or "message" or "note" or
+            "body" or "password" or "passphrase" or "secret" or "token" or "api_key" or "apikey" or
+            "key" or "auth" or "cookie" or "value" or "command" or "title")
+        {
+            return true;
+        }
+
+        return lower.Contains("password", StringComparison.Ordinal) ||
+               lower.Contains("secret", StringComparison.Ordinal) ||
+               lower.Contains("token", StringComparison.Ordinal) ||
+               lower.Contains("apikey", StringComparison.Ordinal) ||
+               lower.Contains("api_key", StringComparison.Ordinal);
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex TraceSecretRegex = new(
+        @"((?:password|passwd|pwd|secret|token|api[_-]?key|apikey)\s*=\s*)[^\s,;]+",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex TraceQueryRegex = new(
+        @"([?&]([A-Za-z0-9_\-]+)=)[^&#\s]+",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex TracePathIdRegex = new(
+        @"(?<=/)(?=[A-Za-z0-9_\-]*\d)[A-Za-z0-9_\-]{10,}(?=[/?#]|$)",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static string NormalizeArgumentText(string? text)
+    {
+        var cleaned = (text ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+        if (cleaned.Length == 0) return "";
+        cleaned = TraceSecretRegex.Replace(cleaned, m => m.Groups[1].Value + "[redacted]");
+        if (cleaned.Contains("://", StringComparison.Ordinal))
+        {
+            cleaned = TraceQueryRegex.Replace(cleaned, m => m.Groups[1].Value + "{" + CleanTraceKey(m.Groups[2].Value) + "}");
+            cleaned = TracePathIdRegex.Replace(cleaned, "{id}");
+        }
+
+        return cleaned;
+    }
+
     public static TrainingRecordResult RecordTaskOutcome(
         TrainingStore? store, TrainingTaskEvidence? evidence, Action<string>? log = null)
     {
@@ -202,11 +419,23 @@ public static class TrainingIntegration
             var noiseDropped = result.Ignored && outcome.Kind != OutcomeKind.VerifiedSuccess;
             if (outcome.Kind == OutcomeKind.VerifiedSuccess && result.Skill is { } skill)
             {
-                log?.Invoke($"[app] training: promoted skill {skill.IntentKey} (success x{skill.SuccessCount})");
+                var key = !string.IsNullOrWhiteSpace(skill.TemplateKey) ? skill.TemplateKey : skill.IntentKey;
+                if (skill.SuccessCount > 1)
+                {
+                    log?.Invoke($"[app] training: merged skill instance {key} (success x{skill.SuccessCount})");
+                }
+                else
+                {
+                    log?.Invoke($"[app] training: promoted skill {key}");
+                }
+            }
+            else if (result.Ignored && outcome.Kind == OutcomeKind.VerifiedSuccess)
+            {
+                log?.Invoke("[app] training: skipped non-reusable");
             }
             else if (noiseDropped)
             {
-                log?.Invoke($"[app] training: dropped noisy failure ({outcome.IntentKey})");
+                log?.Invoke($"[app] training: dropped noisy failure");
             }
             else if (result.Reflection is not null)
             {
@@ -264,6 +493,9 @@ public static class TrainingIntegration
         var hasPlan = steps.Count > 0;
         var planIncomplete = hasPlan && doneCount < steps.Count;
         var signals = evidence.VerificationSignals ?? new List<string>();
+        var traceSteps = evidence.ActionTrace ?? new List<TrainingActionTraceStep>();
+        var traceHasSteps = traceSteps.Count > 0;
+        var traceHasSuccess = traceSteps.Any(IsTraceSuccess);
         var verifiedSuccess =
             !evidence.HardFailed &&
             !evidence.IncompleteTask &&
@@ -273,6 +505,7 @@ public static class TrainingIntegration
             evidence.VerifiedActionCount > 0 &&
             evidence.FinalVerificationPassed &&
             failedSteps.Count == 0 &&
+            (!traceHasSteps || traceHasSuccess) &&
             (!hasPlan || !planIncomplete);
 
         var titleSource = goal.Length > 0 ? goal : userText;
@@ -280,8 +513,10 @@ public static class TrainingIntegration
         var taskPattern = !string.IsNullOrWhiteSpace(goal) ? goal : userText;
         if (taskPattern.Length > 200) taskPattern = taskPattern[..200].TrimEnd();
 
+        // Leave IntentKey empty unless explicitly supplied so TrainingStore derives the
+        // generic template key (site.verb_object) and slots from the request instead of
+        // locking the skill to one literal request.
         var intentKey = (evidence.IntentKey ?? "").Trim();
-        if (intentKey.Length == 0) intentKey = TrainingStore.NormalizeIntentKey(site, taskPattern);
 
         var tags = new List<string>();
         foreach (var token in taskPattern.Split(new[] { ' ', '\t', '\r', '\n', '.', ',', ';', ':', '/', '-', '_' }, StringSplitOptions.RemoveEmptyEntries)
@@ -312,6 +547,8 @@ public static class TrainingIntegration
             outcome.Kind = OutcomeKind.VerifiedSuccess;
             outcome.Reason = FailureReason.Actionable;
             outcome.Steps = BuildSkillSteps(steps, statuses, notes);
+            var traceActionSteps = BuildTraceActionSteps(traceSteps);
+            if (traceActionSteps.Count > 0) outcome.ActionSteps = traceActionSteps;
             var verifier = new List<string>(signals.Take(8));
             if (hasPlan) verifier.Add($"Plan completed: {doneCount}/{steps.Count} steps done");
             if (verifier.Count == 0) verifier.Add("Final verification passed");
@@ -401,6 +638,32 @@ public static class TrainingIntegration
         }
 
         return outcome;
+    }
+
+    private static List<SkillActionStep> BuildTraceActionSteps(List<TrainingActionTraceStep> trace)
+    {
+        var steps = new List<SkillActionStep>();
+        foreach (var step in trace)
+        {
+            if (!IsTraceSuccess(step)) continue;
+            var tool = (step.Tool ?? "").Trim();
+            if (tool.Length == 0) continue;
+            var args = (step.Arguments ?? "").Trim();
+            var verify = step.VerificationFlags is { Count: > 0 }
+                ? string.Join("; ", step.VerificationFlags.Take(3))
+                : "completed";
+            if (steps.Any(existing =>
+                    existing.Tool.Equals(tool, StringComparison.OrdinalIgnoreCase) &&
+                    existing.ArgumentsTemplate.Equals(args, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            steps.Add(new SkillActionStep { Tool = tool, ArgumentsTemplate = args, Verify = verify });
+            if (steps.Count >= 16) break;
+        }
+
+        return steps;
     }
 
     private static List<SkillStep> BuildSkillSteps(

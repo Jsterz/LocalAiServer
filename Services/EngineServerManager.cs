@@ -850,6 +850,7 @@ public sealed class EngineServerManager : IDisposable
     {
         if (string.IsNullOrEmpty(line)) return;
         var normalized = AnsiRegex.Replace(line, string.Empty);
+        AppStatusService.RecordTokensFromLog(normalized);
         if (_startupContextError is null &&
             EngineLaunchTuning.TryParseContextFitError(normalized, out var fitError))
         {

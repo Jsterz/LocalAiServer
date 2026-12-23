@@ -907,7 +907,21 @@ internal readonly record struct BrowserViewRecord(
 {
     /// <summary>Parent view_id when this view is a chained zoom, else null.</summary>
     public string? ParentViewId { get; init; }
+
+    /// <summary>
+    /// Monitor bounds at capture time when this view is one block of a screenshot_blocks
+    /// group, else null. Group views revalidate geometry against these monitor bounds
+    /// (a block is a tiled sub-rectangle, not a crop round-trip).
+    /// </summary>
+    public Rectangle? MonitorBounds { get; init; }
 }
+
+/// <summary>One block view to register in a multi-view screenshot_blocks group.</summary>
+internal readonly record struct BrowserViewGroupEntry(
+    string? Region,
+    PcTools.ScreenshotCrop? Crop,
+    Rectangle Bounds,
+    Rectangle? MonitorBounds = null);
 
 /// <summary>
 /// Tracks the current screenshot/action view. Every screenshot/action image returns a
@@ -920,6 +934,7 @@ internal sealed class BrowserViewRegistry
 {
     private readonly object _gate = new();
     private BrowserViewRecord? _current;
+    private List<BrowserViewRecord>? _group;
     private int _nextView = 1;
 
     internal static string NormalizeRegion(string? region) =>
@@ -938,77 +953,178 @@ internal sealed class BrowserViewRegistry
                 ParentViewId = parentViewId
             };
             _current = record;
+            _group = null;
             return record;
         }
     }
 
     /// <summary>
-    /// Resolves the current view as the parent for a chained zoom: stale/unknown,
-    /// epoch/window/tab-mismatched or region-conflicting views are rejected.
+    /// Registers every block view of one screenshot_blocks scan as a simultaneous current
+    /// group. All block view_ids resolve until a single screenshot/action result registers
+    /// one new view (clearing the group), a new scan replaces the group, the registry is
+    /// cleared, or epoch/window/tab identity no longer matches.
+    /// </summary>
+    internal IReadOnlyList<BrowserViewRecord> RegisterGroup(
+        IReadOnlyList<BrowserViewGroupEntry> entries,
+        IntPtr windowHandle, int taskEpoch, string? tabIdentity)
+    {
+        lock (_gate)
+        {
+            var records = new List<BrowserViewRecord>(entries.Count);
+            foreach (var entry in entries)
+            {
+                var record = new BrowserViewRecord(
+                    "v" + _nextView++, NormalizeRegion(entry.Region), entry.Crop, entry.Bounds,
+                    windowHandle, taskEpoch, tabIdentity, _nextView - 1)
+                {
+                    MonitorBounds = entry.MonitorBounds
+                };
+                records.Add(record);
+            }
+            _current = null;
+            _group = records.Count > 0 ? records : null;
+            return records;
+        }
+    }
+
+    private bool TryFindActiveLocked(string id, out BrowserViewRecord record)
+    {
+        if (_group is { Count: > 0 } group)
+        {
+            foreach (var candidate in group)
+            {
+                if (string.Equals(candidate.ViewId, id, StringComparison.OrdinalIgnoreCase))
+                {
+                    record = candidate;
+                    return true;
+                }
+            }
+            record = default;
+            return false;
+        }
+        if (_current is { } current && string.Equals(current.ViewId, id, StringComparison.OrdinalIgnoreCase))
+        {
+            record = current;
+            return true;
+        }
+        record = default;
+        return false;
+    }
+
+    private bool ResolveLocked(
+        string? viewId, string? explicitRegion, PcTools.ScreenshotCrop? explicitCrop, bool checkExplicitCrop,
+        int currentTaskEpoch, IntPtr currentTaskHandle, string? currentTabIdentity, bool forZoom,
+        out BrowserViewRecord record, out string error)
+    {
+        record = default;
+        error = "";
+        var hasViews = _group is { Count: > 0 } || _current is not null;
+        if (!hasViews)
+        {
+            error = "Error: no screenshot/action view is available yet. Take a fresh screenshot and pass its view_id.";
+            return false;
+        }
+        if (string.IsNullOrWhiteSpace(viewId))
+        {
+            error = forZoom
+                ? "Error: a chained zoom requires the view_id returned with the screenshot/action image you are zooming from. Take a fresh screenshot and pass its view_id."
+                : "Error: this action requires the view_id returned with the screenshot/action image you are aiming from " +
+                  "(coordinates are ambiguous without it). Take a fresh screenshot and pass its view_id.";
+            return false;
+        }
+        var id = viewId.Trim();
+        if (!TryFindActiveLocked(id, out var current))
+        {
+            var recovery = forZoom
+                ? "take a fresh screenshot before zooming."
+                : "take a fresh screenshot (or use the latest action result's view) before clicking/scrolling.";
+            const string rejected = "An older crop/view is rejected instead of silently reusing the latest mutable crop; ";
+            if (_group is { Count: > 0 } activeGroup)
+            {
+                var ids = string.Join(", ", activeGroup.Select(v => $"\"{v.ViewId}\""));
+                error = $"Error: view_id \"{id}\" is stale or unknown (the current view_ids are {ids}). " + rejected + recovery;
+            }
+            else if (_current is { } latest)
+            {
+                error = $"Error: view_id \"{id}\" is stale or unknown (the current view_id is \"{latest.ViewId}\"). " + rejected + recovery;
+            }
+            else
+            {
+                error = "Error: no screenshot/action view is available yet. Take a fresh screenshot and pass its view_id.";
+            }
+            return false;
+        }
+        if (current.TaskEpoch != currentTaskEpoch)
+        {
+            error = forZoom
+                ? "Error: that view belongs to an earlier task; take a fresh screenshot before zooming."
+                : "Error: that view belongs to an earlier task; take a fresh screenshot before clicking/scrolling.";
+            return false;
+        }
+        if (current.WindowHandle != IntPtr.Zero && currentTaskHandle != IntPtr.Zero &&
+            current.WindowHandle != currentTaskHandle)
+        {
+            error = "Error: that view belongs to a different browser window/task tab; take a fresh screenshot of the intended page.";
+            return false;
+        }
+        if (!string.IsNullOrEmpty(current.TabIdentity) &&
+            !string.Equals(current.TabIdentity, currentTabIdentity ?? "", StringComparison.Ordinal))
+        {
+            error = forZoom
+                ? "Error: the selected task tab changed since that screenshot; take a fresh screenshot before zooming."
+                : "Error: the selected task tab changed since that screenshot; take a fresh screenshot before clicking/scrolling.";
+            return false;
+        }
+        if (!string.IsNullOrWhiteSpace(explicitRegion) &&
+            !string.Equals(NormalizeRegion(explicitRegion), current.Region, StringComparison.OrdinalIgnoreCase))
+        {
+            error = $"Error: region \"{explicitRegion}\" does not match view_id \"{current.ViewId}\" (the view is on {current.Region}); coordinates are ambiguous. Omit region or take a fresh screenshot.";
+            return false;
+        }
+        if (checkExplicitCrop && explicitCrop is { } crop &&
+            (current.Crop is not { } viewCrop || !CropEquals(crop, viewCrop)))
+        {
+            error = $"Error: crop_* values do not match view_id \"{current.ViewId}\"; coordinates are ambiguous. Omit crop_* (the view already carries its crop) or take a fresh screenshot.";
+            return false;
+        }
+        record = current;
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves a current (single or block-group) view as the parent for a chained zoom:
+    /// stale/unknown, epoch/window/tab-mismatched or region-conflicting views are rejected.
     /// </summary>
     internal bool TryResolveForZoom(
         string? viewId, string? explicitRegion,
         int currentTaskEpoch, IntPtr currentTaskHandle, string? currentTabIdentity,
         out BrowserViewRecord record, out string error)
     {
-        record = default;
-        error = "";
         lock (_gate)
         {
-            if (_current is not { } current)
-            {
-                error = "Error: no screenshot/action view is available yet. Take a fresh screenshot and pass its view_id.";
-                return false;
-            }
-            if (string.IsNullOrWhiteSpace(viewId))
-            {
-                error = "Error: a chained zoom requires the view_id returned with the screenshot/action image you are zooming from. Take a fresh screenshot and pass its view_id.";
-                return false;
-            }
-            var id = viewId.Trim();
-            if (!string.Equals(current.ViewId, id, StringComparison.OrdinalIgnoreCase))
-            {
-                error = $"Error: view_id \"{id}\" is stale or unknown (the current view_id is \"{current.ViewId}\"). " +
-                        "An older crop/view is rejected instead of silently reusing the latest mutable crop; " +
-                        "take a fresh screenshot before zooming.";
-                return false;
-            }
-            if (current.TaskEpoch != currentTaskEpoch)
-            {
-                error = "Error: that view belongs to an earlier task; take a fresh screenshot before zooming.";
-                return false;
-            }
-            if (current.WindowHandle != IntPtr.Zero && currentTaskHandle != IntPtr.Zero &&
-                current.WindowHandle != currentTaskHandle)
-            {
-                error = "Error: that view belongs to a different browser window/task tab; take a fresh screenshot of the intended page.";
-                return false;
-            }
-            if (!string.IsNullOrEmpty(current.TabIdentity) &&
-                !string.Equals(current.TabIdentity, currentTabIdentity ?? "", StringComparison.Ordinal))
-            {
-                error = "Error: the selected task tab changed since that screenshot; take a fresh screenshot before zooming.";
-                return false;
-            }
-            if (!string.IsNullOrWhiteSpace(explicitRegion) &&
-                !string.Equals(NormalizeRegion(explicitRegion), current.Region, StringComparison.OrdinalIgnoreCase))
-            {
-                error = $"Error: region \"{explicitRegion}\" does not match view_id \"{current.ViewId}\" (the view is on {current.Region}); coordinates are ambiguous. Omit region or take a fresh screenshot.";
-                return false;
-            }
-            record = current;
-            return true;
+            return ResolveLocked(viewId, explicitRegion, null, checkExplicitCrop: false,
+                currentTaskEpoch, currentTaskHandle, currentTabIdentity, forZoom: true,
+                out record, out error);
         }
     }
 
     internal void Clear()
     {
-        lock (_gate) _current = null;
+        lock (_gate)
+        {
+            _current = null;
+            _group = null;
+        }
     }
 
     internal BrowserViewRecord? Current
     {
         get { lock (_gate) return _current; }
+    }
+
+    internal IReadOnlyList<BrowserViewRecord>? CurrentGroup
+    {
+        get { lock (_gate) return _group; }
     }
 
     private static bool CropEquals(PcTools.ScreenshotCrop left, PcTools.ScreenshotCrop right) =>
@@ -1020,59 +1136,11 @@ internal sealed class BrowserViewRegistry
         int currentTaskEpoch, IntPtr currentTaskHandle, string? currentTabIdentity,
         out BrowserViewRecord record, out string error)
     {
-        record = default;
-        error = "";
         lock (_gate)
         {
-            if (_current is not { } current)
-            {
-                error = "Error: no screenshot/action view is available yet. Take a fresh screenshot and pass its view_id.";
-                return false;
-            }
-            if (string.IsNullOrWhiteSpace(viewId))
-            {
-                error = "Error: this action requires the view_id returned with the screenshot/action image you are aiming from " +
-                        "(coordinates are ambiguous without it). Take a fresh screenshot and pass its view_id.";
-                return false;
-            }
-            var id = viewId.Trim();
-            if (!string.Equals(current.ViewId, id, StringComparison.OrdinalIgnoreCase))
-            {
-                error = $"Error: view_id \"{id}\" is stale or unknown (the current view_id is \"{current.ViewId}\"). " +
-                        "An older crop/view is rejected instead of silently reusing the latest mutable crop; " +
-                        "take a fresh screenshot (or use the latest action result's view) before clicking/scrolling.";
-                return false;
-            }
-            if (current.TaskEpoch != currentTaskEpoch)
-            {
-                error = "Error: that view belongs to an earlier task; take a fresh screenshot before clicking/scrolling.";
-                return false;
-            }
-            if (current.WindowHandle != IntPtr.Zero && currentTaskHandle != IntPtr.Zero &&
-                current.WindowHandle != currentTaskHandle)
-            {
-                error = "Error: that view belongs to a different browser window/task tab; take a fresh screenshot of the intended page.";
-                return false;
-            }
-            if (!string.IsNullOrEmpty(current.TabIdentity) &&
-                !string.Equals(current.TabIdentity, currentTabIdentity ?? "", StringComparison.Ordinal))
-            {
-                error = "Error: the selected task tab changed since that screenshot; take a fresh screenshot before clicking/scrolling.";
-                return false;
-            }
-            if (!string.IsNullOrWhiteSpace(explicitRegion) &&
-                !string.Equals(NormalizeRegion(explicitRegion), current.Region, StringComparison.OrdinalIgnoreCase))
-            {
-                error = $"Error: region \"{explicitRegion}\" does not match view_id \"{current.ViewId}\" (the view is on {current.Region}); coordinates are ambiguous. Omit region or take a fresh screenshot.";
-                return false;
-            }
-            if (explicitCrop is { } crop && (current.Crop is not { } viewCrop || !CropEquals(crop, viewCrop)))
-            {
-                error = $"Error: crop_* values do not match view_id \"{current.ViewId}\"; coordinates are ambiguous. Omit crop_* (the view already carries its crop) or take a fresh screenshot.";
-                return false;
-            }
-            record = current;
-            return true;
+            return ResolveLocked(viewId, explicitRegion, explicitCrop, checkExplicitCrop: true,
+                currentTaskEpoch, currentTaskHandle, currentTabIdentity, forZoom: false,
+                out record, out error);
         }
     }
 

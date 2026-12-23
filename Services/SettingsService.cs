@@ -30,6 +30,9 @@ public sealed class SettingsService
     /// <summary>Default training folder name, next to the exe (skills/ and reflections/ live under it).</summary>
     public const string DefaultTrainingFolderName = "Training";
 
+    /// <summary>Default log export folder name, next to the exe.</summary>
+    public const string DefaultLogFolderName = "Log";
+
     /// <summary>
     /// Resolves a stored/UI folder value against the runtime directory (the exe
     /// folder): relative values like "Models" or "Resources" become absolute
@@ -148,6 +151,12 @@ public sealed class SettingsService
             changed = true;
         }
 
+        if (string.IsNullOrWhiteSpace(settings.LogFolder))
+        {
+            settings.LogFolder = DefaultLogFolderName;
+            changed = true;
+        }
+
         // Folder settings are stored relative to the runtime directory by default
         // ("Models", "Engines", "Resources") and resolved to absolute here so the whole app
         // works with real paths; Save() writes the relative form back. An absolute
@@ -174,6 +183,13 @@ public sealed class SettingsService
         }
 
         changed |= NormalizeTrainingFolder(settings);
+
+        var logFolderStored = settings.LogFolder.Trim();
+        settings.LogFolder = ResolveFolderForLoad(settings.LogFolder, DefaultLogFolderName);
+        if (!string.Equals(ToStoredPath(settings.LogFolder), logFolderStored, StringComparison.OrdinalIgnoreCase))
+        {
+            changed = true;
+        }
         // The old self-signed HTTPS checkbox is gone: network chat is always HTTPS
         // (local CA) and LAN-accessible, so migrate older saved settings that turned
         // either option off.
@@ -393,6 +409,10 @@ public sealed class SettingsService
         settings.TrainingFolder = EnsureTrainingFolder(settings.TrainingFolder);
         CurrentTrainingFolder = settings.TrainingFolder;
 
+        // The Log folder is where exports point by default; create it when missing so a
+        // Save dialog can always open there (best effort, never blocks startup).
+        settings.LogFolder = EnsureLogFolder(settings.LogFolder);
+
         PcTools.ApplyVisionSettings(settings.VisionMode, settings.VisionOverviewMaxSide);
         Settings = settings;
 
@@ -414,6 +434,7 @@ public sealed class SettingsService
         var enginesFolder = Settings.EnginesFolder;
         var resourcesFolder = Settings.ResourcesFolder;
         var trainingFolder = Settings.TrainingFolder;
+        var logFolder = Settings.LogFolder;
         try
         {
             Directory.CreateDirectory(SettingsDirectory);
@@ -421,6 +442,7 @@ public sealed class SettingsService
             Settings.EnginesFolder = ToStoredPath(enginesFolder);
             Settings.ResourcesFolder = ToStoredPath(resourcesFolder);
             Settings.TrainingFolder = ToStoredPath(trainingFolder);
+            Settings.LogFolder = ToStoredPath(logFolder);
             var json = JsonSerializer.Serialize(Settings, JsonOptions);
             var temp = SettingsFile + ".tmp";
             File.WriteAllText(temp, json);
@@ -436,7 +458,20 @@ public sealed class SettingsService
             Settings.EnginesFolder = enginesFolder;
             Settings.ResourcesFolder = resourcesFolder;
             Settings.TrainingFolder = trainingFolder;
+            Settings.LogFolder = logFolder;
         }
+    }
+
+    /// <summary>
+    /// Resolves the Log folder against the runtime directory (empty/malformed values fall
+    /// back to the default Log folder) and creates it when missing. Returns the absolute path.
+    /// </summary>
+    public static string EnsureLogFolder(string? folder)
+    {
+        var resolved = ResolveFolderForLoad(folder, DefaultLogFolderName);
+        try { Directory.CreateDirectory(resolved); }
+        catch { /* best effort: export dialogs still open on the desktop fallback */ }
+        return resolved;
     }
 
     /// <summary>Previous stock quick-chat defaults that migrate to the current default.</summary>

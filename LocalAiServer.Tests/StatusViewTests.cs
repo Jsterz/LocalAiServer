@@ -235,6 +235,73 @@ public sealed class StatusViewTests
         Assert.DoesNotContain("LoadPercent", render);
     }
 
+    [Fact]
+    public void LogCaps_MatchBetweenMainWindowAndStatusView_AndStayBounded()
+    {
+        var main = File.ReadAllText(Path.Combine(FindRepoRoot(), "MainWindow.xaml.cs"));
+        var status = File.ReadAllText(Path.Combine(FindRepoRoot(), "StatusView.xaml.cs"));
+
+        var mainMax = int.Parse(ConstOf(main, "MaxLogLength"), System.Globalization.CultureInfo.InvariantCulture);
+        var statusMax = int.Parse(ConstOf(status, "MaxLogLength"), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Equal(mainMax, statusMax);
+        Assert.InRange(mainMax, 64_000, 128_000);
+
+        var pending = int.Parse(ConstOf(main, "MaxPendingLogChars"), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.InRange(pending, 32_000, 64_000);
+
+        var line = int.Parse(ConstOf(main, "MaxLogLineChars"), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.InRange(line, 512, 1_024);
+
+        Assert.DoesNotContain("200_000", main);
+        Assert.DoesNotContain("200_000", status);
+        Assert.Contains("BuildSystemLogExportText() => BuildDiagnostics() + Environment.NewLine + LogBox.Text;", status);
+        Assert.Contains("MaxLogTrimKeepChars", main);
+        Assert.Contains("MaxLogTrimKeepChars", status);
+    }
+
+    [Fact]
+    public void MainWindow_LogUsesSingleCondenser_AndFlushesOnExportAndFinalDrain()
+    {
+        var main = File.ReadAllText(Path.Combine(FindRepoRoot(), "MainWindow.xaml.cs"));
+
+        Assert.Equal(1, CountOccurrences(main, "LogCondenser _logCondenser ="));
+        Assert.Equal(1, CountOccurrences(main, "_logCondenser.Process("));
+        Assert.Contains("private readonly LogCondenser _logCondenser = new();", main);
+
+        var append = SectionBetween(main, "private void AppendLog(string line)", "private void FlushLogSummary()");
+        Assert.Contains("_logCondenser.Process(line)", append);
+        Assert.True(append.IndexOf("_logCondenser.Process(line)", StringComparison.Ordinal) <
+                    append.IndexOf("QueueLogLine(condensed)", StringComparison.Ordinal));
+
+        var serverLog = SectionBetween(main, "private void OnServerLog(string line)", "private async Task RetryAfterContextErrorAsync()");
+        Assert.True(serverLog.IndexOf("EngineLaunchTuning.TryParseContextFitError", StringComparison.Ordinal) <
+                    serverLog.IndexOf("AppendLog(line)", StringComparison.Ordinal));
+
+        var export = SectionBetween(main, "private void ExportLog_Click", "private void CollapseLog_Click");
+        Assert.Contains("FlushLogCondenser();", export);
+        Assert.True(export.IndexOf("FlushLogCondenser();", StringComparison.Ordinal) <
+                    export.IndexOf("FlushPendingLog();", StringComparison.Ordinal));
+        Assert.Contains("File.WriteAllText(dialog.FileName, _logText);", export);
+
+        Assert.Contains("FlushLogCondenser();\n            FlushPendingLog();", main.Replace("\r\n", "\n"));
+    }
+
+    private static string ConstOf(string code, string name)
+    {
+        var match = System.Text.RegularExpressions.Regex.Match(code, $@"\b{name}\s*=\s*([0-9_]+)\s*;");
+        Assert.True(match.Success, $"{name} constant not found.");
+        return match.Groups[1].Value.Replace("_", "");
+    }
+
+    private static string SectionBetween(string text, string start, string end)
+    {
+        var i = text.IndexOf(start, StringComparison.Ordinal);
+        Assert.True(i >= 0, $"Missing section start: {start}");
+        var j = text.IndexOf(end, i, StringComparison.Ordinal);
+        Assert.True(j > i, $"Missing section end: {end}");
+        return text[i..j];
+    }
+
     private static int CountOccurrences(string text, string value)
     {
         var count = 0;

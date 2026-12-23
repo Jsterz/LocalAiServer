@@ -14,7 +14,6 @@ using System.Windows.Shapes;
 using System.Windows.Threading;
 using LocalAiServer.Models;
 using LocalAiServer.Services;
-using Microsoft.Win32;
 
 namespace LocalAiServer;
 
@@ -27,7 +26,8 @@ namespace LocalAiServer;
 /// </summary>
 public partial class StatusView : UserControl
 {
-    private const int MaxLogLength = 200_000;
+    private const int MaxLogLength = 128_000;
+    private const int MaxLogTrimKeepChars = 64_000;
     private const double MinLogHeight = 200;
 
     private static readonly Process CurrentProcess = Process.GetCurrentProcess();
@@ -159,31 +159,37 @@ public partial class StatusView : UserControl
 
     private void ExpandLog_Click(object sender, RoutedEventArgs e) => ExpandRequested?.Invoke();
 
-    private void CopyLog_Click(object sender, RoutedEventArgs e)
+    /// <summary>Full system log export text (diagnostics header + the canonical condensed server log).</summary>
+    public string BuildSystemLogExportText() => BuildDiagnostics() + Environment.NewLine + LogBox.Text;
+
+    /// <summary>Log buffer fullness 0-100% (rounded) for the SERVER LOG header label.</summary>
+    internal static int ComputeLogFillPercent(int chars, int maxChars)
     {
-        try { Clipboard.SetText(LogBox.Text); } catch { /* clipboard busy: ignore */ }
+        if (maxChars <= 0 || chars <= 0) return 0;
+        if (chars >= maxChars) return 100;
+        return (int)Math.Clamp(Math.Round(chars * 100.0 / maxChars), 0, 100);
     }
 
-    private void ExportLog_Click(object sender, RoutedEventArgs e)
-    {
-        var dialog = new SaveFileDialog
-        {
-            Title = "Export server log",
-            Filter = "Log files|*.log|Text files|*.txt|All files|*.*",
-            FileName = AppInfo.SystemLogExportFileName,
-            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
-        };
-        var owner = Window.GetWindow(this);
-        if (dialog.ShowDialog(owner) != true) return;
+    /// <summary>Fullness at which the log label turns red (normally muted gray).</summary>
+    internal const int LogFullWarningPercent = 80;
 
-        try
-        {
-            File.WriteAllText(dialog.FileName, BuildDiagnostics() + Environment.NewLine + LogBox.Text);
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(owner, ex.Message, "Export failed", MessageBoxButton.OK, MessageBoxImage.Warning);
-        }
+    internal static bool IsLogNearlyFull(int percent) => percent >= LogFullWarningPercent;
+
+    private static readonly Brush LogFullBrush = CreateLogFullBrush();
+
+    private static Brush CreateLogFullBrush()
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
+        brush.Freeze();
+        return brush;
+    }
+
+    private void UpdateLogUsage()
+    {
+        if (LogUsageText is null) return;
+        var percent = ComputeLogFillPercent(_logChars, MaxLogLength);
+        LogUsageText.Text = $"Log {percent}% full";
+        LogUsageText.Foreground = IsLogNearlyFull(percent) ? LogFullBrush : ResBrush("MutedBrush", "#9E9E9E");
     }
 
     /// <summary>Seeds the log box with the main window's current server log.</summary>
@@ -191,6 +197,7 @@ public partial class StatusView : UserControl
     {
         LogBox.Text = text ?? "";
         _logChars = LogBox.Text.Length;
+        UpdateLogUsage();
         LogBox.ScrollToEnd();
     }
 
@@ -204,11 +211,12 @@ public partial class StatusView : UserControl
         if (_logChars > MaxLogLength)
         {
             var current = LogBox.Text;
-            var start = Math.Max(0, current.Length - 100_000);
+            var start = Math.Max(0, current.Length - MaxLogTrimKeepChars);
             if (start < current.Length && char.IsLowSurrogate(current[start])) start++;
             LogBox.Text = current[start..];
             _logChars = LogBox.Text.Length;
         }
+        UpdateLogUsage();
         LogBox.ScrollToEnd();
     }
 
@@ -728,6 +736,9 @@ public partial class StatusView : UserControl
             diagRight.AppendLine($"Context budget: {FormatContextBudget(settings)}");
         }
 
+        AddPair(EngineRightPanel, "▚", "Token", DescribeTokensPerSecond(AppStatusService.LastTokensPerSecond));
+        diagRight.AppendLine($"Token (last known): {DescribeTokensPerSecond(AppStatusService.LastTokensPerSecond)}");
+
         if (AppStatusService.LastChatAt is { } at)
         {
             diagRight.AppendLine($"Last chat request: {at:HH:mm:ss} to {AppStatusService.LastChatTarget}" +
@@ -735,6 +746,11 @@ public partial class StatusView : UserControl
         }
         _engineText = diagLeft + "\n" + diagRight;
     }
+
+    internal static string DescribeTokensPerSecond(double? tokensPerSecond) =>
+        tokensPerSecond is { } rate && rate > 0 && !double.IsNaN(rate) && !double.IsInfinity(rate)
+            ? $"{rate:0.0} tok/s"
+            : "not measured yet";
 
     private static string FormatContextBudget(AppSettings settings) =>
         $"{settings.ContextSize:N0} tokens (Temp {settings.Temperature:0.#}, Max {(settings.MaxTokens < 0 ? "auto" : settings.MaxTokens.ToString("N0"))})";

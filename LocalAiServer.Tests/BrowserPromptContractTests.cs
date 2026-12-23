@@ -251,6 +251,26 @@ public sealed class BrowserPromptContractTests
     }
 
     [Fact]
+    public void MacroGuidance_IsAdvertised_WithListMacrosAndRunMacro()
+    {
+        var hint = Hint();
+        var tools = Tools();
+
+        Assert.Contains("\"name\":\"run_macro\"", tools);
+        Assert.Contains("\"name\":\"list_macros\"", tools);
+        Assert.Contains("list_macros", hint);
+        Assert.Contains("run_macro", hint);
+        Assert.Contains("open a bookmark or history entry", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("play a playlist", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("news brief", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("reminders", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Settings pages", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("play_playlist", hint);
+        Assert.Contains("never ask the user for the URL", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("list_history", hint);
+    }
+
+    [Fact]
     public void RemovedRecipeStrings_AreAbsentFromPromptAndToolContracts()
     {
         var hint = Hint();
@@ -278,5 +298,25 @@ public sealed class BrowserPromptContractTests
             Assert.DoesNotContain(phrase, hint, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain(phrase, tools, StringComparison.OrdinalIgnoreCase);
         }
+    }
+
+    [Fact]
+    public void VisionTiers_AreAdvertised_WithOverviewCropAndBlockScanGuidance()
+    {
+        var hint = Hint();
+        var tools = Tools();
+
+        Assert.Contains("overview screenshot first", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("screenshot with crop_*", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("chained view_id", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("screenshot_blocks", hint);
+        Assert.Contains("own view_id", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("never request more blocks than needed", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("blocks may be slower", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("bounded in pixels/tokens", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("\"name\":\"screenshot_blocks\"", tools);
+        Assert.Contains("overview screenshot first", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("\"name\":\"screenshot\"", tools);
+        Assert.Contains("crop_*", tools);
     }
 }

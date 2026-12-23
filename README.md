@@ -37,9 +37,17 @@ next to it.
 
 ## Everyday use
 
-- **Chat** — Enter sends, Shift+Enter adds a line, Esc stops a reply. **Export**
-  saves the transcript (default `LocalAiServer-chat.txt` on the Desktop);
-  **Clear** resets the conversation.
+- **Chat** — Enter sends, Shift+Enter adds a line, Esc stops a reply.
+  **Clear** resets the conversation. Links in replies open on click (images
+  expand in the viewer; file links download); the header shows how full the
+  chat log is.
+- **Slash commands** — type `/help` in desktop chat, quick chat or network
+  chat for the local command list (never sent to the model). All chats:
+  `/export` (auto-writes the chat transcript to the `Log` folder; network chat
+  downloads it in the browser), `/clear` (`/new`) and `/status`. Desktop and
+  quick chat also add `/export log` (server log) / `/export all`, `/macros`
+  (built-in task macro list) and `/macro <name> [json]` (run a macro directly;
+  normal confirmations apply).
 - **Attachments** — drag image or text files onto the chat (text is added to the
   draft), or paste an image with Ctrl+V. Click to expand; right-click to copy.
 - **Quick Chat** — <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>&#96;</kbd> (or
@@ -58,12 +66,20 @@ next to it.
   right-click has **Open LocalAiServer**, **Quick chat**, **Start server** /
   **Stop server** and **Exit**.
 - **Logs and Status** — ☰ menu → **Status** shows four live cards with the
-  server log beneath them (**Expand** with Esc to close, **Copy**, **Export**
-  defaulting to `LocalAiServer-system.log` on the Desktop) plus **Copy
-  Diagnostics** and **Pop out** (with **Always on top**).
-- **Agent toolset** — the model can call 47 tools for planning, files/content
-  search, PowerShell, apps/URLs, browser control, windows, screen, audio/media,
-  web search, Resources and Training memory; see
+  server log beneath them (**Expand** with Esc to close, a gray
+  `Log N% full` meter that turns red only as the buffer nears full) plus
+  **Copy Diagnostics** and **Pop out** (with **Always on top**). Save logs
+  automatically to the `Log` folder with `/export` (chat) and `/export log`
+  (server log) in chat — no Export buttons needed. The **Engine / Remote API**
+  card also shows the last known **Token** speed. The chat header shows the
+  same `Log N% full` meter for the chat log.
+- **Agent guide & toolset** — the model can call 50 tools plus built-in task
+  macros (bookmarks/history, playlists, news brief, reminders, clipboard,
+  settings pages) for planning, files/content search, PowerShell, apps/URLs,
+  browser control, 3-tier screen vision, windows, audio/media, web search,
+  Resources and Training memory. See the complete guide
+  [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) (permissions, tool/macro catalogs,
+  vision tiers, guardrails, training) and the developer map
   [docs/AGENT_TOOLSET.md](docs/AGENT_TOOLSET.md).
 - **Resources** — put reference documents in `Resources`; the model checks them
   first when answering.
@@ -112,10 +128,11 @@ next to it.
   from the engine port (`8080` Basalt/llama.cpp), allow the port through Windows
   Firewall, and trust the local CA on that device from
   `https://<LAN-IP>:<port>/ca.cer`.
-- **Files** — `LocalAiServer.json`, `Models`, `Engines`, `Resources`, and
-  `Training` (with `Skills` and `Reflections` subfolders; deleting it resets
-  learned experience) live next to `LocalAiServer.exe`, along with
-  `startup-error.log` (startup-crash details).
+- **Files** — `LocalAiServer.json`, `Models`, `Engines`, `Resources`, `Training`
+  (with `Skills` and `Reflections` subfolders; deleting it resets learned
+  experience), and `Log` (default export folder for server and chat logs;
+  selectable in Settings → Directory) live next to `LocalAiServer.exe`, along
+  with `startup-error.log` (startup-crash details).
 - **Build (developers)** — requires the .NET 10 SDK. A Release build produces
   one compressed, self-contained single-file Windows x64 app at
   `bin\Release\LocalAiServer.exe` (intermediates in `bin\Release\_build`).

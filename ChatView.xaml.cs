@@ -16,7 +16,6 @@ using System.Windows.Threading;
 using System.Threading.Tasks;
 using LocalAiServer.Models;
 using LocalAiServer.Services;
-using Microsoft.Win32;
 
 namespace LocalAiServer;
 
@@ -160,6 +159,7 @@ public partial class ChatView : UserControl
                 UpdateHintTexts();
                 UpdateServerRunningUi();
                 UpdateEmptyHint();
+                UpdateChatLogUsage();
             }
             else
             {
@@ -187,6 +187,7 @@ public partial class ChatView : UserControl
                 break;
             case nameof(ChatController.IsStreaming):
                 UpdateStreamingUi();
+                UpdateChatLogUsage();
                 break;
             case nameof(ChatController.HasAgentDeadline):
                 UpdateAgentDeadlineUi();
@@ -214,6 +215,7 @@ public partial class ChatView : UserControl
             case "":
                 SyncDraftFromController();
                 UpdateStreamingUi();
+                UpdateChatLogUsage();
                 ChatSubtitle.Text = _controller.Subtitle;
                 break;
         }
@@ -239,7 +241,30 @@ public partial class ChatView : UserControl
         }));
     }
 
-    private void Messages_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e) => UpdateEmptyHint();
+    private void Messages_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        UpdateEmptyHint();
+        UpdateChatLogUsage();
+    }
+
+    private static readonly Brush LogFullBrush = CreateLogFullBrush();
+
+    private static Brush CreateLogFullBrush()
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(0xE5, 0x48, 0x4D));
+        brush.Freeze();
+        return brush;
+    }
+
+    private void UpdateChatLogUsage()
+    {
+        if (ChatLogUsageText is null) return;
+        var percent = _controller?.ChatLogFillPercent ?? 0;
+        ChatLogUsageText.Text = $"Log {percent}% full";
+        var muted = TryFindResource("MutedBrush") as Brush
+                    ?? new SolidColorBrush(Color.FromRgb(0x9E, 0x9E, 0x9E));
+        ChatLogUsageText.Foreground = ChatController.IsChatLogNearlyFull(percent) ? LogFullBrush : muted;
+    }
 
     /// <summary>
     /// Both chat windows are only enabled while chat is available: remote mode is
@@ -276,8 +301,7 @@ public partial class ChatView : UserControl
         UpdateMediaButtons();
         UpdateSendEnabled();
 
-        // With no engine installed there is nothing to export or clear usefully.
-        ExportChatBtn.IsEnabled = !_noEngineInstalled;
+        // With no engine installed there is nothing to clear usefully.
         ClearChatBtn.IsEnabled = !_noEngineInstalled;
     }
 
@@ -450,40 +474,6 @@ public partial class ChatView : UserControl
     }
 
     private void ClearChat_Click(object sender, RoutedEventArgs e) => _controller?.Clear();
-
-    private void ExportChat_Click(object sender, RoutedEventArgs e)
-    {
-        if (_controller is null) return;
-
-        var owner = Window.GetWindow(this);
-        var dialog = new SaveFileDialog
-        {
-            Title = "Export conversation",
-            Filter = "Text files|*.txt|All files|*.*",
-            FileName = AppInfo.ChatExportFileName,
-            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.Desktop)
-        };
-
-        // Keep the quick-chat popup from hiding itself when this modal takes focus.
-        (owner as QuickChatWindow)?.BeginModal();
-        try
-        {
-            if (dialog.ShowDialog(owner) != true) return;
-
-            try
-            {
-                File.WriteAllText(dialog.FileName, _controller.BuildExportText());
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(owner, ex.Message, "Export failed", MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
-        }
-        finally
-        {
-            (owner as QuickChatWindow)?.EndModal();
-        }
-    }
 
     private void InputBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {

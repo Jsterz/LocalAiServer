@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace LocalAiServer.Services;
 
@@ -41,6 +43,82 @@ public static class AppStatusService
     public static long? LastCompletionTokens { get; private set; }
     public static long TotalPromptTokens { get; private set; }
     public static long TotalCompletionTokens { get; private set; }
+
+    // Last known generation speed (tokens per second), measured from the engine log
+    // (llama.cpp timings) or from streamed chat replies. Kept across requests/idle.
+    private static double? _lastTokensPerSecond;
+    private static long _lastEngineRateTick;
+
+    public static double? LastTokensPerSecond
+    {
+        get { lock (Gate) return _lastTokensPerSecond; }
+    }
+
+    private static bool IsValidRate(double tokensPerSecond) =>
+        !double.IsNaN(tokensPerSecond) && !double.IsInfinity(tokensPerSecond) &&
+        tokensPerSecond > 0 && tokensPerSecond <= 100_000;
+
+    /// <summary>Records a measured generation speed; values out of a sane range are ignored.</summary>
+    public static void RecordTokensPerSecond(double tokensPerSecond)
+    {
+        if (!IsValidRate(tokensPerSecond)) return;
+        lock (Gate) _lastTokensPerSecond = tokensPerSecond;
+    }
+
+    /// <summary>
+    /// Records a client-measured streaming rate, but never overwrites an engine-reported
+    /// timing received during the same request (the engine's eval timing is authoritative).
+    /// </summary>
+    public static void RecordStreamedTokensPerSecond(double tokensPerSecond, long requestStartedTick)
+    {
+        if (!IsValidRate(tokensPerSecond)) return;
+        lock (Gate)
+        {
+            if (_lastEngineRateTick >= requestStartedTick) return;
+            _lastTokensPerSecond = tokensPerSecond;
+        }
+    }
+
+    private static readonly Regex LiveRateRegex = new(
+        @"\btg\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*t/s", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    // Generation eval only: the "prompt eval time" line is prompt processing, not token speed.
+    private static readonly Regex EvalRateRegex = new(
+        @"(?<!prompt )\beval time\s*=.*?([0-9]+(?:\.[0-9]+)?)\s*tokens per second",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex DoneRateRegex = new(
+        @"\b([0-9]+(?:\.[0-9]+)?)\s*tok/s\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    /// <summary>Extracts a generation rate (tokens/second) from an engine log line, when present.</summary>
+    public static bool TryParseTokensPerSecond(string? line, out double tokensPerSecond)
+    {
+        tokensPerSecond = 0;
+        if (string.IsNullOrWhiteSpace(line)) return false;
+        var text = line!;
+        Match match = LiveRateRegex.Match(text);
+        if (!match.Success) match = EvalRateRegex.Match(text);
+        if (!match.Success) match = DoneRateRegex.Match(text);
+        if (!match.Success) return false;
+        if (!double.TryParse(match.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ||
+            value <= 0 || value > 100_000)
+        {
+            return false;
+        }
+        tokensPerSecond = value;
+        return true;
+    }
+
+    /// <summary>Parses an engine log line and records its generation rate when it reports one.</summary>
+    public static void RecordTokensFromLog(string? line)
+    {
+        if (!TryParseTokensPerSecond(line, out var tokensPerSecond)) return;
+        lock (Gate)
+        {
+            _lastTokensPerSecond = tokensPerSecond;
+            _lastEngineRateTick = Environment.TickCount64;
+        }
+    }
 
     /// <summary>
     /// Drops the "last request" token counters shown by the Status context gauge, without

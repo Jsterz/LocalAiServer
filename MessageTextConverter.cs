@@ -24,7 +24,7 @@ namespace LocalAiServer;
 public sealed class MessageTextConverter
 {
     private static readonly Regex LinkRegex = new(
-        @"\[(?<label>[^\]]+)\]\((?<md>https?://[^\s)]+)\)" +
+        @"!?\[(?<label>[^\]]+)\]\((?<md>https?://[^\s)]+)\)" +
         @"|(?<bare>https?://[^\s<>]+)" +
         @"|\b(?<www>www\.[^\s<>]+)",
         RegexOptions.Compiled);

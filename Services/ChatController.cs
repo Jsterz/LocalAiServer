@@ -62,6 +62,7 @@ public sealed class ChatController : INotifyPropertyChanged
     private readonly Func<string> _modelNameForChat;
     private readonly Func<Window?> _ownerProvider;
     private readonly Action<string> _log;
+    private readonly Func<string>? _systemLogExportProvider;
 
     private CancellationTokenSource? _streamCts;
     private string _draftText = "";
@@ -153,6 +154,7 @@ public sealed class ChatController : INotifyPropertyChanged
         _taskVerifiedActionCount = 0;
         _taskFinalVerificationPassed = false;
         _taskVerificationSignals.Clear();
+        _taskActionTrace.Clear();
         _taskHost = "";
         _taskApp = "";
     }
@@ -183,7 +185,8 @@ public sealed class ChatController : INotifyPropertyChanged
             PlanNotes = new Dictionary<int, string>(_planNotes),
             VerifiedActionCount = _taskVerifiedActionCount,
             FinalVerificationPassed = _taskFinalVerificationPassed,
-            VerificationSignals = new List<string>(_taskVerificationSignals)
+            VerificationSignals = new List<string>(_taskVerificationSignals),
+            ActionTrace = new List<TrainingActionTraceStep>(_taskActionTrace)
         };
     }
 
@@ -209,6 +212,7 @@ public sealed class ChatController : INotifyPropertyChanged
     private int _taskVerifiedActionCount;
     private bool _taskFinalVerificationPassed;
     private readonly List<string> _taskVerificationSignals = [];
+    private readonly List<TrainingActionTraceStep> _taskActionTrace = [];
     private string _taskHost = "";
     private string _taskApp = "";
 
@@ -231,7 +235,8 @@ public sealed class ChatController : INotifyPropertyChanged
         Func<string> modelNameForChat,
         Func<Window?> ownerProvider,
         Action<string> log,
-        TrainingStore? trainingStore = null)
+        TrainingStore? trainingStore = null,
+        Func<string>? systemLogExportProvider = null)
     {
         _settingsService = settingsService;
         _server = server;
@@ -241,6 +246,7 @@ public sealed class ChatController : INotifyPropertyChanged
         _modelNameForChat = modelNameForChat;
         _ownerProvider = ownerProvider;
         _log = log;
+        _systemLogExportProvider = systemLogExportProvider;
 
         _serverState = _server.State;
         _isServerRunning = _serverState == ServerState.Running;
@@ -385,6 +391,13 @@ public sealed class ChatController : INotifyPropertyChanged
 
         var text = DraftText.Trim();
         if (text.Length == 0 && Attachments.Count == 0) return;
+
+        // Slash commands run locally (no model call) and work even when the engine is stopped.
+        if (ChatCommands.TryParse(text, out _, out _))
+        {
+            await HandleSlashCommandAsync(text);
+            return;
+        }
 
         var unavailable = ChatTargetResolver.UnavailableReason(
             _settingsService.Settings, _server.State == ServerState.Running);
@@ -828,6 +841,211 @@ public sealed class ChatController : INotifyPropertyChanged
         }
     }
 
+    // ---------------------------------------------------------------------
+    // Slash commands (local, never sent to the model)
+    // ---------------------------------------------------------------------
+
+    private async Task HandleSlashCommandAsync(string text)
+    {
+        if (!ChatCommands.TryParse(text, out var rawName, out var args)) return;
+        var command = ChatCommands.Resolve(rawName);
+
+        // Command exchanges stay visible but are flagged IsNotice so BuildHistory never
+        // sends them to the model. The command text is still cleared from the composer.
+        Messages.Add(new ChatMessage(ChatRole.User, text, _epoch) { IsNotice = true });
+        DraftText = "";
+        PruneOldMessages();
+        RequestScroll();
+
+        if (command is null)
+        {
+            AddSystemMessage(ChatCommands.UnknownCommandText(rawName));
+            return;
+        }
+
+        try
+        {
+            switch (command)
+            {
+                case "help":
+                    AddInfoMessage(ChatCommands.HelpText(networkChat: false));
+                    break;
+                case "export":
+                    ExportFromCommand(args);
+                    break;
+                case "clear":
+                    Clear();
+                    AddInfoMessage("Conversation cleared. Type /help for commands.");
+                    break;
+                case "status":
+                    AddInfoMessage(BuildStatusSummary());
+                    break;
+                case "macros":
+                    AddInfoMessage(ToolMacros.CatalogText());
+                    break;
+                case "macro":
+                    await RunMacroFromCommandAsync(args);
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            _log($"[app] command /{command} failed: {ex.Message}");
+            AddSystemMessage($"/{command} failed: {ex.Message}");
+        }
+    }
+
+    private void ExportFromCommand(string args)
+    {
+        var mode = (args ?? "").Trim().ToLowerInvariant();
+        var doChat = mode is "" or "chat" or "conversation";
+        var doServer = mode is "log" or "server" or "system" or "serverlog";
+        var doAll = mode == "all";
+        if (!doChat && !doServer && !doAll)
+        {
+            AddSystemMessage("Usage: /export [chat|log|all] — for example /export chat or /export log.");
+            return;
+        }
+
+        var folder = ExportFolder;
+        var exported = new List<string>();
+        var errors = new List<string>();
+        var now = DateTime.Now;
+
+        if (doChat || doAll)
+        {
+            var chatBase = Path.GetFileNameWithoutExtension(LocalAiServer.AppInfo.ChatExportFileName);
+            if (ChatCommands.TryWriteUniqueFile(folder, chatBase, ".txt", BuildExportText(), now, out var chatPath, out var chatError))
+            {
+                exported.Add("Chat log exported to: " + chatPath);
+                _log($"[app] Exported chat log to {chatPath}");
+            }
+            else
+            {
+                errors.Add("chat log: " + chatError);
+            }
+        }
+
+        if (doServer || doAll)
+        {
+            if (_systemLogExportProvider is null)
+            {
+                errors.Add("server log: not available in this view.");
+            }
+            else
+            {
+                var serverBase = Path.GetFileNameWithoutExtension(LocalAiServer.AppInfo.SystemLogExportFileName);
+                var content = _systemLogExportProvider() ?? "";
+                if (ChatCommands.TryWriteUniqueFile(folder, serverBase, ".log", content, now, out var serverPath, out var serverError))
+                {
+                    exported.Add("Server log exported to: " + serverPath);
+                    _log($"[app] Exported server log to {serverPath}");
+                }
+                else
+                {
+                    errors.Add("server log: " + serverError);
+                }
+            }
+        }
+
+        if (errors.Count > 0) AddSystemMessage("Export failed: " + string.Join("; ", errors));
+        if (exported.Count > 0) AddInfoMessage(string.Join("\n", exported));
+    }
+
+    private string BuildStatusSummary()
+    {
+        var settings = _settingsService.Settings;
+        var builder = new StringBuilder();
+        builder.AppendLine("Status");
+        builder.AppendLine($"Chat log: Log {ChatLogFillPercent}% full ({Messages.Count} message(s))");
+        builder.AppendLine("Log folder: " + ExportFolder);
+
+        if (settings.IsRemoteMode)
+        {
+            var target = ChatTargetResolver.Resolve(settings, _server.Port, _modelNameForChat());
+            var reason = ChatTargetResolver.UnavailableReason(settings, _server.State == ServerState.Running);
+            builder.AppendLine("AI source: Remote API — " + target.ProviderName);
+            builder.AppendLine("Model: " + (string.IsNullOrWhiteSpace(target.Model) ? "(none picked)" : target.Model));
+            builder.AppendLine("Ready: " + (reason ?? "Yes"));
+        }
+        else
+        {
+            var descriptor = EngineCatalog.Get(settings.EngineKindValue);
+            var model = _modelNameForChat();
+            builder.AppendLine("AI source: Local engine — " + descriptor.DisplayName);
+            builder.AppendLine("Server: " + _server.State + (_server.Port > 0 ? $" (port {_server.Port})" : ""));
+            if (!string.IsNullOrWhiteSpace(_server.LastError)) builder.AppendLine("Last error: " + _server.LastError);
+            builder.AppendLine("Model: " + (string.IsNullOrWhiteSpace(model) ? "(none selected)" : model));
+            builder.AppendLine($"Context budget: {_server.EffectiveContextTokens(settings):N0} tokens " +
+                               $"(Temp {settings.Temperature:0.#}, Max {(settings.MaxTokens < 0 ? "auto" : settings.MaxTokens.ToString("N0"))})");
+        }
+
+        var token = AppStatusService.LastTokensPerSecond;
+        builder.AppendLine("Token: " + (token is { } rate && rate > 0 ? $"{rate:0.0} tok/s (last known)" : "not measured yet"));
+        return builder.ToString().TrimEnd();
+    }
+
+    private async Task RunMacroFromCommandAsync(string args)
+    {
+        var trimmed = (args ?? "").Trim();
+        if (trimmed.Length == 0)
+        {
+            AddSystemMessage("Usage: /macro <name> [json] — call /macros for the list. " +
+                             "Example: /macro play_playlist {\"name\":\"anime\",\"site\":\"youtube\"}");
+            return;
+        }
+
+        var jsonStart = trimmed.IndexOfAny(new[] { '{', '[' });
+        string macroName;
+        string argsJson;
+        if (jsonStart >= 0)
+        {
+            macroName = trimmed[..jsonStart].Trim();
+            argsJson = trimmed[jsonStart..].Trim();
+        }
+        else
+        {
+            var space = trimmed.IndexOf(' ');
+            macroName = space < 0 ? trimmed : trimmed[..space].Trim();
+            argsJson = space < 0 ? "" : trimmed[(space + 1)..].Trim();
+        }
+
+        if (macroName.Length == 0)
+        {
+            AddSystemMessage("Usage: /macro <name> [json] — call /macros for the list.");
+            return;
+        }
+
+        var canonical = ToolMacros.TryGet(macroName, out var definition) ? definition.Name : "";
+        // Never log the raw arguments (they may contain clipboard text or other user data).
+        _log(canonical.Length > 0 ? $"[app] command /macro {canonical}" : "[app] command /macro (unknown macro)");
+        PcTools.BeginAgentTask(continuing: false);
+
+        var result = await RunMacroCoreAsync(
+            macroName,
+            argsJson,
+            CreateMacroContext(),
+            async (macro, parsedArgs) =>
+            {
+                if (!MacroNeedsConfirmation(macro)) return true;
+                var detail = DescribeMacroAction(macro, parsedArgs);
+                var approved = await ConfirmToolAsync("Run macro " + macro.Name, detail, alwaysAsk: MacroAlwaysAsks(macro));
+                if (!approved) _log($"[app] macro {macro.Name}: denied");
+                return approved;
+            },
+            _log,
+            CancellationToken.None);
+
+        if (ChatClient.IsErrorText(result.Text) || result.Text.StartsWith("Error:", StringComparison.Ordinal))
+        {
+            AddSystemMessage(result.Text);
+        }
+        else
+        {
+            AddInfoMessage(result.Text);
+        }
+    }
+
     public void Stop()
     {
         _streamCts?.Cancel();
@@ -1027,6 +1245,35 @@ public sealed class ChatController : INotifyPropertyChanged
             if (Messages[i].Images.Count == 0) continue;
             imageCount -= Messages[i].Images.Count;
             Messages[i].Images.Clear();
+        }
+    }
+
+    /// <summary>Default destination folder for exported logs (the Settings → Directory "Log folder").</summary>
+    public string ExportFolder => SettingsService.EnsureLogFolder(_settingsService.Settings.LogFolder);
+
+    /// <summary>Chat log fullness 0-100%: the larger of text retention and message-count retention.</summary>
+    internal static int ComputeChatLogFillPercent(int messageCount, int totalChars, int messageLimit)
+    {
+        var charsPercent = totalChars <= 0 ? 0 : totalChars * 100.0 / MaxChatTextChars;
+        var countPercent = messageLimit <= 0 ? 0 : messageCount * 100.0 / messageLimit;
+        return (int)Math.Clamp(Math.Round(Math.Max(charsPercent, countPercent)), 0, 100);
+    }
+
+    /// <summary>Fullness at which the chat log label turns red (normally muted gray).</summary>
+    internal const int ChatLogFullWarningPercent = 80;
+
+    internal static bool IsChatLogNearlyFull(int percent) => percent >= ChatLogFullWarningPercent;
+
+    public int ChatLogFillPercent
+    {
+        get
+        {
+            var totalChars = 0;
+            foreach (var message in Messages)
+            {
+                totalChars += message.Text.Length + message.Images.Count * ImageHistoryChars;
+            }
+            return ComputeChatLogFillPercent(Messages.Count, totalChars, _settingsService.Settings.ChatHistoryMessageLimit);
         }
     }
 
@@ -1501,7 +1748,7 @@ public sealed class ChatController : INotifyPropertyChanged
     /// <summary>Remembers the screen region of the most recent result image for default region arguments.</summary>
     private void RememberScreenshotRegion(string? region, ToolResult result)
     {
-        if (!string.IsNullOrEmpty(result.ImageDataUri))
+        if (!string.IsNullOrEmpty(result.ImageDataUri) || result.Images is { Count: > 0 })
         {
             _lastScreenshotRegion = NormalizeRegion(region);
         }
@@ -1525,6 +1772,38 @@ public sealed class ChatController : INotifyPropertyChanged
         if (!PcTools.ScreenshotCrop.TryNormalize(x, y, width, height, out var parsed, out error)) return false;
         crop = parsed;
         return true;
+    }
+
+    /// <summary>Parses optional focus_x/focus_y/focus_width/focus_height arguments (none given = full monitor).</summary>
+    private static bool TryParseScreenshotBlocksFocus(ToolCall call, out PcTools.ScreenshotCrop? focus, out string error)
+    {
+        focus = null;
+        error = "";
+        double? Num(string name)
+        {
+            var value = GetNumberArg(call.Arguments, name, double.NaN);
+            return double.IsFinite(value) ? value : null;
+        }
+        var x = Num("focus_x");
+        var y = Num("focus_y");
+        var width = Num("focus_width");
+        var height = Num("focus_height");
+        if (x is null && y is null && width is null && height is null) return true;
+        if (!PcTools.ScreenshotCrop.TryNormalize(x, y, width, height, out var parsed, out error)) return false;
+        focus = parsed;
+        return true;
+    }
+
+    /// <summary>Builds the multi-image tool result for a block scan (legacy single fields stay unset).</summary>
+    internal static ToolResult BuildScreenshotBlocksResult(PcTools.ScreenshotScan scan)
+    {
+        if (scan.Images.Count == 0) return new ToolResult(scan.Text);
+        var images = new List<ToolImage>(scan.Images.Count);
+        foreach (var image in scan.Images)
+        {
+            images.Add(new ToolImage(image.ImageDataUri, image.Width, image.Height, image.ImageTokens));
+        }
+        return new ToolResult(scan.Text, Images: images);
     }
 
     /// <summary>
@@ -1577,9 +1856,23 @@ public sealed class ChatController : INotifyPropertyChanged
         return result;
     }
 
-    private void RecordTrainingActionEvidence(string tool, ToolResult result)
+    private void RecordTrainingActionEvidence(string tool, ToolResult result, bool successIsVerified = false)
     {
+        var before = _taskVerificationSignals.Count;
         TrainingIntegration.AddActionEvidence(tool, result, _taskVerificationSignals);
+        var succeeded = result.SubmitBlocked != true && !ChatClient.IsErrorText(result.Text);
+        if (successIsVerified && succeeded)
+        {
+            if (_taskVerificationSignals.Count == before)
+            {
+                _taskVerificationSignals.Add($"{tool}: completed");
+            }
+
+            _taskVerifiedActionCount++;
+            _taskFinalVerificationPassed = true;
+            return;
+        }
+
         if (TrainingIntegration.IsVerifiedAction(result))
         {
             _taskVerifiedActionCount++;
@@ -1913,6 +2206,21 @@ public sealed class ChatController : INotifyPropertyChanged
         CancellationToken cancellationToken,
         bool recordDesktopReplyState = true,
         IReadOnlyList<string>? allowedFolders = null)
+    {
+        var result = await ExecuteToolCoreAsync(call, cancellationToken, recordDesktopReplyState, allowedFolders);
+        if (recordDesktopReplyState)
+        {
+            TrainingIntegration.RecordActionTrace(_taskActionTrace, call.Name, call.Arguments, result);
+        }
+
+        return result;
+    }
+
+    private async Task<ToolResult> ExecuteToolCoreAsync(
+        ToolCall call,
+        CancellationToken cancellationToken,
+        bool recordDesktopReplyState,
+        IReadOnlyList<string>? allowedFolders)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -2286,6 +2594,53 @@ public sealed class ChatController : INotifyPropertyChanged
                         ImageWidth: shot.Width, ImageHeight: shot.Height);
                     RememberScreenshotRegion(region, screenshotResult);
                     return screenshotResult;
+                }
+                case "screenshot_blocks":
+                {
+                    if (!TryParseScreenshotBlocksFocus(call, out var focus, out var focusError))
+                    {
+                        _log($"[app] screenshot_blocks: invalid focus_* ({focusError})");
+                        return WithStatus("screenshot_blocks",
+                            $"Error: invalid focus_* values: {focusError} Omit focus_* for a full-monitor scan.");
+                    }
+                    var monitor = GetStringArg(call.Arguments, "monitor");
+                    var region = !string.IsNullOrWhiteSpace(monitor)
+                        ? monitor
+                        : GetStringArg(call.Arguments, "region");
+                    var cols = (int)Math.Round(GetNumberArg(call.Arguments, "cols", 2));
+                    var rows = (int)Math.Round(GetNumberArg(call.Arguments, "rows", 2));
+                    var overlap = GetNumberArg(call.Arguments, "overlap", PcTools.DefaultBlockOverlapPercent);
+                    var detailMaxSide = (int)Math.Round(GetNumberArg(call.Arguments, "detail_max_side",
+                        PcTools.DefaultBlockDetailMaxSide));
+                    var requestedCapRaw = GetNumberArg(call.Arguments, "max_total_image_tokens",
+                        PcTools.DefaultMaxTotalImageTokens);
+                    var requestedCap = double.IsFinite(requestedCapRaw)
+                        ? (int)Math.Round(requestedCapRaw)
+                        : PcTools.DefaultMaxTotalImageTokens;
+                    var contextTokens = ChatClient.ResolveContextTokens(_settingsService.Settings, null);
+                    var effectiveCap = PcTools.BlockTokenBudgetForContext(requestedCap, contextTokens);
+                    var manifestOnly = effectiveCap <= 0;
+                    var scan = await PcTools.CaptureScreenshotBlocksAsync(
+                        region,
+                        focus,
+                        cols,
+                        rows,
+                        overlap,
+                        detailMaxSide,
+                        manifestOnly ? PcTools.DefaultMaxTotalImageTokens : effectiveCap,
+                        PcTools.DefaultMaxBlocks,
+                        cancellationToken,
+                        manifestOnly);
+                    var blockResult = BuildScreenshotBlocksResult(scan);
+                    _log($"[app] screenshot_blocks: {scan.Blocks.Count} blocks, image_tokens={scan.TotalImageTokens}, " +
+                         $"region={scan.Region}, grid={cols}x{rows}, detail_max_side={PcTools.NormalizeBlockDetailMaxSide(detailMaxSide)}" +
+                         (scan.BudgetReduced ? $", budget={scan.BudgetNote}" : "") +
+                         (manifestOnly ? " (manifest only: tight context)" : ""));
+                    if (scan.Images.Count > 0)
+                    {
+                        RememberScreenshotRegion(scan.Region, blockResult);
+                    }
+                    return WithStatus("screenshot_blocks", blockResult);
                 }
                 case "mouse_move":
                 {
@@ -3144,6 +3499,42 @@ public sealed class ChatController : INotifyPropertyChanged
                     _log($"[app] media_control: {action}");
                     return WithStatus("media_control", PcTools.KeyPress(key));
                 }
+                case "list_macros":
+                {
+                    _log("[app] list_macros");
+                    var catalog = Truncate(ToolMacros.CatalogText(), 4000) +
+                                  "\n\nNext: call run_macro with name and a JSON object arguments string to execute the matching macro. " +
+                                  "Do not ask the user for details a macro can look up itself (for example play_playlist resolves the requested " +
+                                  "playlist name from bookmarks/history; pass the user's playlist description as name, site=\"youtube\" for YouTube).";
+                    return WithStatus("list_macros", new ToolResult(catalog));
+                }
+                case "run_macro":
+                {
+                    var macroName = GetStringArg(call.Arguments, "name");
+                    var macroArgsJson = GetRawJsonArg(call.Arguments, "arguments");
+                    var macroContext = CreateMacroContext();
+                    var macroResult = await RunMacroCoreAsync(
+                        macroName,
+                        macroArgsJson,
+                        macroContext,
+                        async (macro, args) =>
+                        {
+                            if (!MacroNeedsConfirmation(macro)) return true;
+                            var detail = DescribeMacroAction(macro, args);
+                            var approved = await ConfirmToolAsync(
+                                "Run macro " + macro.Name, detail, alwaysAsk: MacroAlwaysAsks(macro));
+                            if (!approved) _log($"[app] macro {macro.Name}: denied");
+                            return approved;
+                        },
+                        _log,
+                        cancellationToken);
+                    var resolvedMacroName = ToolMacros.TryGet(macroName.Trim(), out var macroDefinition)
+                        ? macroDefinition.Name
+                        : "run_macro";
+                    SetActionStatus(DescribeActionStatus("run_macro", macroResult));
+                    RecordTrainingActionEvidence(resolvedMacroName, macroResult, successIsVerified: true);
+                    return macroResult;
+                }
                 default:
                     return $"Error: unknown tool \"{call.Name}\".";
             }
@@ -3158,6 +3549,122 @@ public sealed class ChatController : INotifyPropertyChanged
             if (recordDesktopReplyState) SetActionStatus($"✗ {call.Name}: {ex.Message}");
             return $"Error: {call.Name} failed: {ex.Message}";
         }
+    }
+
+    internal static bool MacroNeedsConfirmation(MacroDefinition macro) =>
+        macro.Mutating || macro.NeedsConfirmationEveryTime;
+
+    internal static bool MacroAlwaysAsks(MacroDefinition macro) => macro.NeedsConfirmationEveryTime;
+
+    /// <summary>Human-readable confirmation text for a macro call (never raw JSON or clipboard contents).</summary>
+    internal static string DescribeMacroAction(MacroDefinition macro, JsonElement args)
+    {
+        var lines = new List<string> { macro.Summary };
+        if (args.ValueKind != JsonValueKind.Object) return string.Join("\n", lines);
+        foreach (var property in args.EnumerateObject())
+        {
+            var value = property.Value;
+            string rendered;
+            if (macro.Name == "clipboard_copy" && string.Equals(property.Name, "text", StringComparison.OrdinalIgnoreCase))
+            {
+                rendered = value.ValueKind == JsonValueKind.String
+                    ? $"({(value.GetString() ?? "").Length} character(s), contents hidden)"
+                    : "(contents hidden)";
+            }
+            else if (value.ValueKind == JsonValueKind.String)
+            {
+                rendered = value.GetString() ?? "";
+            }
+            else
+            {
+                rendered = value.GetRawText();
+            }
+            rendered = rendered.Replace("\r", " ").Replace("\n", " ");
+            if (rendered.Length > 160) rendered = rendered[..157] + "...";
+            lines.Add($"{property.Name}: {rendered}");
+        }
+        return string.Join("\n", lines);
+    }
+
+    /// <summary>
+    /// Resolves, validates and (when required) confirms a macro before executing it through
+    /// <see cref="MacroContext"/>. Shared by the dispatcher and tests so confirmation policy
+    /// can be verified without a live confirmation dialog.
+    /// </summary>
+    internal static async Task<ToolResult> RunMacroCoreAsync(
+        string macroName,
+        string? argumentsJson,
+        MacroContext context,
+        Func<MacroDefinition, JsonElement, Task<bool>> confirm,
+        Action<string> log,
+        CancellationToken cancellationToken)
+    {
+        var trimmedName = (macroName ?? "").Trim();
+        if (!ToolMacros.TryGet(trimmedName, out var macro))
+        {
+            log($"[app] macro {trimmedName}: unknown (call list_macros)");
+            return new ToolResult(ToolMacros.UnknownMacroMessage(trimmedName));
+        }
+
+        if (!ToolMacros.TryParseArguments(argumentsJson, out var args, out var error))
+        {
+            log($"[app] macro {macro.Name}: error (invalid arguments)");
+            return new ToolResult(
+                $"Error: run_macro arguments for \"{macro.Name}\" were invalid: {error} Call list_macros for argument hints.");
+        }
+
+        if (MacroNeedsConfirmation(macro))
+        {
+            var approved = await confirm(macro, args);
+            if (!approved)
+            {
+                return new ToolResult(
+                    $"Error: the user declined the {macro.Name} operation in the confirmation dialog. " +
+                    "Do not retry it; explain what you wanted to do and ask how to proceed.");
+            }
+        }
+
+        return await ToolMacros.ExecuteAsync(macro.Name, args, context, cancellationToken);
+    }
+
+    private MacroContext CreateMacroContext()
+    {
+        return new MacroContext
+        {
+            Log = line => _log(line),
+            OpenUrlAsync = async (url, ct) =>
+            {
+                var opened = await PcTools.OpenUrlInBrowserAndLocateAsync(url, browser: null, newWindow: false, ct);
+                var host = TrainingIntegration.ExtractHost(url);
+                if (host.Length > 0) _taskHost = host;
+                return new MacroOpenOutcome(opened.Result, opened.Region);
+            },
+            RememberRegion = (region, result) =>
+            {
+                if (!string.IsNullOrWhiteSpace(region)) RememberScreenshotRegion(region, result);
+            }
+        };
+    }
+
+    private static string GetRawJsonArg(string json, string name)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty(name, out var value))
+            {
+                if (value.ValueKind == JsonValueKind.String) return value.GetString() ?? "";
+                if (value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return "";
+                return value.GetRawText();
+            }
+        }
+        catch
+        {
+            // Malformed arguments: the macro layer reports an actionable error.
+        }
+
+        return "";
     }
 
     private async Task<bool> ConfirmToolAsync(string action, string detail, bool alwaysAsk = false)

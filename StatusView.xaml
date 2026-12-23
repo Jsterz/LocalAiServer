@@ -186,7 +186,7 @@
                 </Border>
         </local:ResponsiveCardPanel>
 
-        <!-- Server log header (label + expand/copy/export), same as the Status pop-out window. -->
+        <!-- Server log header (label + expand + fullness meter), same as the Status pop-out window. -->
         <Grid x:Name="LogHeaderGrid" Grid.Row="2" Margin="0,4,0,7">
             <TextBlock Text="SERVER LOG" Style="{StaticResource SectionLabel}" VerticalAlignment="Center" />
             <StackPanel Orientation="Horizontal"
@@ -198,15 +198,14 @@
                         Style="{StaticResource GhostButton}"
                         Margin="0,0,6,0"
                         Click="ExpandLog_Click" />
-                <Button Content="Copy"
-                        ToolTip="Copy the server log to the clipboard"
-                        Style="{StaticResource GhostButton}"
-                        Margin="0,0,6,0"
-                        Click="CopyLog_Click" />
-                <Button Content="Export"
-                        ToolTip="Save the server log to a file"
-                        Style="{StaticResource GhostButton}"
-                        Click="ExportLog_Click" />
+                <TextBlock x:Name="LogUsageText"
+                           Text="Log 0% full"
+                           Foreground="{DynamicResource MutedBrush}"
+                           FontSize="11.5"
+                           FontWeight="SemiBold"
+                           VerticalAlignment="Center"
+                           Margin="0,0,10,0"
+                           ToolTip="How full the server log buffer is. The log is capped, so older lines are trimmed past 100%. Turns red when nearly full. Use /export log in chat to save it." />
             </StackPanel>
         </Grid>
 
