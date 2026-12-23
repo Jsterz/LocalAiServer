@@ -27,6 +27,9 @@ public sealed class SettingsService
     /// <summary>Default reference-material folder name, next to the exe.</summary>
     public const string DefaultResourcesFolderName = "Resources";
 
+    /// <summary>Default training folder name, next to the exe (skills/ and reflections/ live under it).</summary>
+    public const string DefaultTrainingFolderName = "Training";
+
     /// <summary>
     /// Resolves a stored/UI folder value against the runtime directory (the exe
     /// folder): relative values like "Models" or "Resources" become absolute
@@ -96,6 +99,12 @@ public sealed class SettingsService
 
     public AppSettings Settings { get; private set; } = new();
 
+    /// <summary>
+    /// Last resolved Training folder (a separate root). ResourceStore checks this so even a
+    /// custom Training folder placed under Resources is never indexed.
+    /// </summary>
+    public static string CurrentTrainingFolder { get; private set; } = ResolveRuntimePath(DefaultTrainingFolderName);
+
     public AppSettings Load()
     {
         AppSettings? loaded = null;
@@ -133,6 +142,12 @@ public sealed class SettingsService
             changed = true;
         }
 
+        if (string.IsNullOrWhiteSpace(settings.TrainingFolder))
+        {
+            settings.TrainingFolder = DefaultTrainingFolderName;
+            changed = true;
+        }
+
         // Folder settings are stored relative to the runtime directory by default
         // ("Models", "Engines", "Resources") and resolved to absolute here so the whole app
         // works with real paths; Save() writes the relative form back. An absolute
@@ -158,6 +173,8 @@ public sealed class SettingsService
             changed = true;
         }
 
+        changed |= NormalizeTrainingFolder(settings);
+
         // A models folder that doesn't exist on this machine (the engine/models
         // were moved into the runtime Models folder, or the old folder was
         // deleted) can't anchor detection, so fall back to the runtime default
@@ -179,14 +196,14 @@ public sealed class SettingsService
 
         // Discover installed engines once (PATH / models folder / common locations);
         // there is no executable picker in the UI. The persisted choice wins when installed.
-        var pathsBefore = (settings.BasaltExePath, settings.LlamaExePath, settings.OllamaExePath, settings.StrataExePath);
+        var pathsBefore = (settings.BasaltExePath, settings.LlamaExePath, settings.StrataExePath);
         var detected = EngineCatalog.Detect(settings);
         var strataPath = StrataLocator.FindStrata(settings.EnginesFolder, settings.StrataExePath);
         if (!string.IsNullOrWhiteSpace(strataPath))
         {
             settings.StrataExePath = strataPath;
         }
-        if (pathsBefore != (settings.BasaltExePath, settings.LlamaExePath, settings.OllamaExePath, settings.StrataExePath))
+        if (pathsBefore != (settings.BasaltExePath, settings.LlamaExePath, settings.StrataExePath))
         {
             changed = true;
         }
@@ -194,7 +211,8 @@ public sealed class SettingsService
         if (detected.Count > 0 &&
             (!Enum.TryParse<EngineKind>(settings.EngineKind, out var selected) || !detected.Contains(selected)))
         {
-            settings.EngineKind = detected[0].ToString();
+            var choices = EngineCatalog.SelectableEngines(detected);
+            settings.EngineKind = (EngineCatalog.RecommendEngine(choices, PcHardware.Detect()) ?? detected[0]).ToString();
             changed = true;
         }
         else if (detected.Count == 0 && string.IsNullOrWhiteSpace(settings.EngineKind))
@@ -204,7 +222,7 @@ public sealed class SettingsService
         }
 
         // Cross-machine portability: the settings file travels with the exe between
-        // PCs (Basalt / RTX 5070 Ti <-> Ollama / RTX 3050), so persisted absolute
+        // PCs (strong workstation <-> laptop), so persisted absolute
         // paths from the other machine may not exist here. Paths that don't exist on
         // this machine are reset instead of silently pointing at nothing, a folder
         // that is not there cannot be in use (re-point it in Settings if it was on a
@@ -218,11 +236,6 @@ public sealed class SettingsService
         if (!string.IsNullOrWhiteSpace(settings.LlamaExePath) && !File.Exists(settings.LlamaExePath))
         {
             settings.LlamaExePath = "";
-            changed = true;
-        }
-        if (!string.IsNullOrWhiteSpace(settings.OllamaExePath) && !File.Exists(settings.OllamaExePath))
-        {
-            settings.OllamaExePath = "";
             changed = true;
         }
         if (!string.IsNullOrWhiteSpace(settings.StrataExePath) && !File.Exists(settings.StrataExePath))
@@ -249,20 +262,13 @@ public sealed class SettingsService
             changed = true;
         }
 
-        // Last model: a file-based engine keeps it only while the file exists here;
-        // Ollama keeps its tag, but a .basalt/.gguf path carried over from the
-        // Basalt machine is meaningless there.
-        if (!string.IsNullOrWhiteSpace(settings.LastModelPath))
+        // Last model: keep it only while the file exists on this machine (a saved
+        // path carried over from another PC is meaningless here).
+        if (!string.IsNullOrWhiteSpace(settings.LastModelPath) &&
+            !File.Exists(settings.LastModelPath))
         {
-            var isFileModel =
-                settings.LastModelPath.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase) ||
-                settings.LastModelPath.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase);
-            if ((settings.EngineKindValue != EngineKind.Ollama && !File.Exists(settings.LastModelPath)) ||
-                (settings.EngineKindValue == EngineKind.Ollama && isFileModel))
-            {
-                settings.LastModelPath = "";
-                changed = true;
-            }
+            settings.LastModelPath = "";
+            changed = true;
         }
 
         // Settings-reset recovery: when the settings JSON is lost (Clean deletes it),
@@ -296,6 +302,7 @@ public sealed class SettingsService
 
         changed |= NormalizeQuickChatHotkey(settings);
         changed |= NormalizeBasaltKvFormat(settings);
+        changed |= NormalizeVisionSettings(settings);
 
         var normalizedTheme = ThemeCatalog.Normalize(settings.Theme);
         if (!string.Equals(settings.Theme, normalizedTheme, StringComparison.Ordinal))
@@ -304,8 +311,7 @@ public sealed class SettingsService
             changed = true;
         }
 
-        // The port is auto-detected (no editable UI field): always the selected engine's
-        // default. A running Ollama server's actual port is picked up at Start via adoption.
+        // The port is auto-detected (no editable UI field): always the selected engine's default.
         var defaultPort = EngineCatalog.Get(settings.EngineKindValue).DefaultPort;
         if (settings.Port != defaultPort)
         {
@@ -364,6 +370,12 @@ public sealed class SettingsService
         // (RefreshModels / ReloadAsync already handle that), and the models
         // folder can be created on demand via its "Open folder" button.
 
+        // The Training folder is the exception: it is a separate root (never indexed by
+        // ResourceStore), so create it with its skills/reflections layout when missing.
+        settings.TrainingFolder = EnsureTrainingFolder(settings.TrainingFolder);
+        CurrentTrainingFolder = settings.TrainingFolder;
+
+        PcTools.ApplyVisionSettings(settings.VisionMode, settings.VisionOverviewMaxSide);
         Settings = settings;
 
         if (changed)
@@ -376,18 +388,21 @@ public sealed class SettingsService
 
     public void Save()
     {
+        PcTools.ApplyVisionSettings(Settings.VisionMode, Settings.VisionOverviewMaxSide);
         // Folder settings are kept absolute in memory but stored relative to the
         // runtime directory when they live under it ("Models", "Engines", "Resources"),
         // so the settings file follows the app folder between PCs/locations.
         var modelsFolder = Settings.ModelsFolder;
         var enginesFolder = Settings.EnginesFolder;
         var resourcesFolder = Settings.ResourcesFolder;
+        var trainingFolder = Settings.TrainingFolder;
         try
         {
             Directory.CreateDirectory(SettingsDirectory);
             Settings.ModelsFolder = ToStoredPath(modelsFolder);
             Settings.EnginesFolder = ToStoredPath(enginesFolder);
             Settings.ResourcesFolder = ToStoredPath(resourcesFolder);
+            Settings.TrainingFolder = ToStoredPath(trainingFolder);
             var json = JsonSerializer.Serialize(Settings, JsonOptions);
             var temp = SettingsFile + ".tmp";
             File.WriteAllText(temp, json);
@@ -402,6 +417,7 @@ public sealed class SettingsService
             Settings.ModelsFolder = modelsFolder;
             Settings.EnginesFolder = enginesFolder;
             Settings.ResourcesFolder = resourcesFolder;
+            Settings.TrainingFolder = trainingFolder;
         }
     }
 
@@ -449,6 +465,31 @@ public sealed class SettingsService
     }
 
     /// <summary>
+    /// Canonicalizes the vision settings: VisionMode becomes "OverviewZoom" (default)
+    /// or "NativeFullMonitor", and VisionOverviewMaxSide is clamped to 320-8192
+    /// (falling back to the 1280 default). Returns true iff anything changed.
+    /// </summary>
+    internal static bool NormalizeVisionSettings(AppSettings settings)
+    {
+        var changed = false;
+        var mode = string.Equals(settings.VisionMode?.Trim(), AppSettings.VisionModeNativeFullMonitor,
+            StringComparison.OrdinalIgnoreCase)
+            ? AppSettings.VisionModeNativeFullMonitor
+            : AppSettings.VisionModeOverviewZoom;
+        if (!string.Equals(settings.VisionMode, mode, StringComparison.Ordinal))
+        {
+            settings.VisionMode = mode;
+            changed = true;
+        }
+        if (settings.VisionOverviewMaxSide is < 320 or > 8192)
+        {
+            settings.VisionOverviewMaxSide = AppSettings.DefaultVisionOverviewMaxSide;
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// <summary>
     /// Canonicalizes the Basalt KV-cache format: "nvfp4" is kept, anything else
     /// (missing, blank or unknown) falls back to "int8". Returns true iff it changed.
     /// </summary>
@@ -465,6 +506,40 @@ public sealed class SettingsService
 
         settings.BasaltKvFormat = normalized;
         return true;
+    }
+
+    /// <summary>
+    /// Resolves the Training folder against the runtime directory (empty/malformed values
+    /// fall back to the default Training folder) and returns true iff the stored form changed.
+    /// </summary>
+    internal static bool NormalizeTrainingFolder(AppSettings settings)
+    {
+        var stored = (settings.TrainingFolder ?? "").Trim();
+        var resolved = ResolveFolderForLoad(settings.TrainingFolder, DefaultTrainingFolderName);
+        settings.TrainingFolder = resolved;
+        return !string.Equals(ToStoredPath(resolved), stored, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Creates the Training folder and its Skills/ and Reflections/ subfolders when missing
+    /// (migrating legacy lowercase folders on first run). Never touches ResourceStore's
+    /// index: Training is a separate root. Best effort so a folder that cannot be created
+    /// never prevents startup. Returns the resolved path.
+    /// </summary>
+    public static string EnsureTrainingFolder(string? folder)
+    {
+        var resolved = ResolveFolderForLoad(folder, DefaultTrainingFolderName);
+        CurrentTrainingFolder = resolved;
+        try
+        {
+            TrainingStore.EnsureFolderLayout(resolved);
+        }
+        catch
+        {
+            // Best effort: the app keeps working even if the folder cannot be created.
+        }
+
+        return resolved;
     }
 
     /// <summary>

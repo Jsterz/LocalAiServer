@@ -46,6 +46,7 @@ public sealed class ImageViewerWindow : Window
         {
             if (e.Key == Key.Escape) Close();
         };
+        WindowSettings.ApplyAlwaysOnTop(this);
         SourceInitialized += (_, _) => WindowTheme.ApplyTitleBar(this);
     }
 }

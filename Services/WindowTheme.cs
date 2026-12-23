@@ -6,6 +6,40 @@ using System.Windows.Interop;
 namespace LocalAiServer.Services;
 
 /// <summary>Applies the Windows title bar shade (dark or light) matching the active app theme.</summary>
+public static class WindowSettings
+{
+    /// <summary>Current app-wide Always on top preference (false when no app/settings loaded yet).</summary>
+    public static bool AlwaysOnTopEnabled =>
+        (Application.Current as App)?.CurrentSettings?.AlwaysOnTop == true;
+
+    /// <summary>Applies the app-wide Always on top preference to one window.</summary>
+    public static void ApplyAlwaysOnTop(Window window)
+    {
+        var topmost = AlwaysOnTopEnabled;
+        if (window.Topmost != topmost) window.Topmost = topmost;
+    }
+
+    /// <summary>Applies the app-wide Always on top preference to every open app window.</summary>
+    public static void ApplyAlwaysOnTopToAllWindows()
+    {
+        var app = Application.Current;
+        if (app is null) return;
+
+        var topmost = AlwaysOnTopEnabled;
+        foreach (Window window in app.Windows)
+        {
+            try
+            {
+                if (window.Topmost != topmost) window.Topmost = topmost;
+            }
+            catch
+            {
+                // Best effort; a window that is still initializing picks it up when shown.
+            }
+        }
+    }
+}
+
 public static class WindowTheme
 {
     private const int DwmwaUseImmersiveDarkMode = 20;

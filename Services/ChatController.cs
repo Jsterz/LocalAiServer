@@ -56,6 +56,9 @@ public sealed class ChatController : INotifyPropertyChanged
     private readonly EngineServerManager _server;
     private readonly ResourceStore _resources;
     private readonly ChatClient _chat;
+    private TrainingStore? _trainingStore;
+
+    public void SetTrainingStore(TrainingStore? store) => _trainingStore = store;
     private readonly Func<string> _modelNameForChat;
     private readonly Func<Window?> _ownerProvider;
     private readonly Action<string> _log;
@@ -145,6 +148,45 @@ public sealed class ChatController : INotifyPropertyChanged
         return _continuationSummary is not null || _carriedPlan is not null;
     }
 
+    private void ResetTaskTrainingEvidence()
+    {
+        _taskVerifiedActionCount = 0;
+        _taskFinalVerificationPassed = false;
+        _taskVerificationSignals.Clear();
+        _taskHost = "";
+        _taskApp = "";
+    }
+
+    /// <summary>Retrieves at most one primary skill plus 1-2 reflections for the request text.</summary>
+    internal TrainingInjection RetrieveTrainingContext(string userText) =>
+        TrainingIntegration.RetrieveForRequest(_trainingStore, userText, _log);
+
+    private TrainingTaskEvidence SnapshotTrainingEvidence(
+        string userText, bool hardFailed, bool incompleteTask, bool wasStopped, string failureReason, ChatMessage assistant)
+    {
+        return new TrainingTaskEvidence
+        {
+            UserText = userText,
+            Goal = _planGoal,
+            Host = _taskHost,
+            App = _taskApp,
+            UsedTools = _replyUsedTools,
+            HardFailed = hardFailed,
+            IncompleteTask = incompleteTask,
+            WasStopped = wasStopped,
+            EngineError = assistant.IsError,
+            DeadlinePassed = _agentDeadline is { HasLimit: true } && _agentDeadline.IsPastDeadline,
+            FailureReason = failureReason ?? "",
+            AssistantText = assistant.Text,
+            PlanSteps = new List<string>(_planSteps),
+            PlanStatuses = new Dictionary<int, string>(_planStatuses),
+            PlanNotes = new Dictionary<int, string>(_planNotes),
+            VerifiedActionCount = _taskVerifiedActionCount,
+            FinalVerificationPassed = _taskFinalVerificationPassed,
+            VerificationSignals = new List<string>(_taskVerificationSignals)
+        };
+    }
+
     // Region/monitor of the most recent screenshot (screenshot tool, or one attached
     // to a wait/click/scroll result) in the current reply. click_at/scroll_at/wait
     // calls that omit their region inherit it instead of defaulting to the primary
@@ -157,6 +199,18 @@ public sealed class ChatController : INotifyPropertyChanged
     // Plain conversation keeps a rolling trimmed history so follow-ups work.
     private int _epoch;
     private bool _replyUsedTools;
+    private int _streamTextLength;
+    private int _lastToolBoundary;
+    private bool _hasToolBoundary;
+
+    internal bool HasToolBoundaryForTest => _hasToolBoundary;
+
+    // Structured verification evidence captured for the current reply (training store).
+    private int _taskVerifiedActionCount;
+    private bool _taskFinalVerificationPassed;
+    private readonly List<string> _taskVerificationSignals = [];
+    private string _taskHost = "";
+    private string _taskApp = "";
 
     // Compact results of finished tool tasks (one per task; process steps and tool
     // transcripts are never stored). Bounded, sent ahead of the carried conversation by
@@ -176,12 +230,14 @@ public sealed class ChatController : INotifyPropertyChanged
         ResourceStore resources,
         Func<string> modelNameForChat,
         Func<Window?> ownerProvider,
-        Action<string> log)
+        Action<string> log,
+        TrainingStore? trainingStore = null)
     {
         _settingsService = settingsService;
         _server = server;
         _resources = resources;
         _chat = new ChatClient(resources);
+        _trainingStore = trainingStore;
         _modelNameForChat = modelNameForChat;
         _ownerProvider = ownerProvider;
         _log = log;
@@ -325,6 +381,7 @@ public sealed class ChatController : INotifyPropertyChanged
         _agentActionsApproved = false;
         _replyUsedTools = false;
         _planTouchedThisReply = false;
+        ResetTaskTrainingEvidence();
 
         var text = DraftText.Trim();
         if (text.Length == 0 && Attachments.Count == 0) return;
@@ -410,6 +467,9 @@ public sealed class ChatController : INotifyPropertyChanged
         IsStreaming = true;
 
         var builder = new StringBuilder();
+        _streamTextLength = 0;
+        _lastToolBoundary = 0;
+        _hasToolBoundary = false;
 
         // Why this reply failed, for the compact continuation summary (set in the catches;
         // inferred from the plan/deadline state otherwise).
@@ -463,7 +523,6 @@ public sealed class ChatController : INotifyPropertyChanged
             LogContextSize(history, summaryReserve);
 
             var modelNameForChat = _modelNameForChat();
-            if (!currentSettings.IsRemoteMode) _server.NoteModelUsed(modelNameForChat);
             var target = ChatTargetResolver.Resolve(currentSettings, _server.Port, modelNameForChat);
             // PC tools are always offered on desktop chat (local and remote alike);
             // confirmations still apply per tool.
@@ -482,12 +541,15 @@ public sealed class ChatController : INotifyPropertyChanged
                 : null;
             OnPropertyChanged(nameof(HasAgentDeadline));
 
+            var trainingInjection = RetrieveTrainingContext(text);
+            var trainingContext = TrainingIntegration.BuildInjectionContext(trainingInjection);
+
             var stream = _chat.StreamWithToolsAsync(
-                target, history, currentSettings, ExecuteToolAsync, cancellation.Token,
+                target, history, currentSettings, (call, token) => ExecuteToolAsync(call, token), cancellation.Token,
                 resourceContext: resourceContext, agentDeadline: _agentDeadline,
                 includePcTools: includePcTools, environmentContext: environmentContext,
                 contextTokens: EffectiveContextTokens(), planIncomplete: HasActionableTouchedPlan,
-                log: _log);
+                log: _log, trainingContext: trainingContext);
 
             // The request is now under way: consume the one-shot summary. Doing this after
             // the stream is created (not right after inserting it) means an exception in
@@ -499,13 +561,15 @@ public sealed class ChatController : INotifyPropertyChanged
             {
                 if (chunk.Length == 0) continue;
                 builder.Append(NormalizeDashCharacters(chunk));
+                _streamTextLength = builder.Length;
                 if (lastPaint.ElapsedMilliseconds < 50) continue;   // ~20 fps max
                 assistant.Text = FormatAssistantDisplay(builder.ToString());
                 RequestScroll();
                 lastPaint.Restart();
             }
 
-            assistant.Text = FormatAssistantDisplay(builder.ToString());   // final paint
+            // Final paint shows the full result (not the 2-sentence progress preview).
+            assistant.Text = FormatAssistantFinalDisplay(builder.ToString());
             RequestScroll();
 
             if (builder.Length == 0)
@@ -525,7 +589,7 @@ public sealed class ChatController : INotifyPropertyChanged
             // so stopping keeps everything received so far (as per-token publishing did).
             if (builder.Length > 0)
             {
-                assistant.Text = FormatAssistantDisplay(builder.ToString());
+                assistant.Text = FormatAssistantFinalDisplay(builder.ToString());
             }
 
             assistant.Text = string.IsNullOrEmpty(assistant.Text)
@@ -560,18 +624,6 @@ public sealed class ChatController : INotifyPropertyChanged
             {
                 failureReason = "engine error: " + FirstLine(ex.Message, 120);
                 assistant.Text = "Error: " + ex.Message;
-
-                // The running Ollama server simply does not have this model in its store
-                // (e.g. it was pulled into a different Ollama server's store).
-                if (!_settingsService.Settings.IsRemoteMode &&
-                    _settingsService.Settings.EngineKindValue == EngineKind.Ollama &&
-                    ex.Message.Contains("not found", StringComparison.OrdinalIgnoreCase))
-                {
-                    var modelName = _modelNameForChat();
-                    assistant.Text +=
-                        $"\n\nThe running Ollama server doesn't have '{modelName}'. Pull it with `ollama pull {modelName}`, " +
-                        "or pick another model from the menu.";
-                }
             }
         }
         finally
@@ -618,6 +670,18 @@ public sealed class ChatController : INotifyPropertyChanged
                     : "succeeded";
                 taskRecord = BuildTaskOutcomeRecord(assistant, text, outcome);
             }
+
+            // Automatic training outcome recording from structured task evidence (plan
+            // statuses, verified actions, URL/address checks, read-backs, settle result).
+            // Hints only: the store learns from verified success and actionable failures.
+            if (_trainingStore is not null && _replyUsedTools && _epoch == sendEpoch)
+            {
+                var evidence = SnapshotTrainingEvidence(
+                    text, hardFailed, incompleteTask, wasStopped, failureReason ?? "", assistant);
+                TrainingIntegration.RecordTaskOutcome(_trainingStore, evidence, _log);
+            }
+
+            ResetTaskTrainingEvidence();
 
             // A paused task gets a non-error info bubble instead of a red "failed" banner.
             // It is flagged IsNotice so BuildHistory never sends it to the model.
@@ -840,6 +904,10 @@ public sealed class ChatController : INotifyPropertyChanged
         // Forget LAN browser sessions too; open browser pages see the bumped clear
         // epoch on their next status poll and drop their own history.
         AppStatusService.ClearWebSessions();
+        // The Status context gauge is the last request's total prompt size (including
+        // system prompt/tools), not just conversation history. Reset it so Clear visibly
+        // drops the old conversation's reading instead of showing it until the next send.
+        AppStatusService.ResetLastTokenUsage();
 
         ReleaseMemory();
     }
@@ -968,10 +1036,7 @@ public sealed class ChatController : INotifyPropertyChanged
     }
 
     /// <summary>
-    /// Context tokens the engine will actually honor, as tracked by the server manager:
-    /// Basalt/llama.cpp get the configured size at launch, but an adopted Ollama server
-    /// runs at its own default (4096) and the OpenAI endpoint ignores num_ctx, budget
-    /// prompts for that so nothing is truncated away.
+    /// Context tokens the engine will actually honor, as tracked by the server manager.
     /// </summary>
     private int EffectiveContextTokens() =>
         _server.EffectiveContextTokens(_settingsService.Settings);
@@ -993,7 +1058,7 @@ public sealed class ChatController : INotifyPropertyChanged
         var keepFrom = turns.Count;
         for (var i = turns.Count - 1; i >= 0; i--)
         {
-            var cost = ChatClient.EstimateTurnTokens(turns[i].Text.Length, turns[i].Images.Count);
+            var cost = ChatClient.EstimateTurnTokens(turns[i].Text.Length, turns[i].Images);
             if (total + cost > budget && i < turns.Count - 1) break;
             total += cost;
             keepFrom = i;
@@ -1199,10 +1264,47 @@ public sealed class ChatController : INotifyPropertyChanged
         while (_rememberedTasks.Count > MaxRememberedTasks) _rememberedTasks.RemoveAt(0);
     }
 
-    /// <summary>Display text for the running reply: plain chat is shown as streamed; a
-    /// tool task shows only its latest two sentences so step-by-step narration cannot grow.</summary>
-    private string FormatAssistantDisplay(string text) =>
-        _replyUsedTools ? TrimToLatestSentences(text) : text;
+    /// <summary>
+    /// Display text while the reply is streaming. Plain chat and the current (post-tool)
+    /// result round stream in full. Before/after a tool call, the 2-sentence preview is
+    /// used as the task-progress indicator so step-by-step narration cannot grow.
+    /// </summary>
+    private string FormatAssistantDisplay(string text)
+    {
+        if (!_replyUsedTools && !_hasToolBoundary) return text;
+        if (_hasToolBoundary && _lastToolBoundary < text.Length)
+        {
+            var currentRound = text[_lastToolBoundary..].TrimStart('\r', '\n');
+            if (currentRound.Length > 0) return currentRound;
+        }
+
+        return TrimToLatestSentences(text);
+    }
+
+    /// <summary>Display text once the reply finishes: always the full result, never the
+    /// two-sentence progress preview. For a tool task this is the final round's response
+    /// (everything after the last tool execution).</summary>
+    private string FormatAssistantFinalDisplay(string text) =>
+        FormatFinalAssistantText(text, _replyUsedTools, _lastToolBoundary);
+
+    /// <summary>
+    /// Full final result text. Plain chat is returned untouched; a tool task returns the
+    /// complete text produced after its last tool execution (falling back to the whole
+    /// stream if that final part is empty).
+    /// </summary>
+    internal static string FormatFinalAssistantText(string? text, bool usedTools, int lastToolBoundary)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        if (!usedTools) return text;
+
+        if (lastToolBoundary > 0 && lastToolBoundary < text.Length)
+        {
+            var finalText = text[lastToolBoundary..].TrimStart('\r', '\n');
+            if (finalText.Length > 0) return finalText;
+        }
+
+        return text;
+    }
 
     /// <summary>Replaces em/en dash characters with plain hyphens; model replies never show them.</summary>
     internal static string NormalizeDashCharacters(string? text) =>
@@ -1356,7 +1458,7 @@ public sealed class ChatController : INotifyPropertyChanged
     {
         try
         {
-            var tokens = history.Sum(turn => ChatClient.EstimateTurnTokens(turn.Text.Length, turn.Images.Count));
+            var tokens = history.Sum(turn => ChatClient.EstimateTurnTokens(turn.Text.Length, turn.Images));
             var images = history.Sum(turn => turn.Images.Count);
             var budget = Math.Max(2000, (int)(EffectiveContextTokens() * ChatClient.HistoryBudgetFractionFor(IsRemoteMode)));
             _log($"[app] context: epoch {_epoch}, {history.Count} turn(s), ~{tokens} tokens " +
@@ -1455,7 +1557,22 @@ public sealed class ChatController : INotifyPropertyChanged
     private ToolResult WithStatus(string tool, ToolResult result, string? overrideStatus = null)
     {
         SetActionStatus(overrideStatus ?? DescribeActionStatus(tool, result));
+        RecordTrainingActionEvidence(tool, result);
         return result;
+    }
+
+    private void RecordTrainingActionEvidence(string tool, ToolResult result)
+    {
+        TrainingIntegration.AddActionEvidence(tool, result, _taskVerificationSignals);
+        if (TrainingIntegration.IsVerifiedAction(result))
+        {
+            _taskVerifiedActionCount++;
+            _taskFinalVerificationPassed = TrainingIntegration.IsFinalVerification(result);
+        }
+        else if (result.SubmitBlocked == true || ChatClient.IsErrorText(result.Text))
+        {
+            _taskFinalVerificationPassed = false;
+        }
     }
 
     /// <summary>
@@ -1466,6 +1583,7 @@ public sealed class ChatController : INotifyPropertyChanged
     private ToolResult WithStatusAndPageHistory(string tool, ToolResult result, string? overrideStatus = null)
     {
         SetActionStatus(overrideStatus ?? DescribeActionStatus(tool, result));
+        RecordTrainingActionEvidence(tool, result);
         // Error/refused results must stay recognizable to the loop guards (they start
         // with "Error"/"Refused"), so only successful browser action results get the
         // page/candidate history prepended.
@@ -1741,7 +1859,7 @@ public sealed class ChatController : INotifyPropertyChanged
         try
         {
             _log($"[app] {call.Name} (browser, read-only)");
-            return await ExecuteToolAsync(call, cancellationToken);
+            return await ExecuteToolAsync(call, cancellationToken, recordDesktopReplyState: false);
         }
         finally
         {
@@ -1750,17 +1868,22 @@ public sealed class ChatController : INotifyPropertyChanged
         }
     }
 
-    internal async Task<ToolResult> ExecuteToolAsync(ToolCall call, CancellationToken cancellationToken)
+    internal async Task<ToolResult> ExecuteToolAsync(ToolCall call, CancellationToken cancellationToken, bool recordDesktopReplyState = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        // Any tool call marks this reply as an agent task: when it finishes the epoch
-        // closes (see SendAsync) so its context is not carried into the next task.
-        var wasReplyUsingTools = _replyUsedTools;
-        _replyUsedTools = true;
-        if (!wasReplyUsingTools && _currentAssistant is not null)
+        if (recordDesktopReplyState)
         {
-            _currentAssistant.Text = TrimToLatestSentences(_currentAssistant.Text);
+            // Any tool call marks this reply as an agent task: when it finishes the epoch
+            // closes (see SendAsync) so its context is not carried into the next task.
+            _replyUsedTools = true;
+            _lastToolBoundary = _streamTextLength;
+            _hasToolBoundary = true;
+            if (_currentAssistant is not null)
+            {
+                // Keep only the latest two sentences as the progress preview while tools run.
+                _currentAssistant.Text = TrimToLatestSentences(_currentAssistant.Text);
+            }
         }
 
         try
@@ -1884,6 +2007,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
 
                     _log($"[app] open_application: {name}");
+                    if (!string.IsNullOrWhiteSpace(name)) _taskApp = name.Trim();
                     var openedApp = await PcTools.OpenApplicationAndLocateAsync(name, arguments, cancellationToken);
                     if (openedApp.Region is not null)
                     {
@@ -1913,6 +2037,8 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
 
                     _log($"[app] open_url: {url} browser={browser} new_window={newWindow}");
+                    var openHost = TrainingIntegration.ExtractHost(url);
+                    if (openHost.Length > 0) _taskHost = openHost;
                     SetActionStatus("… open_url: loading " + url);
                     var openedUrl = await PcTools.OpenUrlInBrowserAndLocateAsync(url, browser, newWindow, cancellationToken);
                     if (openedUrl.Region is not null)
@@ -1991,12 +2117,32 @@ public sealed class ChatController : INotifyPropertyChanged
                     var region = !string.IsNullOrWhiteSpace(monitor)
                         ? monitor
                         : GetStringArg(call.Arguments, "region");
+                    var parentViewId = GetStringArg(call.Arguments, "view_id");
+                    BrowserViewRecord? parentView = null;
+                    if (!string.IsNullOrWhiteSpace(parentViewId))
+                    {
+                        if (crop is null)
+                        {
+                            _log("[app] screenshot: chained zoom missing crop_*");
+                            return WithStatus("screenshot",
+                                "Error: a chained zoom needs crop_x/crop_y/crop_width/crop_height normalized 0-1000 over the parent view. Pass crop_* together with view_id, or omit view_id for a full-monitor screenshot.");
+                        }
+                        if (!PcTools.TryResolveZoomParent(parentViewId, region, out var resolvedParent, out var parentError))
+                        {
+                            _log($"[app] screenshot: zoom parent rejected ({parentError})");
+                            return WithStatus("screenshot", parentError);
+                        }
+                        parentView = resolvedParent;
+                        region = resolvedParent.Region;
+                    }
                     _log($"[app] screenshot: {(string.IsNullOrWhiteSpace(region) ? "primary" : region)}" +
-                         (crop is { } zoom ? $" (zoomed {PcTools.DescribeCrop(zoom)})" : ""));
-                    var shot = await PcTools.TakeScreenshotAsync(region, crop);
-                    _log($"[app] screenshot captured {shot.Width}x{shot.Height} (shown to the model)" +
-                         (crop is { } taken ? $" (zoomed {PcTools.DescribeCrop(taken)} on {NormalizeRegion(region)})" : ""));
-                    var screenshotResult = new ToolResult(shot.Text, shot.ImageDataUri, ViewId: shot.ViewId);
+                         (crop is { } zoom ? $" (zoomed {PcTools.DescribeCrop(zoom)}{(parentView is { } pv ? $" from view_id {pv.ViewId}" : "")})" : ""));
+                    var shot = await PcTools.CaptureScreenshotAsync(region, crop, parentView);
+                    var imageTokens = ChatClient.EstimateImageTokens(shot.Width, shot.Height);
+                    _log($"[app] screenshot captured {shot.Width}x{shot.Height} (native {shot.NativeWidth}x{shot.NativeHeight}, encode {shot.EncodeMs}ms, image_tokens={imageTokens}, shown to the model)" +
+                         (shot.Crop is { } taken ? $" (zoomed {PcTools.DescribeCrop(taken)} on {NormalizeRegion(region)})" : ""));
+                    var screenshotResult = new ToolResult(shot.Text, shot.ImageDataUri, ViewId: shot.ViewId,
+                        ImageWidth: shot.Width, ImageHeight: shot.Height);
                     RememberScreenshotRegion(region, screenshotResult);
                     return screenshotResult;
                 }
@@ -2278,8 +2424,8 @@ public sealed class ChatController : INotifyPropertyChanged
                     {
                         _log("[app] type_text refused: browser layout shortcut");
                         return WithStatus("type_text",
-                            "Refused: do not change the browser's layout (bookmarks/history sidebar or bookmarks toolbar). " +
-                            "Call list_bookmarks to read the bookmarks or list_history to read history; the user's browser layout must stay as it was.");
+                            "Refused: do not change the browser's layout (bookmarks/history sidebar or bookmarks toolbar); " +
+                            "the user's browser layout must stay as it was.");
                     }
                     // Never type into the user's browser tab (Ctrl+T to create the task tab
                     // is the one allowed shortcut).
@@ -2299,7 +2445,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     {
                         _log("[app] type_text refused: address-bar shortcut during browser task");
                         return WithStatus("type_text",
-                            "Refused: never use the browser address bar for searches or navigation. Use the site's visible search bar (type_text target=\"page_field\") or open_url with a known URL.");
+                            "Refused: never use the browser address bar for searches or navigation. Use the site's visible search box with type_text target=\"page_field\" or open_url with a known URL.");
                     }
                     if (!shortcutText && typingTarget == BrowserTypingTarget.PageField)
                     {
@@ -2416,7 +2562,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     {
                         _log("[app] key_press refused: address bar shortcut (never use address bar for searches)");
                         return WithStatus(call.Name,
-                            "Refused: never use the browser address bar to search or navigate (Ctrl+L is refused). Use the site's VISIBLE search bar with type_text target=\"page_field\" (click it first), mouse_move to hover items for extra info, click an item then browser_back to work the list, and open_url for a known URL; when this site has no more items, move to the NEXT bookmarked site.");
+                            "Refused: never use the browser address bar to search or navigate (Ctrl+L is refused). Use the site's visible search box with type_text target=\"page_field\" or open_url with a known URL.");
                     }
                     // A follow-up like "close the tab" starts a fresh request, so no
                     // current task tab exists even though the assistant opened one in the
@@ -2450,14 +2596,14 @@ public sealed class ChatController : INotifyPropertyChanged
                         _log($"[app] {call.Name} refused: no task browser tab");
                         return WithStatus(call.Name,
                             $"Refused: {call.Name} needs this task's own browser tab, and no task tab exists yet. " +
-                            "Open the site first with open_url (which creates the task tab), then use browser_back/browser_forward there.");
+                            "Create it with open_url.");
                     }
                     if (PcTools.IsLayoutShortcut(keys))
                     {
                         _log($"[app] {call.Name} refused: browser layout shortcut");
                         return WithStatus(call.Name,
-                            "Refused: do not change the browser's layout (bookmarks/history sidebar or bookmarks toolbar). " +
-                            "Call list_bookmarks to read the bookmarks or list_history to read history; the user's browser layout must stay as it was.");
+                            "Refused: do not change the browser's layout (bookmarks/history sidebar or bookmarks toolbar); " +
+                            "the user's browser layout must stay as it was.");
                     }
                     var keyConflict = PcTools.InputTargetConflict(WindowTools.ForegroundHandle());
                     if (keyConflict is not null && !PcTools.IsTabCreateShortcut(keys))
@@ -2624,6 +2770,12 @@ public sealed class ChatController : INotifyPropertyChanged
                     RememberScreenshotRegion(region, scrollResult);
                     LogActionOutcome(call, scrollResult);
                     return WithStatusAndPageHistory("scroll_at", scrollResult);
+                }
+                case "search_training":
+                {
+                    var query = GetStringArg(call.Arguments, "query");
+                    _log($"[app] search_training: \"{query}\"");
+                    return TrainingIntegration.SearchTrainingText(_trainingStore, query, _log);
                 }
                 case "search_resources":
                 {
@@ -2862,7 +3014,7 @@ public sealed class ChatController : INotifyPropertyChanged
         catch (Exception ex)
         {
             _log($"[app] {call.Name} failed: {ex.Message}");
-            SetActionStatus($"✗ {call.Name}: {ex.Message}");
+            if (recordDesktopReplyState) SetActionStatus($"✗ {call.Name}: {ex.Message}");
             return $"Error: {call.Name} failed: {ex.Message}";
         }
     }

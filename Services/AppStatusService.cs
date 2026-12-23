@@ -42,6 +42,20 @@ public static class AppStatusService
     public static long TotalPromptTokens { get; private set; }
     public static long TotalCompletionTokens { get; private set; }
 
+    /// <summary>
+    /// Drops the "last request" token counters shown by the Status context gauge, without
+    /// touching the run totals. Called when the conversation is cleared so the gauge does
+    /// not keep displaying a prompt from the discarded conversation until the next request.
+    /// </summary>
+    public static void ResetLastTokenUsage()
+    {
+        lock (Gate)
+        {
+            LastPromptTokens = null;
+            LastCompletionTokens = null;
+        }
+    }
+
     // LAN web totals.
     public static long WebMessages { get; private set; }
     public static long WebCharsStreamed { get; private set; }

@@ -50,6 +50,7 @@ public partial class ConfirmDialog : Window
         // must not leave focus on this app's chat/owner window for the caller's next input.
         var foregroundBefore = WindowTools.ForegroundHandle();
         var dialog = new ConfirmDialog(title, detail, showEverything, approveText, denyText) { Owner = owner };
+        WindowSettings.ApplyAlwaysOnTop(dialog);
         dialog.ShowDialog();
         if (foregroundBefore != IntPtr.Zero &&
             WindowTools.ForegroundHandle() != foregroundBefore &&

@@ -56,7 +56,7 @@ internal static class BrowserPageInfo
             var root = AutomationElement.FromHandle(hwnd);
             if (root is null) return null;
 
-            var element = FindAddressBarElement(root, cancellationToken);
+            var element = FindAddressBarElement(root, hwnd, cancellationToken);
             if (element is null) return null;
 
             if (cancellationToken.IsCancellationRequested) return null;
@@ -74,38 +74,144 @@ internal static class BrowserPageInfo
         }
     }
 
+    // Chrome/Edge/Firefox expose their address bar near the top of the browser chrome.
+    // Walking only that shallow, non-Document part of the tree is fast even when the open
+    // page has a huge website UIA tree (YouTube etc.), where a single FindAll(Descendants)
+    // over ids could block and time out -> address "Unknown".
+    private const int MaxAddressBarNodes = 1200;
+    private const int MaxAddressBarDepth = 16;
+
     /// <summary>
     /// The address-bar element of the browser window, returned even when its value is empty
-    /// (a new tab's address bar holds no text). One descendant scan for any of the known ids:
-    /// four separate FindFirst calls walk the whole automation tree four times on a slow
-    /// browser. The first match may be a non-editable element of the same id, so scan a few
-    /// and use the first that actually supports ValuePattern (which writing also requires -
-    /// a read without a value and a write share the same finder). Honors
-    /// <paramref name="cancellationToken"/> between UIA calls.
+    /// (a new tab's address bar holds no text). Walks the browser chrome breadth-first,
+    /// skipping page Document subtrees (which can be enormous and are not browser chrome),
+    /// matches the known browser AutomationIds first, then falls back to a wide Edit/ComboBox
+    /// in the window's top chrome band that supports ValuePattern. Honors cancellation between
+    /// UIA calls; the caller's timeout still bounds the whole read.
     /// </summary>
-    private static AutomationElement? FindAddressBarElement(AutomationElement root, CancellationToken cancellationToken)
+    private static AutomationElement? FindAddressBarElement(
+        AutomationElement root, IntPtr hwnd, CancellationToken cancellationToken)
     {
         if (cancellationToken.IsCancellationRequested) return null;
-        var conditions = new Condition[AddressBarAutomationIds.Length];
-        for (var i = 0; i < AddressBarAutomationIds.Length; i++)
-        {
-            conditions[i] = new PropertyCondition(AutomationElement.AutomationIdProperty, AddressBarAutomationIds[i]);
-        }
 
-        var elements = root.FindAll(TreeScope.Descendants, new OrCondition(conditions));
-        var scanned = 0;
-        foreach (AutomationElement element in elements)
+        AutomationElement? fallback = null;
+        var queue = new Queue<(AutomationElement Element, int Depth)>();
+        queue.Enqueue((root, 0));
+        var visited = 0;
+        while (queue.Count > 0 && visited < MaxAddressBarNodes)
         {
             if (cancellationToken.IsCancellationRequested) return null;
-            if (++scanned > 10) break;
+            var (current, depth) = queue.Dequeue();
+            visited++;
 
-            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) && pattern is ValuePattern)
+            ControlType? controlType = null;
+            try { controlType = current.Current.ControlType; }
+            catch { continue; }
+
+            // Page content lives under a Document element. Never descend into it: it is
+            // large, changes constantly and any edit field there is a site field, not the
+            // address bar.
+            if (controlType == ControlType.Document) continue;
+
+            string automationId = "";
+            try { automationId = current.Current.AutomationId ?? ""; }
+            catch { /* keep looking */ }
+
+            var idMatches = AddressBarAutomationIds.Any(id =>
+                string.Equals(id, automationId, StringComparison.OrdinalIgnoreCase)) ||
+                automationId.Contains("urlbar", StringComparison.OrdinalIgnoreCase) ||
+                automationId.Contains("omnibox", StringComparison.OrdinalIgnoreCase);
+            var canBeBar = idMatches ||
+                           controlType == ControlType.Edit || controlType == ControlType.ComboBox;
+            var hasValue = canBeBar && HasValuePattern(current);
+
+            if (hasValue && idMatches) return current;
+            if (fallback is null && hasValue &&
+                IsLikelyAddressBarCandidate(current, controlType, hwnd, cancellationToken))
             {
-                return element;
+                fallback = current;
+            }
+
+            if (depth >= MaxAddressBarDepth) continue;
+            AutomationElement? child;
+            try { child = TreeWalker.ControlViewWalker.GetFirstChild(current); }
+            catch { child = null; }
+            while (child is not null)
+            {
+                if (cancellationToken.IsCancellationRequested) return null;
+                queue.Enqueue((child, depth + 1));
+                try { child = TreeWalker.ControlViewWalker.GetNextSibling(child); }
+                catch { child = null; }
             }
         }
 
-        return null;
+        return fallback;
+    }
+
+    private static bool HasValuePattern(AutomationElement element)
+    {
+        try
+        {
+            return element.TryGetCurrentPattern(ValuePattern.Pattern, out var raw) && raw is ValuePattern;
+        }
+        catch
+        {
+            return false; // unavailable on this element
+        }
+    }
+
+    /// <summary>
+    /// Fallback recognition for a browser whose address bar uses an unknown AutomationId:
+    /// an Edit/ComboBox in the top chrome band, not inside page content, spanning a
+    /// meaningful part of the window width (the omnibox/urlbar, not a bookmark or toolbar
+    /// button). Page Document descendants are skipped before this is called.
+    /// </summary>
+    private static bool IsLikelyAddressBarCandidate(
+        AutomationElement element, ControlType? controlType, IntPtr hwnd,
+        CancellationToken cancellationToken)
+    {
+        if (controlType != ControlType.Edit && controlType != ControlType.ComboBox)
+        {
+            return false;
+        }
+
+        var windowRect = WindowTools.TryGetWindowRect(hwnd);
+        if (windowRect is null || windowRect.Value.Width <= 0 || windowRect.Value.Height <= 0)
+        {
+            return false;
+        }
+        System.Windows.Rect rect;
+        try { rect = element.Current.BoundingRectangle; }
+        catch { return false; }
+        if (rect.IsEmpty || rect.Width < Math.Max(120, windowRect.Value.Width * 0.22) ||
+            rect.Height < 12)
+        {
+            return false;
+        }
+
+        var window = windowRect.Value;
+        var topBand = Math.Min(200, Math.Max(80, window.Height * 0.22));
+        if (rect.Top < window.Top - 6 || rect.Top > window.Top + topBand) return false;
+        if (rect.Left < window.Left - 6 || rect.Right > window.Right + 6) return false;
+        if (cancellationToken.IsCancellationRequested) return false;
+
+        // The bar must not be inside a page Document subtree (a site search field low in
+        // the top band is still page content). We already skip Documents while walking,
+        // but keep the check defensive for callers that pass a candidate directly.
+        try
+        {
+            AutomationElement? parent = TreeWalker.ControlViewWalker.GetParent(element);
+            for (var depth = 0; parent is not null && depth < 24; depth++)
+            {
+                if (cancellationToken.IsCancellationRequested) return false;
+                if (parent.Current.ControlType == ControlType.Document) return false;
+                if (parent.Current.NativeWindowHandle == hwnd.ToInt32()) break;
+                parent = TreeWalker.ControlViewWalker.GetParent(parent);
+            }
+        }
+        catch { /* fall through: the caller already skipped Documents */ }
+
+        return true;
     }
 
     /// <summary>Outcome of writing a URL into a browser's address bar.</summary>
@@ -158,7 +264,7 @@ internal static class BrowserPageInfo
             var root = AutomationElement.FromHandle(hwnd);
             if (root is null) return AddressBarWriteResult.NotFound;
 
-            var element = FindAddressBarElement(root, cancellationToken);
+            var element = FindAddressBarElement(root, hwnd, cancellationToken);
             if (element is null) return AddressBarWriteResult.NotFound;
 
             if (cancellationToken.IsCancellationRequested) return AddressBarWriteResult.Failed;
@@ -769,7 +875,7 @@ internal static class BrowserPageInfo
             var topBound = window.Top;
             System.Windows.Rect addressBarRect = System.Windows.Rect.Empty;
             if (cancellationToken.IsCancellationRequested) return null;
-            var addressBar = FindAddressBarElement(root, cancellationToken);
+            var addressBar = FindAddressBarElement(root, hwnd, cancellationToken);
             if (addressBar is not null)
             {
                 try { addressBarRect = addressBar.Current.BoundingRectangle; }

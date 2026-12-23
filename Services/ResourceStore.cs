@@ -231,7 +231,9 @@ public sealed class ResourceStore
             {
                 try
                 {
-                    entries.Add((Path.GetRelativePath(folder, path).Replace('\\', '/'), path));
+                    var relative = Path.GetRelativePath(folder, path).Replace('\\', '/');
+                    if (IsTrainingPath(folder, path, relative)) continue;
+                    entries.Add((relative, path));
                 }
                 catch
                 {
@@ -304,6 +306,37 @@ public sealed class ResourceStore
         }
 
         return new ResourceScan(documents, signature.ToString(), skipped);
+    }
+
+    /// <summary>
+    /// True when a file lives inside the configured Training folder or under a directory named
+    /// "Training" inside the Resources root. Training is a separate root and must never be
+    /// indexed as reference material, even when it sits under Resources.
+    /// </summary>
+    private static bool IsTrainingPath(string resourcesFolder, string fullPath, string relativePath)
+    {
+        foreach (var segment in relativePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (string.Equals(segment, SettingsService.DefaultTrainingFolderName, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        try
+        {
+            var training = SettingsService.CurrentTrainingFolder;
+            if (string.IsNullOrWhiteSpace(training)) return false;
+            var excluded = Path.GetFullPath(training);
+            var excludedPrefix = excluded.EndsWith(Path.DirectorySeparatorChar)
+                ? excluded
+                : excluded + Path.DirectorySeparatorChar;
+            return Path.GetFullPath(fullPath).StartsWith(excludedPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>The per-folder summary the reload paths log; wording unchanged.</summary>
@@ -405,11 +438,11 @@ public sealed class ResourceStore
 
         if (hits.Count == 0)
         {
-            return $"No resources match \"{Echo(query)}\". Available resources:\n" + CatalogList(documents);
+            return $"No resources match \"{Echo(query)}\". Do not guess from the file titles; try search_resources with different keywords. Available resources:\n" + CatalogList(documents);
         }
 
         var builder = new StringBuilder();
-        builder.AppendLine($"Reference material matching \"{Echo(query)}\" (from the Resources folder, checked first), most relevant first:");
+        builder.AppendLine($"Reference material matching \"{Echo(query)}\" (from the Resources folder, checked first), most relevant first. Use only this excerpt text; call read_resource for more of a matching file:");
         foreach (var hit in hits.Take(3))
         {
             builder.AppendLine();
@@ -520,6 +553,8 @@ public sealed class ResourceStore
             $"Reference material: the user's Resources folder on this PC (including all subfolders) has {documents.Count} file(s). " +
             "The files are indexed recursively, not loaded: always check them before web search or general knowledge. " +
             "Use search_resources(\"keywords\") to find passages, then read_resource(path, offset) to read a file in chunks. " +
+            "Answer from the returned document text only - never invent steps, menu names or values from file titles. " +
+            "If the excerpt is not enough, use read_resource on the matching section (continuing with the offset shown) before answering. " +
             "If the folder has no answer, use web_search; if that also gives no clear answer, say you don't know.");
         var remaining = budgetChars - builder.Length;
 
@@ -724,9 +759,20 @@ public sealed class ResourceStore
         var expanded = new List<string>(terms);
         foreach (var term in terms)
         {
-            if (term.Length > 4 && term.EndsWith('s') && !expanded.Contains(term[..^1]))
+            if (term.Length > 3 && term.EndsWith('s') && !expanded.Contains(term[..^1]))
             {
                 expanded.Add(term[..^1]);
+            }
+
+            // Add common verb/gerund stems ("programming" -> "program",
+            // "configuring" -> "configur", "settings" -> "setting") so the
+            // model's wording still matches the manual's wording.
+            foreach (var suffix in new[] { "ing", "ed", "tion" })
+            {
+                if (term.Length <= suffix.Length + 2 || !term.EndsWith(suffix, StringComparison.Ordinal)) continue;
+                var stem = term[..^suffix.Length];
+                if (stem.Length > 2 && stem[^1] == stem[^2]) stem = stem[..^1];
+                if (stem.Length >= 3 && !expanded.Contains(stem)) expanded.Add(stem);
             }
 
             if (Synonyms.TryGetValue(term, out var synonyms))
@@ -773,11 +819,11 @@ public sealed class ResourceStore
         return score;
     }
 
-    private static int CountOccurrences(string haystack, string needle)
+    private static int CountOccurrences(string haystack, string needle, int cap = 20)
     {
         var count = 0;
         var index = 0;
-        while (count < 20 && (index = haystack.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
+        while (count < cap && (index = haystack.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
         {
             count++;
             index += Math.Max(1, needle.Length);
@@ -791,42 +837,70 @@ public sealed class ResourceStore
         if (maxChars <= 0) return "";
         if (text.Length <= maxChars) return text;
 
-        // Anchor on the occurrence whose neighbourhood contains the most distinct query
-        // terms (then the rarest term), not merely the first mention of a common term
-        // like a product name that appears on every page.
+        // Score every candidate window around each query-term occurrence and pick
+        // the best one. This avoids the old "first occurrence of a common term"
+        // bias, which often selected a table of contents or a cover notice instead
+        // of the manual body where the actual instructions are.
+        var distinctTerms = terms.Where(t => t.Length > 0).Distinct().ToList();
         var bestIndex = -1;
-        var bestDensity = -1;
-        var bestRarity = int.MaxValue;
-        foreach (var term in terms)
-        {
-            var idx = lowerText.IndexOf(term, StringComparison.Ordinal);
-            if (idx < 0) continue;
+        var bestScore = int.MinValue;
 
-            var windowStart = Math.Max(0, idx - 400);
-            var windowEnd = Math.Min(lowerText.Length, idx + 800);
-            var window = lowerText.Substring(windowStart, windowEnd - windowStart);
-            var density = terms.Count(t => window.Contains(t));
-            var rarity = CountOccurrences(lowerText, term);
-            if (density > bestDensity || (density == bestDensity && rarity < bestRarity))
+        foreach (var term in distinctTerms)
+        {
+            var occurrence = 0;
+            var index = 0;
+            while (occurrence++ < 80 &&
+                   (index = lowerText.IndexOf(term, index, StringComparison.Ordinal)) >= 0)
             {
-                bestDensity = density;
-                bestRarity = rarity;
-                bestIndex = idx;
+                var start = Math.Max(0, Math.Min(lowerText.Length - 1, index - maxChars / 3));
+                var end = Math.Min(text.Length, start + maxChars);
+                var window = lowerText[start..end];
+
+                var score = 0;
+                foreach (var candidateTerm in distinctTerms)
+                {
+                    var count = CountOccurrences(window, candidateTerm, cap: 6);
+                    if (count == 0) continue;
+                    score += 12 + Math.Min(count, 6) * 2;
+                }
+
+                if (window.Length > 0)
+                {
+                    // Table-of-contents / cover pages are usually many short lines
+                    // with dot leaders and page numbers. Penalize those so a body
+                    // paragraph with the same words wins.
+                    var lines = window.Split('\n');
+                    var shortLines = lines.Count(l =>
+                    {
+                        var trimmed = l.Trim();
+                        return trimmed.Length is > 0 and < 35;
+                    });
+                    if (lines.Length >= 6 && shortLines * 2 > lines.Length) score -= 35;
+                    score -= Regex.Matches(window, @"\.{4,}").Count * 12;
+                }
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestIndex = index;
+                }
+
+                index += Math.Max(1, term.Length);
             }
         }
 
         if (bestIndex < 0) return text[..maxChars].Trim() + " …";
 
-        var start = Math.Max(0, bestIndex - maxChars / 3);
-        if (start > 0)
+        var excerptStart = Math.Max(0, bestIndex - maxChars / 3);
+        if (excerptStart > 0)
         {
-            var space = text.IndexOf(' ', start);
-            if (space > start && space < bestIndex) start = space + 1;
+            var space = text.IndexOf(' ', excerptStart);
+            if (space > excerptStart && space < bestIndex) excerptStart = space + 1;
         }
 
-        var length = Math.Min(maxChars, text.Length - start);
-        var excerpt = text.Substring(start, length).Trim();
-        return (start > 0 ? "… " : "") + excerpt + (start + length < text.Length ? " …" : "");
+        var length = Math.Min(maxChars, text.Length - excerptStart);
+        var excerpt = text.Substring(excerptStart, length).Trim();
+        return (excerptStart > 0 ? "… " : "") + excerpt + (excerptStart + length < text.Length ? " …" : "");
     }
 
     // ---------------------------------------------------------------------

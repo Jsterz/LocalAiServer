@@ -14,13 +14,10 @@ public sealed class AppSettings
     /// <summary>Auto-discovered llama-server.exe path.</summary>
     public string LlamaExePath { get; set; } = "";
 
-    /// <summary>Auto-discovered ollama.exe path.</summary>
-    public string OllamaExePath { get; set; } = "";
-
     /// <summary>Auto-discovered Strata launcher path (installed from the AI panel; shown there as installed).</summary>
     public string StrataExePath { get; set; } = "";
 
-    /// <summary>Selected engine (Basalt/LlamaCpp/Ollama), auto-detected on startup when empty.</summary>
+    /// <summary>Selected engine (Basalt/LlamaCpp), auto-detected on startup when empty.</summary>
     public string EngineKind { get; set; } = "";
 
     // ---- AI source: local engine vs remote (cloud) OpenAI-compatible API ----
@@ -74,6 +71,12 @@ public sealed class AppSettings
 
     /// <summary>Reference-material folder (manuals/notes), indexed on demand and checked first. Defaults to Resources next to the exe (stored relative, resolved on load).</summary>
     public string ResourcesFolder { get; set; } = "";
+
+    /// <summary>
+    /// Training folder (skills/reflections), a separate root never indexed by ResourceStore.
+    /// Defaults to Training next to the exe (stored relative, resolved on load).
+    /// </summary>
+    public string TrainingFolder { get; set; } = "Training";
     public string LastModelPath { get; set; } = "";
 
     public int Port { get; set; } = 8080;
@@ -131,7 +134,18 @@ public sealed class AppSettings
     /// </summary>
     public int ChatHistoryMessageLimit { get; set; } = 120;
     /// <summary>Stock system prompt (web search is always on).</summary>
-    public const string DefaultSystemPrompt = "You are a helpful assistant on the user's Windows PC with live web search. Answer briefly and directly in plain text with normal capitalization, since the chat window shows Markdown symbols as clutter. Start list items with \"- \". Say if you're unsure.";
+    public const string DefaultSystemPrompt =
+        "You are a helpful assistant on the user's Windows PC with live web search. Answer briefly, directly, and say if you're unsure.\n\n" +
+        "Output clean plain text only\u2014never use Markdown (no *, #, `, or tables), even if sources do. Use normal capitalization.\n\n" +
+        "Formatting:\n" +
+        "- Lead with the answer in 1\u20132 short sentences. Use no lists or headings for simple questions.\n" +
+        "- Separate short paragraphs with a blank line.\n" +
+        "- Put group headings on their own line ending with a colon.\n" +
+        "- Use \"- \" for lists and \"1. \" for ordered steps. Avoid deep nesting.\n" +
+        "- Format settings or terms as \"Name: explanation\".";
+
+    /// <summary>Previous stock prompt, kept so saved copies migrate to the current wording.</summary>
+    public const string PreviousPlainTextSystemPrompt = "You are a helpful assistant on the user's Windows PC with live web search. Answer briefly and directly in plain text with normal capitalization, since the chat window shows Markdown symbols as clutter. Start list items with \"- \". Say if you're unsure.";
 
     /// <summary>Previous structured Online-mode stock prompt, kept so saved copies migrate to the current wording.</summary>
     public const string LegacyBrevitySystemPromptOnline = """
@@ -253,6 +267,7 @@ public sealed class AppSettings
     /// <summary>True when the system prompt is a stock default rather than user-customized.</summary>
     public bool SystemPromptIsDefault =>
         string.Equals(SystemPrompt, DefaultSystemPrompt, StringComparison.Ordinal) ||
+        string.Equals(SystemPrompt, PreviousPlainTextSystemPrompt, StringComparison.Ordinal) ||
         string.Equals(SystemPrompt, LegacyBrevitySystemPromptOnline, StringComparison.Ordinal) ||
         string.Equals(SystemPrompt, LegacyBrevitySystemPromptOffline, StringComparison.Ordinal) ||
         string.Equals(SystemPrompt, PriorBriefSystemPromptOnline, StringComparison.Ordinal) ||
@@ -289,7 +304,7 @@ public sealed class AppSettings
     /// </summary>
     public bool WebChatEnabled { get; set; } = true;
 
-    /// <summary>Port for the network chat page; kept distinct from the engine port (8080/11434).</summary>
+    /// <summary>Port for the network chat page; kept distinct from the engine port (8080).</summary>
     public int WebChatPort { get; set; } = 8081;
 
     /// <summary>Serve the browser page over HTTPS with a runtime-generated self-signed certificate (browsers warn once). Off by default.</summary>
@@ -317,6 +332,17 @@ public sealed class AppSettings
     /// names plus a Key enum name.
     /// </summary>
     public string QuickChatHotkey { get; set; } = "Ctrl+Shift+OemTilde";
+
+    /// <summary>"OverviewZoom" (default): downscaled overview plus native-resolution crops. "NativeFullMonitor": native full-resolution every frame.</summary>
+    public const string VisionModeOverviewZoom = "OverviewZoom";
+    public const string VisionModeNativeFullMonitor = "NativeFullMonitor";
+    public const int DefaultVisionOverviewMaxSide = 1280;
+
+    /// <summary>Vision capture mode: "OverviewZoom" (default) or "NativeFullMonitor" (native full-res every frame).</summary>
+    public string VisionMode { get; set; } = VisionModeOverviewZoom;
+
+    /// <summary>Longest side (px) of the overview/crop images sent to the vision model; 320-8192 (default 1280).</summary>
+    public int VisionOverviewMaxSide { get; set; } = DefaultVisionOverviewMaxSide;
 
     /// <summary>
     /// UI colour theme name (see ThemeCatalog): "Default" is the original dark

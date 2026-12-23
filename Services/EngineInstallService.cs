@@ -35,8 +35,42 @@ public static class EngineInstallCatalog
     {
         InstallableEngine.LlamaCpp => "Vulkan / CPU",
         InstallableEngine.Strata => "NVIDIA / AMD",
-        _ => "Blackwell GPU + CUDA 13"
+        _ => "NVIDIA RTX 30/40/50 + CUDA 13"
     };
+
+    /// <summary>
+    /// Badge text for this PC: Basalt names the detected RTX series when compatible,
+    /// or states the requirement when the card is not an NVIDIA RTX 30/40/50 GPU.
+    /// </summary>
+    public static string BadgeFor(InstallableEngine engine, PcHardwareProfile hardware)
+    {
+        if (engine != InstallableEngine.Basalt) return Badge(engine);
+        if (!hardware.IsNvidia || !hardware.HasDiscreteGpu)
+            return "Requires NVIDIA RTX 30/40/50 + CUDA 13";
+
+        return hardware.NvidiaSeries switch
+        {
+            NvidiaGpuSeries.Rtx30 => $"{ShortGpuName(hardware)} (Ampere) + CUDA 13",
+            NvidiaGpuSeries.Rtx40 => $"{ShortGpuName(hardware)} (Ada) + CUDA 13",
+            NvidiaGpuSeries.Rtx50 => $"{ShortGpuName(hardware)} (Blackwell) + CUDA 13",
+            _ => "Requires NVIDIA RTX 30/40/50 + CUDA 13"
+        };
+    }
+
+    private static string ShortGpuName(PcHardwareProfile hardware)
+    {
+        var name = (hardware.GpuName ?? "").Trim();
+        foreach (var prefix in new[] { "NVIDIA GeForce ", "NVIDIA ", "GeForce " })
+        {
+            if (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                name = name[prefix.Length..];
+                break;
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(name) ? "RTX GPU" : name;
+    }
 
     public static string TargetFolderName(InstallableEngine engine) => engine switch
     {
@@ -78,6 +112,7 @@ public sealed class EngineInstallService
 
         var root = Path.GetFullPath(installRoot);
         Directory.CreateDirectory(root);
+        CleanupBrokenEngineFiles(engine, root);
 
         return engine switch
         {
@@ -86,6 +121,81 @@ public sealed class EngineInstallService
             InstallableEngine.Strata => await InstallStrataAsync(root, progress, ct).ConfigureAwait(false),
             _ => throw new ArgumentOutOfRangeException(nameof(engine))
         };
+    }
+
+    /// <summary>
+    /// Removes old half-finished/broken engine files before a fresh install: stale
+    /// ".install-*" staging folders, the engine's target folder (the caller only installs
+    /// when no usable engine was detected), and other folders under the Engines root
+    /// that contain only an unusable copy of this engine's executable. Folders holding a
+    /// usable executable are left alone.
+    /// </summary>
+    internal static void CleanupBrokenEngineFiles(InstallableEngine engine, string installRoot)
+    {
+        var root = Path.GetFullPath(installRoot);
+        if (!Directory.Exists(root)) return;
+
+        try
+        {
+            foreach (var staging in Directory.EnumerateDirectories(root, ".install-*"))
+            {
+                TryDeleteDirectory(staging);
+            }
+        }
+        catch
+        {
+            // Best effort stale-staging cleanup.
+        }
+
+        var targetName = EngineInstallCatalog.TargetFolderName(engine);
+        var target = Path.Combine(root, targetName);
+        try
+        {
+            if (Directory.Exists(target)) DeleteDirectoryTree(target);
+            else if (File.Exists(target))
+            {
+                ClearAttributes(target);
+                File.Delete(target);
+            }
+        }
+        catch
+        {
+            // The install below reports any real access problem on the target folder.
+        }
+
+        var exeNames = engine switch
+        {
+            InstallableEngine.Basalt => new[] { "basalt.exe" },
+            InstallableEngine.LlamaCpp => new[] { "llama-server.exe" },
+            InstallableEngine.Strata => new[] { "strata.exe", "strata.cmd" },
+            _ => Array.Empty<string>()
+        };
+        if (exeNames.Length == 0) return;
+
+        try
+        {
+            foreach (var dir in Directory.EnumerateDirectories(root))
+            {
+                if (string.Equals(Path.GetFileName(dir), targetName, StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    var candidates = exeNames
+                        .SelectMany(name => Directory.EnumerateFiles(dir, name, SearchOption.AllDirectories))
+                        .ToList();
+                    if (candidates.Count == 0) continue;
+                    if (candidates.Any(EngineCatalog.IsUsableExecutableFile)) continue;
+                    DeleteDirectoryTree(dir);
+                }
+                catch
+                {
+                    // Leave anything that cannot be inspected/removed; the fresh install proceeds.
+                }
+            }
+        }
+        catch
+        {
+            // Best effort broken-folder cleanup.
+        }
     }
 
     /// <summary>
@@ -171,30 +281,394 @@ public sealed class EngineInstallService
         }
     }
 
+    private const string DefaultBasaltCudaVersion = "13.0.2";
+    private const int DefaultBasaltMinDriverMajor = 580;
+
+    /// <summary>
+    /// Checks whether this PC can run Basalt: NVIDIA RTX 30/40/50 series (plus the
+    /// VRAM/RAM floor) and, when known, a driver at or above <paramref name="minDriverMajor"/>. Returns null when supported.
+    /// </summary>
+    internal static string? CheckBasaltCompatibility(PcHardwareProfile hardware, int minDriverMajor = 0)
+    {
+        if (!hardware.IsNvidia || !hardware.HasDiscreteGpu)
+        {
+            var detected = string.IsNullOrWhiteSpace(hardware.GpuName) ? "no NVIDIA GPU detected" : hardware.GpuName;
+            return $"Basalt requires an NVIDIA RTX 30, 40 or 50 series graphics card ({detected}). " +
+                   "Install Basalt on a supported PC, or use llama.cpp on this PC.";
+        }
+
+        if (!hardware.SupportsBasaltArchitecture)
+        {
+            var series = hardware.NvidiaSeries switch
+            {
+                NvidiaGpuSeries.Rtx20 => "RTX 20 series is not supported",
+                NvidiaGpuSeries.Other => "unsupported NVIDIA GPU",
+                _ => "unknown NVIDIA GPU"
+            };
+            return $"Basalt supports NVIDIA RTX 30, 40 and 50 series cards " +
+                   $"({hardware.GpuName}: {series}). Use llama.cpp on this PC instead.";
+        }
+
+        if (hardware.VramGb > 0 && hardware.VramGb < EngineLaunchTuning.MinBasaltVramGb)
+        {
+            return $"Basalt needs at least {EngineLaunchTuning.MinBasaltVramGb:0} GB of VRAM; " +
+                   $"this GPU has {hardware.VramGb:0.#} GB.";
+        }
+
+        if (hardware.RamGb > 0 && hardware.RamGb < EngineLaunchTuning.MinBasaltRamGb)
+        {
+            return $"Basalt needs at least {EngineLaunchTuning.MinBasaltRamGb:0} GB of system RAM; " +
+                   $"this PC has {hardware.RamGb:0.#} GB.";
+        }
+
+        if (minDriverMajor > 0)
+        {
+            var driver = PcHardware.NvidiaDriverMajor(hardware.DriverVersion);
+            if (driver > 0 && driver < minDriverMajor)
+            {
+                return $"The NVIDIA driver ({hardware.DriverVersion}) is too old for this Basalt release; " +
+                       $"install R{minDriverMajor} or newer and try again.";
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Picks the Basalt Windows x64 archive that matches this card: architecture-tagged
+    /// builds (sm_86/sm_89/sm_120 or ampere/ada/blackwell/rtx30/rtx40/rtx50) are preferred
+    /// when the release offers them; otherwise the generic windows-x64 archive is used.
+    /// </summary>
+    internal static GitHubAsset? SelectBasaltAsset(IEnumerable<GitHubAsset> assets, PcHardwareProfile hardware)
+    {
+        var candidates = assets
+            .Where(a => a.Name.StartsWith("basalt-", StringComparison.OrdinalIgnoreCase) &&
+                        a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                        a.Name.Contains("windows-x64", StringComparison.OrdinalIgnoreCase) &&
+                        !a.Name.Contains("windows-arm64", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (candidates.Count == 0) return null;
+
+        var tokens = new List<string>();
+        switch (hardware.NvidiaSeries)
+        {
+            case NvidiaGpuSeries.Rtx30:
+                tokens.AddRange(["sm_86", "sm86", "ampere", "rtx30"]);
+                break;
+            case NvidiaGpuSeries.Rtx40:
+                tokens.AddRange(["sm_89", "sm89", "ada", "rtx40"]);
+                break;
+            case NvidiaGpuSeries.Rtx50:
+                tokens.AddRange(["sm_120", "sm120", "blackwell", "rtx50"]);
+                break;
+        }
+        if (hardware.ComputeCapabilityMajor > 0)
+        {
+            var cc = $"{hardware.ComputeCapabilityMajor}{hardware.ComputeCapabilityMinor}";
+            tokens.Add($"sm_{cc}");
+            tokens.Add($"sm{cc}");
+        }
+
+        GitHubAsset? best = null;
+        var bestScore = int.MinValue;
+        foreach (var asset in candidates)
+        {
+            var score = 10; // generic windows-x64 archive
+            if (tokens.Any(t => asset.Name.Contains(t, StringComparison.OrdinalIgnoreCase)))
+            {
+                score += 100;
+            }
+            else if (asset.Name.Contains("sm_", StringComparison.OrdinalIgnoreCase) ||
+                     asset.Name.Contains("sm8", StringComparison.OrdinalIgnoreCase) ||
+                     asset.Name.Contains("sm9", StringComparison.OrdinalIgnoreCase) ||
+                     asset.Name.Contains("sm12", StringComparison.OrdinalIgnoreCase) ||
+                     asset.Name.Contains("ampere", StringComparison.OrdinalIgnoreCase) ||
+                     asset.Name.Contains("ada", StringComparison.OrdinalIgnoreCase) ||
+                     asset.Name.Contains("blackwell", StringComparison.OrdinalIgnoreCase) ||
+                     asset.Name.Contains("rtx30", StringComparison.OrdinalIgnoreCase) ||
+                     asset.Name.Contains("rtx40", StringComparison.OrdinalIgnoreCase) ||
+                     asset.Name.Contains("rtx50", StringComparison.OrdinalIgnoreCase))
+            {
+                score -= 50; // a build for another architecture
+            }
+
+            if (hardware.NvidiaSeries == NvidiaGpuSeries.Rtx50 &&
+                asset.Name.Contains("cuda12", StringComparison.OrdinalIgnoreCase))
+            {
+                score -= 100;
+            }
+            else if (hardware.NvidiaSeries != NvidiaGpuSeries.Rtx50 &&
+                     asset.Name.Contains("cuda12", StringComparison.OrdinalIgnoreCase) &&
+                     asset.Name.Contains("cuda13", StringComparison.OrdinalIgnoreCase) == false)
+            {
+                // CUDA 12 builds still run on RTX 30/40; leave neutral.
+            }
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = asset;
+            }
+        }
+
+        return best;
+    }
+
+    internal static string BasaltCudaVersionFor(BasaltReleaseMetadata? metadata, GitHubAsset? selectedAsset)
+    {
+        if (metadata is not null && selectedAsset is not null)
+        {
+            var matched = metadata.Assets.FirstOrDefault(a =>
+                string.Equals(a.Name, selectedAsset.Name, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrWhiteSpace(matched?.CudaVersion)) return matched!.CudaVersion!;
+        }
+        return DefaultBasaltCudaVersion;
+    }
+
+    internal static int ParseCudaMajor(string? cudaVersion)
+    {
+        if (string.IsNullOrWhiteSpace(cudaVersion)) return 0;
+        var first = cudaVersion.Split('.', StringSplitOptions.RemoveEmptyEntries)[0];
+        return int.TryParse(first, System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture, out var major)
+            ? major
+            : 0;
+    }
+
+    internal static string[] CudaCublasDllNames(string? cudaVersion)
+    {
+        var major = ParseCudaMajor(cudaVersion);
+        return major > 0
+            ? [$"cublas64_{major}.dll", $"cublasLt64_{major}.dll"]
+            : [];
+    }
+
+    /// <summary>Reads libcublas.windows-x86_64.relative_path from NVIDIA's CUDA redist JSON.</summary>
+    internal static string? ParseCudaCublasZipPath(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.TryGetProperty("libcublas", out var libcublas) &&
+                libcublas.TryGetProperty("windows-x86_64", out var windows) &&
+                windows.TryGetProperty("relative_path", out var relative) &&
+                relative.ValueKind == JsonValueKind.String)
+            {
+                return relative.GetString();
+            }
+        }
+        catch
+        {
+            // Invalid/partial redist metadata is reported as missing.
+        }
+
+        return null;
+    }
+
     private async Task<string> InstallBasaltAsync(
         string installRoot,
         IProgress<string>? progress,
         CancellationToken ct)
     {
+        var hardware = PcHardware.Detect();
+        progress?.Report("Checking NVIDIA GPU compatibility for Basalt...");
+        var incompatible = CheckBasaltCompatibility(hardware);
+        if (incompatible is not null)
+        {
+            throw new InvalidOperationException(incompatible);
+        }
+
         progress?.Report("Finding the latest Basalt release...");
         var release = await GetJsonAsync<GitHubRelease>(
             "https://api.github.com/repos/jesdga95/basalt/releases/latest", ct).ConfigureAwait(false);
 
-        var asset = release.Assets.FirstOrDefault(a =>
-            a.Name.StartsWith("basalt-", StringComparison.OrdinalIgnoreCase) &&
-            a.Name.EndsWith("-windows-x64.zip", StringComparison.OrdinalIgnoreCase));
+        var metadata = await LoadBasaltMetadataAsync(release, progress, ct).ConfigureAwait(false);
+        var minDriver = metadata?.MinDriver > 0 ? metadata.MinDriver : DefaultBasaltMinDriverMajor;
+        var driverCheck = CheckBasaltCompatibility(hardware, minDriver);
+        if (driverCheck is not null)
+        {
+            throw new InvalidOperationException(driverCheck);
+        }
+
+        var asset = SelectBasaltAsset(release.Assets, hardware);
         if (asset is null)
         {
             throw new InvalidOperationException("The latest Basalt release has no Windows x64 archive.");
         }
 
-        return await DownloadZipAndInstallAsync(
+        var cudaVersion = BasaltCudaVersionFor(metadata, asset);
+        progress?.Report($"Downloading Basalt for {hardware.GpuName} (CUDA {cudaVersion})...");
+        var target = await DownloadZipAndInstallAsync(
             asset.BrowserDownloadUrl,
             installRoot,
             EngineInstallCatalog.TargetFolderName(InstallableEngine.Basalt),
             "Basalt",
             progress,
             ct).ConfigureAwait(false);
+
+        try
+        {
+            await EnsureBasaltCudaLibrariesAsync(target, cudaVersion, progress, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Do not leave a half-complete Basalt install that fails at Start.
+            TryDeleteDirectory(target);
+            throw;
+        }
+
+        return target;
+    }
+
+    private async Task<BasaltReleaseMetadata?> LoadBasaltMetadataAsync(
+        GitHubRelease release,
+        IProgress<string>? progress,
+        CancellationToken ct)
+    {
+        var metadataAsset = release.Assets.FirstOrDefault(a =>
+            string.Equals(a.Name, "release.json", StringComparison.OrdinalIgnoreCase));
+        if (metadataAsset is null) return null;
+
+        try
+        {
+            return await GetJsonAsync<BasaltReleaseMetadata>(metadataAsset.BrowserDownloadUrl, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            progress?.Report("Release metadata unavailable; using default Basalt requirements.");
+            return null;
+        }
+    }
+
+    private async Task EnsureBasaltCudaLibrariesAsync(
+        string installTarget,
+        string cudaVersion,
+        IProgress<string>? progress,
+        CancellationToken ct)
+    {
+        var dllNames = CudaCublasDllNames(cudaVersion);
+        if (dllNames.Length == 0) return;
+
+        var exe = Directory.EnumerateFiles(installTarget, "basalt.exe", SearchOption.AllDirectories).FirstOrDefault();
+        var exeDir = exe is null ? installTarget : Path.GetDirectoryName(exe) ?? installTarget;
+
+        // Already beside basalt.exe (from an earlier install) or available on PATH/CUDA install?
+        if (dllNames.All(name => File.Exists(Path.Combine(exeDir, name)))) return;
+        if (FindExistingCudaCublasDir(dllNames) is not null) return;
+
+        var major = ParseCudaMajor(cudaVersion);
+        progress?.Report($"Downloading CUDA {major} cuBLAS runtime for Basalt...");
+        var redistJson = await GetTextAsync(
+            $"https://developer.download.nvidia.com/compute/cuda/redist/redistrib_{cudaVersion}.json", ct)
+            .ConfigureAwait(false);
+        var relativePath = ParseCudaCublasZipPath(redistJson)
+            ?? throw new InvalidOperationException(
+                $"Could not find the CUDA {major} cuBLAS Windows package for Basalt.");
+        var zipUrl = "https://developer.download.nvidia.com/compute/cuda/redist/" + relativePath.TrimStart('/');
+
+        var temp = Path.Combine(Path.GetTempPath(), ".localaiserver-basalt-cuda-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(temp);
+        try
+        {
+            var zip = Path.Combine(temp, "cublas.zip");
+            await DownloadAsync(new Uri(zipUrl), zip, $"CUDA {major} cuBLAS", progress, ct).ConfigureAwait(false);
+            progress?.Report("Extracting CUDA cuBLAS runtime...");
+            var extracted = Path.Combine(temp, "extracted");
+            Directory.CreateDirectory(extracted);
+            await Task.Run(() => ZipFile.ExtractToDirectory(zip, extracted), ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+
+            foreach (var dllName in dllNames)
+            {
+                var source = Directory.EnumerateFiles(extracted, dllName, SearchOption.AllDirectories)
+                    .FirstOrDefault();
+                if (source is null)
+                {
+                    throw new InvalidOperationException(
+                        $"The CUDA cuBLAS package did not contain {dllName}.");
+                }
+
+                File.Copy(source, Path.Combine(exeDir, dllName), overwrite: true);
+            }
+
+            progress?.Report($"Installed CUDA {major} cuBLAS libraries next to basalt.exe.");
+        }
+        finally
+        {
+            TryDeleteDirectory(temp);
+        }
+    }
+
+    private static string? FindExistingCudaCublasDir(string[] dllNames)
+    {
+        var candidates = new List<string>();
+
+        void Add(string? dir)
+        {
+            if (!string.IsNullOrWhiteSpace(dir) && !candidates.Contains(dir, StringComparer.OrdinalIgnoreCase))
+                candidates.Add(dir);
+        }
+
+        var cudaHome = Environment.GetEnvironmentVariable("CUDA_PATH");
+        if (!string.IsNullOrWhiteSpace(cudaHome))
+        {
+            Add(Path.Combine(cudaHome, "bin", "x64"));
+            Add(Path.Combine(cudaHome, "bin"));
+        }
+
+        try
+        {
+            const string cudaRoot = @"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA";
+            if (Directory.Exists(cudaRoot))
+            {
+                foreach (var versionDir in Directory.EnumerateDirectories(cudaRoot).OrderByDescending(d => d))
+                {
+                    Add(Path.Combine(versionDir, "bin", "x64"));
+                    Add(Path.Combine(versionDir, "bin"));
+                }
+            }
+        }
+        catch
+        {
+            // Best effort lookup.
+        }
+
+        foreach (var raw in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            try { Add(raw.Trim().Trim('"')); } catch { /* ignore malformed entry */ }
+        }
+
+        foreach (var dir in candidates)
+        {
+            try
+            {
+                if (dllNames.All(name => File.Exists(Path.Combine(dir, name)))) return dir;
+            }
+            catch
+            {
+                // Ignore inaccessible PATH entries.
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<string> GetTextAsync(string url, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.UserAgent.ParseAdd(UserAgent);
+        using var response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException(
+                $"The download service returned {(int)response.StatusCode} for {url}.");
+        }
+
+        return await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
     }
 
     private async Task<string> InstallLlamaCppAsync(
@@ -277,6 +751,7 @@ public sealed class EngineInstallService
             var extracted = Path.Combine(staging, "extracted");
             Directory.CreateDirectory(extracted);
             await Task.Run(() => ZipFile.ExtractToDirectory(archive, extracted), ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
 
             var payload = FindPayloadRoot(extracted);
             progress?.Report($"Installing {label}...");
@@ -308,7 +783,6 @@ public sealed class EngineInstallService
     {
         var target = Path.Combine(installRoot, EngineInstallCatalog.TargetFolderName(InstallableEngine.Strata));
         EnsureTargetCanBeCreated(target);
-        var targetExisted = Directory.Exists(target);
         Directory.CreateDirectory(target);
 
         var staging = Path.Combine(installRoot, ".install-" + Guid.NewGuid().ToString("N"));
@@ -371,8 +845,8 @@ public sealed class EngineInstallService
         }
         catch
         {
-            if (targetExisted) TryClearDirectory(target);
-            else TryDeleteDirectory(target);
+            // Fresh target: remove everything a failed/cancelled install created.
+            TryDeleteDirectory(target);
             throw;
         }
         finally
@@ -614,5 +1088,26 @@ public sealed class EngineInstallService
 
         [JsonPropertyName("browser_download_url")]
         public string BrowserDownloadUrl { get; set; } = "";
+    }
+
+    internal sealed class BasaltReleaseMetadata
+    {
+        [JsonPropertyName("min_driver")]
+        public int MinDriver { get; set; }
+
+        [JsonPropertyName("assets")]
+        public List<BasaltAssetMetadata> Assets { get; set; } = [];
+    }
+
+    internal sealed class BasaltAssetMetadata
+    {
+        [JsonPropertyName("name")]
+        public string Name { get; set; } = "";
+
+        [JsonPropertyName("platform")]
+        public string Platform { get; set; } = "";
+
+        [JsonPropertyName("cuda_version")]
+        public string? CudaVersion { get; set; }
     }
 }

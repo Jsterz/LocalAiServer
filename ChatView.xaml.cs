@@ -75,7 +75,7 @@ public partial class ChatView : UserControl
     }
 
     /// <summary>
-    /// True when no local AI engine (Basalt / llama.cpp / Ollama) is installed on
+    /// True when no local AI engine (Basalt / llama.cpp) is installed on
     /// this PC. The composer and the header Export/Clear buttons stay disabled and
     /// the centered notice tells the user to install an engine (AI panel).
     /// </summary>

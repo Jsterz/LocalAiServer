@@ -133,13 +133,20 @@ public sealed class SettingsServiceTests
     public void DefaultSystemPrompt_UsesNewWordingAndMigratesOldStockPrompts()
     {
         Assert.Equal(
-            "You are a helpful assistant on the user's Windows PC with live web search. " +
-            "Answer briefly and directly in plain text with normal capitalization, since the chat window shows Markdown symbols as clutter. " +
-            "Start list items with \"- \". Say if you're unsure.",
+            "You are a helpful assistant on the user's Windows PC with live web search. Answer briefly, directly, and say if you're unsure.\n\n" +
+            "Output clean plain text only\u2014never use Markdown (no *, #, `, or tables), even if sources do. Use normal capitalization.\n\n" +
+            "Formatting:\n" +
+            "- Lead with the answer in 1\u20132 short sentences. Use no lists or headings for simple questions.\n" +
+            "- Separate short paragraphs with a blank line.\n" +
+            "- Put group headings on their own line ending with a colon.\n" +
+            "- Use \"- \" for lists and \"1. \" for ordered steps. Avoid deep nesting.\n" +
+            "- Format settings or terms as \"Name: explanation\".",
             AppSettings.DefaultSystemPrompt);
         Assert.Equal(AppSettings.DefaultSystemPrompt, new AppSettings().SystemPrompt);
 
         var migrated = ValidSettings();
+        migrated.SystemPrompt = AppSettings.PreviousPlainTextSystemPrompt;
+        Assert.True(migrated.SystemPromptIsDefault);
         migrated.SystemPrompt = AppSettings.LegacyBrevitySystemPromptOnline;
         Assert.True(migrated.SystemPromptIsDefault);
         migrated.SystemPrompt = AppSettings.LegacyBrevitySystemPromptOffline;
@@ -340,13 +347,17 @@ public sealed class SettingsServiceTests
         var llamaExe = Path.GetTempFileName();
         try
         {
+            var exeBytes = new byte[128];
+            exeBytes[0] = (byte)'M';
+            exeBytes[1] = (byte)'Z';
+            File.WriteAllBytes(llamaExe, exeBytes);
+
             var settings = new AppSettings
             {
                 BasaltExePath = "C:\\bad\0basalt.exe",
                 ModelsFolder = "C:\\bad\0models",
                 LastModelPath = "C:\\bad\0model.basalt",
-                LlamaExePath = llamaExe,
-                OllamaExePath = "C:\\bad\0ollama.exe"
+                LlamaExePath = llamaExe
             };
 
             var detected = EngineCatalog.Detect(settings);

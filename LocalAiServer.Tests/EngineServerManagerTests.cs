@@ -16,7 +16,7 @@ namespace LocalAiServer.Tests;
 /// touching shared state — a stale process must not fail a newer launch or mark
 /// it ready. Every ownership change of the tracked process and the
 /// kill-on-close job handle — StartAsync's install (fresh launch or adopted
-/// Ollama), Stop/Dispose's capture-and-clear, AssignToJob's rotation, the
+/// Stop/Dispose's capture-and-clear, AssignToJob's rotation, the
 /// monitor's timeout failure/kill and final cleanup — runs under one narrow
 /// handoff lock, and every job cleanup is generation-qualified, so a stale
 /// callback can never dispose a newer launch's process or close its job handle,
@@ -105,7 +105,7 @@ public sealed class EngineServerManagerTests
 
         Assert.False(
             Source.Contains("KillPortListener", StringComparison.Ordinal),
-            "The KillPortListener sweep must not come back: matching a process by name could kill an adopted Ollama server or an unrelated user engine.");
+            "The KillPortListener sweep must not come back: matching a process by name could kill an unrelated user engine.");
 
         Assert.False(
             Source.Contains("Process.GetProcessById", StringComparison.Ordinal),
@@ -304,7 +304,7 @@ public sealed class EngineServerManagerTests
     }
 
     // ---------------------------------------------------------------------
-    // StartAsync installs launches (fresh and adopted) under the lock
+    // StartAsync installs launches under the lock
     // ---------------------------------------------------------------------
 
     [Fact]
@@ -329,33 +329,13 @@ public sealed class EngineServerManagerTests
     }
 
     [Fact]
-    public void Source_AdoptedPathChangesProcessOwnershipUnderTheLock()
+    public void Source_StartAsyncHasOnlyTheLaunchInstallCriticalSection()
     {
         var startAsync = ExtractMethod("public async Task StartAsync(AppSettings settings, string modelPath)");
         var blocks = ExtractHandoffLockBlocks(startAsync);
 
-        // Two critical sections in StartAsync: the adopted-Ollama ownership
-        // change and the fresh launch install.
-        Assert.Equal(2, blocks.Length);
-
-        string? adopted = null;
-        foreach (var block in blocks)
-        {
-            if (block.Contains("process.Start();", StringComparison.Ordinal)) continue;
-            adopted = block;
-        }
-
-        Assert.True(
-            adopted is not null,
-            "StartAsync must keep a handoff-lock block for the adopted-Ollama ownership change.");
-
-        // The ownership change itself is inside the lock …
-        AssertContainsInOrder(adopted!, "_process?.Dispose();", "_process = null;");
-
-        // … fully synchronous, with the state/log changes left outside it.
-        Assert.DoesNotContain("await", adopted!);
-        Assert.DoesNotContain("SetState", adopted!);
-        Assert.DoesNotContain("Log(", adopted!);
+        Assert.Single(blocks);
+        Assert.Contains("process.Start();", blocks[0]);
     }
 
     // ---------------------------------------------------------------------
@@ -421,13 +401,12 @@ public sealed class EngineServerManagerTests
     {
         Assert.Contains("private readonly object _launchHandoffLock = new();", Source);
 
-        // Exactly eight short critical sections take it: StartAsync's adopted
-        // ownership change, StartAsync's launch install, AssignToJob's job
-        // rotation, CloseJobHandleForLaunch's take, Stop's and Dispose's
-        // process capture, and the monitor's timeout failure/kill plus its
-        // final ownership cleanup.
+        // Exactly seven short critical sections take it: StartAsync's launch
+        // install, AssignToJob's job rotation, CloseJobHandleForLaunch's take,
+        // Stop's and Dispose's process capture, and the monitor's timeout
+        // failure/kill plus its final ownership cleanup.
         Assert.Equal(
-            8,
+            7,
             CountOccurrences(Source, "lock (_launchHandoffLock)"));
 
         // None of them ever awaits — no other thread can be blocked for the

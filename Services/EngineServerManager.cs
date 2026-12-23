@@ -24,7 +24,7 @@ public enum ServerState
 
 /// <summary>
 /// Starts, stops and monitors whichever local AI engine is selected in settings
-/// (Basalt, llama.cpp or Ollama). Engines manage their own VRAM/RAM split, so the
+/// (Basalt or llama.cpp). Engines manage their own VRAM/RAM split, so the
 /// manager only launches the process and watches its health endpoint.
 /// </summary>
 public sealed class EngineServerManager : IDisposable
@@ -38,9 +38,6 @@ public sealed class EngineServerManager : IDisposable
         RegexOptions.Compiled);
 
     private readonly HttpClient _healthClient = new() { Timeout = TimeSpan.FromSeconds(3) };
-    private readonly HttpClient _unloadClient;
-    private readonly HashSet<string> _loadedModels = new(StringComparer.OrdinalIgnoreCase);
-    private readonly object _loadedModelsLock = new();
     private Process? _process;
     private Process? _setupProcess;
     private volatile bool _stopRequested;
@@ -51,9 +48,6 @@ public sealed class EngineServerManager : IDisposable
     private int _startGeneration;
     private CancellationTokenSource? _monitorCts;
     private bool _disposed;
-    // Volatile: browser/status callers read it off the UI thread through
-    // EffectiveContextTokens while a launch on the UI thread may flip it.
-    private volatile bool _adoptedServer;
     private IntPtr _jobHandle = IntPtr.Zero;
     // Generation of the launch that owns _jobHandle (0 = no job assigned).
     private int _jobHandleGeneration;
@@ -61,23 +55,15 @@ public sealed class EngineServerManager : IDisposable
 
     /// <summary>
     /// Serializes every ownership change of the tracked process and the
-    /// kill-on-close job handle: StartAsync's install (fresh launch or adopted
-    /// Ollama), Stop/Dispose's process capture-and-clear, AssignToJob's
-    /// generation-qualified job rotation, CloseJobHandleForLaunch's take, and
-    /// the readiness monitor's timeout failure/kill plus its final cleanup.
-    /// Every section is short and fully synchronous — none ever awaits — so a
-    /// stale callback can never dispose a newer launch's process or close its
-    /// job handle, two cleanups can never double-close a handle being rotated,
-    /// and two launches can never race through the same swap.
+    /// kill-on-close job handle: StartAsync's launch install, Stop/Dispose's
+    /// process capture-and-clear, AssignToJob's generation-qualified job rotation,
+    /// CloseJobHandleForLaunch's take, and the readiness monitor's timeout
+    /// failure/kill plus its final cleanup. Every section is short and fully
+    /// synchronous, so a stale callback can never dispose a newer launch's
+    /// process or close its job handle, two cleanups can never double-close a
+    /// handle being rotated, and two launches can never race through the same swap.
     /// </summary>
     private readonly object _launchHandoffLock = new();
-
-    public EngineServerManager() : this(new HttpClient { Timeout = TimeSpan.FromSeconds(3) }) { }
-
-    internal EngineServerManager(HttpClient unloadClient)
-    {
-        _unloadClient = unloadClient;
-    }
 
     public ServerState State { get; private set; } = ServerState.Stopped;
 
@@ -101,7 +87,7 @@ public sealed class EngineServerManager : IDisposable
         }
     }
 
-    /// <summary>PID of the launched engine process, or null when none is running (incl. adopted Ollama).</summary>
+    /// <summary>PID of the launched engine process, or null when none is running.</summary>
     public int? ProcessId
     {
         get
@@ -134,68 +120,12 @@ public sealed class EngineServerManager : IDisposable
         var descriptor = EngineCatalog.Get(settings.EngineKindValue);
         _displayName = descriptor.DisplayName;
 
-        if (descriptor.Kind != EngineKind.Ollama &&
-            (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath)))
+        if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
         {
             Fail("The selected model file could not be found.");
             throw new FileNotFoundException("The selected model file could not be found.", modelPath);
         }
 
-        // Ollama: reuse an already-running server (e.g. the desktop app's on the default
-        // port) instead of launching a second serve. A second serve uses the on-disk file
-        // store (~/.ollama/models), while the desktop server may hold different models;
-        // chat then fails with "model ... not found". Adopting keeps list, chat and
-        // health checks pointed at the one server that actually has the models.
-        if (descriptor.Kind == EngineKind.Ollama)
-        {
-            // A desktop-app server that is still booting answers /api/tags only after a
-            // second or two, so probe a few times before deciding to launch a second serve.
-            string? ollamaExe;
-            try
-            {
-                ollamaExe = descriptor.FindExecutable(settings);
-            }
-            catch (Exception ex)
-            {
-                if (State == ServerState.Starting) Fail(ex.Message);
-                throw;
-            }
-
-            var adoptedPort = await ProbeOllamaPortWithRetryAsync(settings.Port, retryWhenUnreachable: ollamaExe is not null);
-            if (adoptedPort is null && settings.Port != EngineCatalog.DefaultOllamaPort)
-            {
-                adoptedPort = await ProbeOllamaPortWithRetryAsync(EngineCatalog.DefaultOllamaPort, retryWhenUnreachable: ollamaExe is not null);
-            }
-
-            if (generation != Volatile.Read(ref _startGeneration) || _stopRequested) return;
-
-            if (adoptedPort is not null)
-            {
-                _adoptedServer = true;
-                ResolvedExePath = ollamaExe;
-
-                // The ownership change joins the same serialized handoff as a
-                // fresh launch's install: two racing StartAsync calls can no
-                // longer interleave their tracked-process swaps (one disposing
-                // a process another launch just installed or adopted). Fully
-                // synchronous — nothing awaits while the lock is held; state
-                // and log changes stay outside it.
-                lock (_launchHandoffLock)
-                {
-                    _process?.Dispose();
-                    _process = null;
-                }
-
-                Port = adoptedPort.Value;
-                LastError = null;
-                LoadPercent = null;
-                SetState(ServerState.Running);
-                Log($"[app] Using the already-running Ollama server on http://127.0.0.1:{Port}, not launching a second one. Stop will leave it running.");
-                return;
-            }
-        }
-
-        _adoptedServer = false;
         try
         {
             ResolvedExePath = descriptor.FindExecutable(settings);
@@ -661,42 +591,6 @@ public sealed class EngineServerManager : IDisposable
         catch { /* already gone or disposed */ }
     }
 
-    public void NoteModelUsed(string? modelName)
-    {
-        if (string.IsNullOrWhiteSpace(modelName)) return;
-        if (string.Equals(modelName, "local", StringComparison.OrdinalIgnoreCase)) return;
-        lock (_loadedModelsLock) _loadedModels.Add(modelName!);
-    }
-
-    public async Task ReleaseLoadedModelsAsync()
-    {
-        List<string> models;
-        lock (_loadedModelsLock)
-        {
-            models = _loadedModels.ToList();
-            _loadedModels.Clear();
-        }
-        if (models.Count == 0) return;
-        var port = Port;
-        if (port <= 0) return;
-        foreach (var model in models)
-        {
-            try
-            {
-                var payload = new { model = model, keep_alive = 0 };
-                var json = System.Text.Json.JsonSerializer.Serialize(payload);
-                using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                var resp = await _unloadClient.PostAsync($"http://127.0.0.1:{port}/api/generate", content, cts.Token);
-                Log($"[app] Unloaded model '{model}': {(int)resp.StatusCode}");
-            }
-            catch (Exception ex)
-            {
-                Log($"[app] Failed to unload model '{model}': {ex.Message}");
-            }
-        }
-    }
-
     public async Task StopAsync()
     {
         // Invalidate every Exited/monitor callback of the running launch before
@@ -708,7 +602,6 @@ public sealed class EngineServerManager : IDisposable
         // concurrent stop can never lose an increment or share the capture.
         var stoppedGeneration = Interlocked.Increment(ref _startGeneration) - 1;
         _stopRequested = true;
-        try { await ReleaseLoadedModelsAsync(); } catch { }
         KillSetupProcess();
         _monitorCts?.Cancel();
 
@@ -716,8 +609,7 @@ public sealed class EngineServerManager : IDisposable
         // take is atomic with a concurrent launch's install: this can neither
         // capture a process a newer launch is mid-swap on nor null the field a
         // newer launch just installed into. The kill and the wait stay outside
-        // the lock; an adopted Ollama server was never tracked, so it is never
-        // killed or swept here.
+        // the lock; only a process this manager launched is ever tracked here.
         Process? process;
         lock (_launchHandoffLock)
         {
@@ -751,15 +643,9 @@ public sealed class EngineServerManager : IDisposable
 
             Log("[app] Server stopped.");
         }
-        else if (_adoptedServer)
-        {
-            Log("[app] Detached from the existing Ollama server (it keeps running).");
-        }
-
         // Generation-qualified cleanup: a launch that installed while we were
         // killing keeps its own freshly assigned job handle.
         CleanupAfterStop(stoppedGeneration);
-        _adoptedServer = false;
         LastError = null;
         SetState(ServerState.Stopped);
     }
@@ -770,74 +656,11 @@ public sealed class EngineServerManager : IDisposable
         await StartAsync(settings, modelPath);
     }
 
-    /// <summary>
-    /// Context tokens the engine will actually honor for prompt budgeting, per the
-    /// launch this manager owns: Remote mode uses the configured profile size; Basalt/
-    /// llama.cpp and a standalone Ollama serve are launched with the configured context
-    /// (see EngineCatalog), but an adopted Ollama server keeps its own 4096 default and
-    /// the OpenAI endpoint ignores num_ctx — budget prompts for that so nothing is
-    /// truncated away.
-    /// </summary>
-    public int EffectiveContextTokens(AppSettings settings) =>
-        ResolveEffectiveContextTokens(settings, _adoptedServer);
+    /// <summary>Context tokens the engine honors: the configured value.</summary>
+    public int EffectiveContextTokens(AppSettings settings) => settings.ContextSize;
 
-    /// <summary>
-    /// Pure budgeting rule shared by desktop and network chat: Remote → the configured
-    /// profile size; an adopted Ollama server → its own 4096 default, clamped by the
-    /// configured size; every other case (Basalt, llama.cpp, standalone Ollama) → the
-    /// configured size the engine was launched with.
-    /// </summary>
-    internal static int ResolveEffectiveContextTokens(AppSettings settings, bool adoptedServer)
-    {
-        if (settings.IsRemoteMode) return settings.ContextSize;
-        return settings.EngineKindValue == EngineKind.Ollama && adoptedServer
-            ? Math.Min(settings.ContextSize, 4096)
-            : settings.ContextSize;
-    }
-
-    /// <summary>Returns <paramref name="port"/> when an Ollama server answers /api/tags there, else null.</summary>
-    private async Task<int?> ProbeOllamaPortAsync(int port)
-    {
-        try
-        {
-            using var response = await _healthClient.GetAsync($"http://127.0.0.1:{port}/api/tags");
-            return response.IsSuccessStatusCode ? port : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// Probes an Ollama port up to three times (~700 ms apart) so a server that is still
-    /// booting is adopted instead of triggering a second <c>ollama serve</c>. Retries are
-    /// skipped when no executable is known and nothing answers, so a machine without
-    /// Ollama waits at most the single probe timeout.
-    /// </summary>
-    private async Task<int?> ProbeOllamaPortWithRetryAsync(int port, bool retryWhenUnreachable)
-    {
-        var attempts = retryWhenUnreachable ? 3 : 1;
-        for (var attempt = 0; attempt < attempts; attempt++)
-        {
-            if (attempt > 0)
-            {
-                try
-                {
-                    await Task.Delay(700);
-                }
-                catch
-                {
-                    return null;
-                }
-            }
-
-            var found = await ProbeOllamaPortAsync(port);
-            if (found is not null) return found;
-        }
-
-        return null;
-    }
+    /// <summary>Pure budgeting rule shared by desktop and network chat.</summary>
+    internal static int ResolveEffectiveContextTokens(AppSettings settings) => settings.ContextSize;
 
     private async Task MonitorUntilReadyAsync(EngineDescriptor descriptor, Process process, int generation, int port, CancellationToken token)
     {
@@ -1117,8 +940,9 @@ public sealed class EngineServerManager : IDisposable
         // Only what this manager launched and tracked is ever stopped: the caller
         // has already killed the process tree, and closing our own kill-on-close
         // job handle below takes any surviving children with it. Nothing sweeps by
-        // port, so an adopted Ollama server — or an engine the user started
-        // themselves on the same port — is never touched. The close is
+        // port, so an engine started outside this app on the same port is never
+        // touched. The close is
+
         // generation-qualified, so a launch that started while we were killing
         // keeps its own freshly assigned job handle.
         CloseJobHandleForLaunch(launchGeneration);
@@ -1172,7 +996,6 @@ public sealed class EngineServerManager : IDisposable
         _monitorCts?.Dispose();
         _monitorCts = null;
 
-        try { ReleaseLoadedModelsAsync().Wait(TimeSpan.FromSeconds(3)); } catch { }
 
         // Same atomic ownership take as StopAsync; the kill and the wait stay
         // outside the lock.
@@ -1206,7 +1029,6 @@ public sealed class EngineServerManager : IDisposable
         // Generation-qualified cleanup: a launch that installed while we were
         // shutting down keeps its own freshly assigned job handle.
         CleanupAfterStop(stoppedGeneration);
-        try { _unloadClient.Dispose(); } catch { }
         _healthClient.Dispose();
     }
 }

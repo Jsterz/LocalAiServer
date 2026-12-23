@@ -4,6 +4,5 @@ namespace LocalAiServer.Models;
 public enum EngineKind
 {
     Basalt,
-    LlamaCpp,
-    Ollama
+    LlamaCpp
 }

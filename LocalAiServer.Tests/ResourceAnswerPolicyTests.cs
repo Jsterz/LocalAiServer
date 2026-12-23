@@ -33,7 +33,7 @@ public sealed class ResourceAnswerPolicyTests
         var handler = new ScriptedStreamHandler(
             ToolCallSse("call-search", "search_resources", "{\"query\":\"zebra launch code\"}"),
             ContentSse("The zebra launch code is 4721."));
-        var settings = new AppSettings { EngineKind = "Ollama" };
+        var settings = new AppSettings { EngineKind = "LlamaCpp" };
         var target = new ChatTarget("http://127.0.0.1:0/v1", null, "qwen3.5:9b", false, "Local");
         var turns = new[] { new ChatTurn("user", "how to program my PTL?", Array.Empty<string>()) };
         var executed = new List<string>();
@@ -81,7 +81,7 @@ public sealed class ResourceAnswerPolicyTests
         var handler = new ScriptedStreamHandler(
             ContentSse("Let me check.\n\nsearch_resources(\"zebra launch code\")"),
             ContentSse("The zebra launch code is 4721."));
-        var settings = new AppSettings { EngineKind = "Ollama" };
+        var settings = new AppSettings { EngineKind = "LlamaCpp" };
         var target = new ChatTarget("http://127.0.0.1:0/v1", null, "qwen3.5:9b", false, "Local");
         var turns = new[] { new ChatTurn("user", "What is the zebra launch code?", Array.Empty<string>()) };
         var executed = new List<ToolCall>();

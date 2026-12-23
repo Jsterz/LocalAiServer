@@ -1,0 +1,120 @@
+<Window x:Class="LocalAiServer.ModelDownloadWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Download models"
+        Width="700" Height="620" MinWidth="540" MinHeight="460"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        ResizeMode="CanResize"
+        Icon="app.ico"
+        Background="{DynamicResource BgBrush}"
+        Foreground="{DynamicResource TextBrush}"
+        FontFamily="Segoe UI"
+        PreviewKeyDown="Window_PreviewKeyDown">
+    <Grid Margin="18,14,18,14">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Margin="0,0,0,10">
+            <TextBlock x:Name="HeaderTitleText"
+                       Text="Download models"
+                       FontSize="15"
+                       FontWeight="SemiBold"
+                       Foreground="{DynamicResource TextBrush}" />
+        </StackPanel>
+
+        <Border Grid.Row="1"
+                Background="{DynamicResource CardSurfaceBrush}"
+                BorderBrush="{DynamicResource BorderBrush}"
+                BorderThickness="1"
+                CornerRadius="8">
+            <ListBox x:Name="ModelList"
+                     Background="Transparent"
+                     BorderThickness="0"
+                     Foreground="{DynamicResource TextBrush}"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     SelectionChanged="ModelList_SelectionChanged">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel Margin="4,6,4,6">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="{Binding Title}"
+                                           FontSize="13"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource TextBrush}"
+                                           TextWrapping="Wrap" />
+                                <Border Background="{DynamicResource SuccessPillBrush}"
+                                        CornerRadius="6"
+                                        Padding="7,1"
+                                        Margin="8,0,0,0"
+                                        VerticalAlignment="Center"
+                                        Visibility="{Binding RecommendedVisibility}">
+                                    <TextBlock Text="Recommended"
+                                               FontSize="10"
+                                               Foreground="{DynamicResource SuccessBrush}" />
+                                </Border>
+                                <Border Background="{DynamicResource InfoBannerBrush}"
+                                        CornerRadius="6"
+                                        Padding="7,1"
+                                        Margin="6,0,0,0"
+                                        VerticalAlignment="Center"
+                                        Visibility="{Binding InstalledVisibility}">
+                                    <TextBlock Text="Installed"
+                                               FontSize="10"
+                                               Foreground="{DynamicResource InfoBannerTextBrush}" />
+                                </Border>
+                            </StackPanel>
+                            <TextBlock Text="{Binding Detail}"
+                                       FontSize="11.5"
+                                       Foreground="{DynamicResource MutedBrush}"
+                                       TextWrapping="Wrap"
+                                       Margin="0,3,0,0" />
+                        </StackPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </Border>
+
+        <StackPanel Grid.Row="2" Margin="0,10,0,0">
+            <ProgressBar x:Name="DownloadProgressBar"
+                         Height="8"
+                         Minimum="0"
+                         Maximum="100"
+                         Value="0"
+                         Visibility="Collapsed" />
+            <TextBlock x:Name="StatusText"
+                       FontSize="11.5"
+                       TextWrapping="Wrap"
+                       Foreground="{DynamicResource MutedBrush}"
+                       Margin="0,6,0,0"
+                       Text="Pick a model, then press Download." />
+        </StackPanel>
+
+        <Grid Grid.Row="3" Margin="0,14,0,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Button x:Name="CloseButton"
+                    Grid.Column="0"
+                    Content="Close"
+                    Style="{StaticResource GhostButton}"
+                    MinWidth="100"
+                    HorizontalAlignment="Left"
+                    Click="Close_Click" />
+            <Button x:Name="DownloadButton"
+                    Grid.Column="2"
+                    Content="Download"
+                    Style="{StaticResource AccentButton}"
+                    MinWidth="130"
+                    HorizontalAlignment="Right"
+                    Click="Download_Click"
+                    ToolTip="Download the selected model into the Models folder." />
+        </Grid>
+    </Grid>
+</Window>

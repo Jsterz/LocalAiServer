@@ -25,7 +25,7 @@ public static class BasaltLocator
             try
             {
                 var candidate = Path.Combine(dir, ExeName);
-                if (File.Exists(candidate)) return candidate;
+                if (EngineCatalog.IsUsableExecutableFile(candidate)) return candidate;
             }
             catch
             {
@@ -95,16 +95,16 @@ public static class BasaltLocator
 
                 foreach (var candidate in direct)
                 {
-                    if (File.Exists(candidate)) return candidate;
+                    if (EngineCatalog.IsUsableExecutableFile(candidate)) return candidate;
                 }
 
                 foreach (var dir in Directory.EnumerateDirectories(root, "basalt*").OrderByDescending(d => d))
                 {
                     var nested = Path.Combine(dir, "bin", ExeName);
-                    if (File.Exists(nested)) return nested;
+                    if (EngineCatalog.IsUsableExecutableFile(nested)) return nested;
 
                     nested = Path.Combine(dir, ExeName);
-                    if (File.Exists(nested)) return nested;
+                    if (EngineCatalog.IsUsableExecutableFile(nested)) return nested;
                 }
             }
             catch

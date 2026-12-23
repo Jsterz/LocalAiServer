@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -30,6 +31,8 @@ public partial class MainWindow : Window
     private readonly SettingsService _settingsService;
     private readonly EngineServerManager _server;
     private readonly EngineInstallService _engineInstaller = new();
+    private readonly ModelDownloadService _modelDownloader = new();
+    private readonly DownloadHealthService _healthService = new();
     private readonly ResourceStore _resources = new();
     private readonly ChatController _chatController;
     private readonly WebChatServer _webChat;
@@ -59,12 +62,15 @@ public partial class MainWindow : Window
     /// <summary>True while controls are being filled from saved settings; auto-save handlers ignore those changes.</summary>
     private bool _loadingSettings;
 
-    /// <summary>One engine operation (install or uninstall) at a time; all engine buttons are disabled meanwhile.</summary>
+    /// <summary>One engine operation (install or uninstall) at a time; all other engine buttons are disabled meanwhile.</summary>
     private bool _engineOperationInProgress;
     private InstallableEngine? _busyEngine;
     private bool _busyEngineUninstalling;
+    private CancellationTokenSource? _engineInstallCts;
+    private bool _engineInstallStopping;
+    private bool _healthCheckInProgress;
 
-    /// <summary>True when at least one local AI engine (Basalt / llama.cpp / Ollama) is detected on this PC.</summary>
+    /// <summary>True when at least one local AI engine (Basalt / llama.cpp) is detected on this PC.</summary>
     public bool HasEngineInstalled { get; private set; }
 
     private bool _pcSpecsLoaded;
@@ -170,7 +176,8 @@ public partial class MainWindow : Window
             _resources,
             modelNameForChat: modelNameForChat,
             ownerProvider: () => _quickChat is { IsVisible: true } ? _quickChat : this,
-            log: AppendLog);
+            log: AppendLog,
+            trainingStore: (System.Windows.Application.Current as App)?.TrainingStore);
         MainChatView.Controller = _chatController;
 
         // Network chat on the LAN (page served while the app is open).
@@ -232,14 +239,6 @@ public partial class MainWindow : Window
                 _ = Task.Run(() => _resources.ReloadAsync(_settingsService.Settings.ResourcesFolder, AppendLog));
             }
 
-            // The running Ollama server's store is authoritative (an adopted desktop
-            // server and a standalone serve can hold different models): refresh the
-            // model list from whichever server is actually serving.
-            if (state == ServerState.Running &&
-                _settingsService.Settings.EngineKindValue == EngineKind.Ollama)
-            {
-                _ = RefreshModelsAsync();
-            }
         }));
         _server.LogReceived += (_, line) => AppendLog(line);
 
@@ -777,29 +776,21 @@ public partial class MainWindow : Window
         var settings = _settingsService.Settings;
         var descriptor = EngineCatalog.Get(settings.EngineKindValue);
 
-        // Ollama can start without a pre-selected model (it adopts/launches a server and
-        // the model list then refreshes from that server); other engines need a model up front.
         ModelItem? model = ModelCombo.SelectedItem as ModelItem;
-        if (model is null && descriptor.Kind != EngineKind.Ollama)
+        if (model is null)
         {
-            if (!silent)
-            {
-                MessageBox.Show(
-                    this,
-                    "Pick a model first. If the list is empty, drop .basalt files into your models folder or change the folder in Settings.",
-                    "No model selected",
-                    MessageBoxButton.OK,
-                    MessageBoxImage.Information);
-            }
-
+            // The Start button is disabled without a selected model; this guard only
+            // covers programmatic/tray calls. No popup warning.
+            AppendLog("[app] No model selected. Pick a model or press Download in the AI panel (☰) before starting.");
+            UpdateServerUi();
             return;
         }
 
+        AutoTuneLocalLaunch(settings);
+
         var engineExe = descriptor.FindExecutable(settings);
 
-        // For Ollama a missing exe is fine when a server is already running (adopted);
-        // the server manager reports the same message when it must launch but cannot.
-        if (engineExe is null && descriptor.Kind != EngineKind.Ollama)
+        if (engineExe is null)
         {
             var message =
                 $"{descriptor.DisplayName} was not found. Install it so its server command works on this machine " +
@@ -816,12 +807,10 @@ public partial class MainWindow : Window
 
         try
         {
-            AppendLog(model is null
-                ? $"[app] Starting {descriptor.DisplayName} ..."
-                : $"[app] Launching {Path.GetFileName(model.Path)} ...");
-            await _server.StartAsync(settings, model?.Path ?? "");
+            AppendLog($"[app] Launching {Path.GetFileName(model.Path)} ...");
+            await _server.StartAsync(settings, model.Path);
 
-            if (model is not null) settings.LastModelPath = model.Path;
+            settings.LastModelPath = model.Path;
             if (!string.IsNullOrEmpty(_server.ResolvedExePath))
             {
                 switch (descriptor.Kind)
@@ -831,9 +820,6 @@ public partial class MainWindow : Window
                         break;
                     case EngineKind.LlamaCpp:
                         settings.LlamaExePath = _server.ResolvedExePath;
-                        break;
-                    case EngineKind.Ollama:
-                        settings.OllamaExePath = _server.ResolvedExePath;
                         break;
                 }
             }
@@ -854,6 +840,35 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// Applies the recommended launch-time context/output settings for this PC's
+    /// RAM/VRAM before Start, so every engine (Basalt or llama.cpp) launches with the
+    /// recommended setup. The tuned values are saved and reflected in the Settings
+    /// controls so chat budgeting matches the engine's actual context.
+    /// </summary>
+    private void AutoTuneLocalLaunch(AppSettings settings)
+    {
+        var hardware = PcHardware.Detect();
+        if (!hardware.IsKnown) return;
+
+        if (!EngineLaunchTuning.ApplyRecommendedLaunchSettings(settings, hardware)) return;
+
+        _settingsService.Save();
+        _loadingSettings = true;
+        try
+        {
+            SelectContextOption(ContextCombo, settings.ContextSize);
+            SelectMaxTokensOption(MaxTokensCombo, settings.MaxTokens);
+        }
+        finally
+        {
+            _loadingSettings = false;
+        }
+        UpdateRecommendationLabels();
+        AppendLog($"[app] Auto-tuned launch settings for this PC ({hardware.Describe()}): " +
+                  $"max context {settings.ContextSize:N0}, max tokens {settings.MaxTokens:N0}.");
+    }
+
     private async Task StopServerAsync()
     {
         try
@@ -872,7 +887,7 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// The port shown in Settings: the running engine's actual port when a server is
-    /// up (auto-detected, e.g. an adopted Ollama server on 11434), else the engine default.
+    /// up (auto-detected), else the engine default.
     /// </summary>
     private int EffectivePort(AppSettings settings) =>
         _server.State is ServerState.Running or ServerState.Starting && _server.Port > 0
@@ -940,9 +955,7 @@ public partial class MainWindow : Window
         });
 
         var modelName = ModelCombo.SelectedItem is ModelItem item
-            ? (settings.EngineKindValue == EngineKind.Ollama
-                ? item.Path
-                : Path.GetFileNameWithoutExtension(item.Path))
+            ? Path.GetFileNameWithoutExtension(item.Path)
             : "";
 
         ServerDetailText.Text = state switch
@@ -966,7 +979,23 @@ public partial class MainWindow : Window
         var isUp = state is ServerState.Running or ServerState.Starting;
         ToggleBtn.Content = isUp ? "Stop" : "Start";
         ToggleBtn.Style = (Style)FindResource(isUp ? "BaseButton" : "AccentButton");
+        var canStart = CanStartLocalServer();
+        ToggleBtn.IsEnabled = canStart;
+        ToggleBtn.ToolTip = isUp || canStart
+            ? null
+            : "Select a model first (use Download next to AI engine in the AI panel).";
         UpdateEngineSettingsLock();
+    }
+
+    /// <summary>
+    /// True when the local Start control is usable: the server is already up (Stop)
+    /// or a model is selected. Without a valid model the Start button is simply
+    /// disabled instead of warning on click.
+    /// </summary>
+    private bool CanStartLocalServer()
+    {
+        if (_server.State is ServerState.Running or ServerState.Starting) return true;
+        return HasEngineInstalled && ModelCombo.SelectedItem is ModelItem;
     }
 
     // ---------------------------------------------------------------------
@@ -1155,6 +1184,7 @@ public partial class MainWindow : Window
                 NoModelsHintBorder.Visibility = remoteItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
                 UpdateModelPlaceholder();
                 UpdateServerUi();
+                UpdateNoModelBanner();
                 return;
             }
 
@@ -1162,57 +1192,45 @@ public partial class MainWindow : Window
             var descriptor = EngineCatalog.Get(settings.EngineKindValue);
             var items = new List<ModelItem>();
 
-            if (descriptor.Kind == EngineKind.Ollama)
-            {
-                NoModelsHint.Text = "No Ollama models found. Pull one first, e.g. run: ollama pull llama3.1";
-                var exe = descriptor.FindExecutable(settings);
-                var ollamaModels = await EngineCatalog.ListOllamaModelsAsync(exe, settings.Port);
-                if (generation != _refreshModelsGeneration) return;
-                foreach (var (name, size) in ollamaModels)
-                {
-                    items.Add(new ModelItem
-                    {
-                        Path = name,
-                        Display = string.IsNullOrEmpty(size) ? name : $"{name}  ({size})"
-                    });
-                }
-            }
-            else
-            {
-                NoModelsHint.Text = descriptor.Kind == EngineKind.LlamaCpp
-                    ? "No .gguf models found. Drop GGUF model files into the models folder or change the folder in Settings."
-                    : "No .basalt models found. Drop Basalt model files (.basalt) into the models folder or change the folder in Settings.";
+            NoModelsHint.Text = descriptor.Kind == EngineKind.LlamaCpp
+                ? "No .gguf models found. Drop GGUF model files into the models folder or change the folder in Settings."
+                : "No .basalt models found. Drop Basalt model files (.basalt) into the models folder or change the folder in Settings.";
 
-                if (Directory.Exists(settings.ModelsFolder))
+            if (Directory.Exists(settings.ModelsFolder))
+            {
+                try
                 {
-                    try
+                    foreach (var file in EnumerateModelFiles(settings.ModelsFolder, descriptor.ModelExtension))
                     {
-                        foreach (var file in EnumerateModelFiles(settings.ModelsFolder, descriptor.ModelExtension))
+                        var name = Path.GetFileName(file);
+
+                        if (!ModelCatalog.IsUsableModelFile(descriptor.Kind, file))
                         {
-                            var name = Path.GetFileName(file);
-
-                            if (descriptor.Kind == EngineKind.LlamaCpp)
-                            {
-                                if (name.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase)) continue;
-
-                                var splitPart = SplitPartRegex.Match(name);
-                                if (splitPart.Success && splitPart.Groups[1].Value != "00001") continue;
-                            }
-
-                            long size = 0;
-                            try { size = new FileInfo(file).Length; } catch { /* ignore */ }
-
-                            items.Add(new ModelItem
-                            {
-                                Path = file,
-                                Display = $"{name}  ({FormatSize(size)})"
-                            });
+                            AppendLog("[app] Ignoring incomplete or unusable model file: " + file);
+                            continue;
                         }
+
+                        if (descriptor.Kind == EngineKind.LlamaCpp)
+                        {
+                            if (name.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase)) continue;
+
+                            var splitPart = SplitPartRegex.Match(name);
+                            if (splitPart.Success && splitPart.Groups[1].Value != "00001") continue;
+                        }
+
+                        long size = 0;
+                        try { size = new FileInfo(file).Length; } catch { /* ignore */ }
+
+                        items.Add(new ModelItem
+                        {
+                            Path = file,
+                            Display = $"{name}  ({FormatSize(size)})"
+                        });
                     }
-                    catch (Exception ex)
-                    {
-                        AppendLog("[app] Model scan failed: " + ex.Message);
-                    }
+                }
+                catch (Exception ex)
+                {
+                    AppendLog("[app] Model scan failed: " + ex.Message);
                 }
             }
 
@@ -1224,7 +1242,7 @@ public partial class MainWindow : Window
 
             var selected = items.FirstOrDefault(i =>
                                string.Equals(i.Path, settings.LastModelPath, StringComparison.OrdinalIgnoreCase))
-                           ?? (items.Count == 1 ? items[0] : null);
+                           ?? items.FirstOrDefault();
 
             _suppressAutoLoad = true;
             try
@@ -1240,6 +1258,7 @@ public partial class MainWindow : Window
             UpdateModelPlaceholder();
 
             UpdateServerUi();
+            UpdateNoModelBanner();
         }
         catch (Exception ex)
         {
@@ -1250,6 +1269,7 @@ public partial class MainWindow : Window
     private void ModelCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         UpdateModelPlaceholder();
+        UpdateNoModelBanner();
 
         if (ModelCombo.SelectedItem is not ModelItem item) return;
 
@@ -1346,100 +1366,65 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Auto (next to the AI engine picker, Local source only): selects the best model
-    /// for this PC and applies the recommended max context / max tokens for its RAM/VRAM
-    /// (the same values shown in the recommendation labels). Locked while the server
-    /// runs, like the other launch-time settings. The outcome is shown under the picker
-    /// and written to the server log.
+    /// Download (next to the AI engine picker, Local source only): opens the model
+    /// browser for the selected engine (Basalt/llama.cpp), where "Recommended"
+    /// shortlists the model that best fits this PC's RAM/VRAM and the selected model is
+    /// downloaded into the Models folder. A successfully downloaded model is selected in
+    /// the model picker afterwards (which reloads it if the server is running).
     /// </summary>
-    private async void AutoEngine_Click(object sender, RoutedEventArgs e)
+    private async void DownloadModels_Click(object sender, RoutedEventArgs e)
     {
         var settings = _settingsService.Settings;
         if (settings.IsRemoteMode) return;
-        if (_server.State is ServerState.Running or ServerState.Starting) return;
 
-        AutoEngineBtn.IsEnabled = false;
-        AutoEngineStatusText.Text = "Checking this PC and its models…";
-        AutoEngineStatusText.Visibility = Visibility.Visible;
+        var kind = EngineCombo.SelectedItem is EngineChoice { Kind: { } selectedKind }
+            ? selectedKind
+            : settings.EngineKindValue;
+        var descriptor = EngineCatalog.Get(kind);
 
-        try
+        if (_cachedSpecs is null && !_pcSpecsLoaded)
+            await LoadPcSpecsAsync();
+        var waitedMs = 0;
+        while (_cachedSpecs is null && _pcSpecsLoading && waitedMs < 10000)
         {
-            if (_cachedSpecs is null && !_pcSpecsLoaded)
-                await LoadPcSpecsAsync();
-            var waitedMs = 0;
-            while (_cachedSpecs is null && _pcSpecsLoading && waitedMs < 10000)
-            {
-                await Task.Delay(100);
-                waitedMs += 100;
-            }
-
-            if (ModelCombo.Items.Count == 0)
-                await RefreshModelsAsync();
-
-            var specs = _cachedSpecs ?? new List<(string Label, string Value)>();
-            var (ramGb, vramGb, _) = ParsePcMemoryGb(specs);
-            var (context, tokens, basis) = RecommendContextTokens(specs);
-
-            settings.ContextSize = context;
-            settings.MaxTokens = tokens;
-            _settingsService.Save();
-
-            _loadingSettings = true;
-            try
-            {
-                SelectContextOption(ContextCombo, context);
-                SelectMaxTokensOption(MaxTokensCombo, tokens);
-            }
-            finally
-            {
-                _loadingSettings = false;
-            }
-            UpdateRecommendationLabels();
-
-            var items = (ModelCombo.ItemsSource as IEnumerable<ModelItem>)?.ToList() ?? new List<ModelItem>();
-            string message;
-            if (items.Count == 0)
-            {
-                message = $"Auto: no models found in the models folder — context {context:N0} / max tokens {tokens:N0} set for {basis}.";
-            }
-            else
-            {
-                var chosen = PickBestModel(items, ramGb, vramGb, out var fitsComfortably);
-                settings.LastModelPath = chosen.Path;
-                _settingsService.Save();
-                // Fires SelectionChanged, which persists the model and refreshes the UI.
-                // The server is stopped here (Auto is locked while it runs), so nothing reloads.
-                ModelCombo.SelectedItem = chosen;
-
-                var chosenName = File.Exists(chosen.Path) ? Path.GetFileName(chosen.Path) : chosen.Path;
-                var sizeGb = ModelSizeGb(chosen);
-                var sizeText = sizeGb > 0 ? $" ({sizeGb:0.0} GB)" : "";
-                if (fitsComfortably)
-                {
-                    message = $"Auto: {chosenName}{sizeText} — context {context:N0}, max tokens {tokens:N0} ({basis}).";
-                }
-                else if (ramGb <= 0 && vramGb <= 0)
-                {
-                    message = $"Auto: PC specs unavailable, using conservative values — smallest model {chosenName}{sizeText}, context {context:N0}, max tokens {tokens:N0}.";
-                }
-                else
-                {
-                    message = $"Auto: no model fits comfortably for {basis}; smallest chosen: {chosenName}{sizeText} — context {context:N0}, max tokens {tokens:N0}.";
-                }
-            }
-
-            AutoEngineStatusText.Text = message;
-            AppendLog("[app] " + message);
+            await Task.Delay(100);
+            waitedMs += 100;
         }
-        catch (Exception ex)
+
+        var specs = _cachedSpecs ?? new List<(string Label, string Value)>();
+        var (ramGb, vramGb, _) = ParsePcMemoryGb(specs);
+
+        var dialog = new ModelDownloadWindow(
+            kind,
+            descriptor.DisplayName,
+            settings.ModelsFolder,
+            ramGb,
+            vramGb,
+            _modelDownloader)
         {
-            AutoEngineStatusText.Text = "Auto failed: " + ex.Message;
-            AppendLog("[app] Auto failed: " + ex.Message);
-        }
-        finally
-        {
-            UpdateEngineSettingsLock();
-        }
+            Owner = this
+        };
+        dialog.ShowDialog();
+
+        if (dialog.DownloadedModel is not { } downloaded) return;
+
+        var message = $"Downloaded {downloaded.Name} ({downloaded.SizeText}) into {settings.ModelsFolder}.";
+        ModelDownloadStatusText.Text = message;
+        ModelDownloadStatusText.Visibility = Visibility.Visible;
+        AppendLog("[models] " + message);
+
+        await RefreshModelsAsync();
+        var items = (ModelCombo.ItemsSource as IEnumerable<ModelItem>)?.ToList() ?? new List<ModelItem>();
+        var fileName = dialog.DownloadedPaths
+            .Select(Path.GetFileName)
+            .FirstOrDefault(name => name is not null &&
+                (name.EndsWith(".basalt", StringComparison.OrdinalIgnoreCase) ||
+                 name.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)))
+            ?? Path.GetFileName(dialog.DownloadedPaths.FirstOrDefault() ?? "");
+        var match = items.FirstOrDefault(i =>
+            string.Equals(Path.GetFileName(i.Path), fileName, StringComparison.OrdinalIgnoreCase));
+
+        if (match is not null) ModelCombo.SelectedItem = match;
     }
 
     /// <summary>
@@ -1494,71 +1479,6 @@ public partial class MainWindow : Window
         {
             UpdateEngineSettingsLock();
         }
-    }
-
-    /// <summary>
-    /// Best model for this PC: the largest whose size fits the usable-memory budget
-    /// (VRAM + half the system RAM — the same effective-memory figure the context
-    /// tiers use — keeping 15% headroom for the KV cache and runtime overhead). If
-    /// none fit, the smallest model with a known size (the best chance of running);
-    /// with no usable sizes at all, the first model.
-    /// </summary>
-    private static ModelItem PickBestModel(List<ModelItem> items, double ramGb, double vramGb, out bool fitsComfortably)
-    {
-        var budgetGb = (vramGb + ramGb * 0.5) * 0.85;
-        var scored = items.Select(item => (Item: item, SizeGb: ModelSizeGb(item))).ToList();
-
-        var fitting = scored
-            .Where(s => s.SizeGb > 0 && s.SizeGb <= budgetGb)
-            .OrderByDescending(s => s.SizeGb)
-            .FirstOrDefault();
-        if (fitting.Item is not null)
-        {
-            fitsComfortably = true;
-            return fitting.Item;
-        }
-
-        fitsComfortably = false;
-        var smallest = scored
-            .Where(s => s.SizeGb > 0)
-            .OrderBy(s => s.SizeGb)
-            .FirstOrDefault();
-        return smallest.Item ?? scored[0].Item;
-    }
-
-    /// <summary>Model file size in GiB: from disk for local files, otherwise parsed from the picker display (Ollama shows e.g. "llama3.1 (4.7 GB)"). 0 when unknown.</summary>
-    private static double ModelSizeGb(ModelItem item)
-    {
-        try
-        {
-            if (File.Exists(item.Path))
-                return new FileInfo(item.Path).Length / (1024d * 1024 * 1024);
-        }
-        catch
-        {
-            // Fall through to parsing the display text.
-        }
-
-        return TryParseSizeGb(item.Display, out var gb) ? gb : 0;
-    }
-
-    private static bool TryParseSizeGb(string? text, out double gb)
-    {
-        gb = 0;
-        var match = Regex.Match(text ?? "", @"([\d]+(?:[.,][\d]+)?)\s*(TB|GB|MB)\b", RegexOptions.IgnoreCase);
-        if (!match.Success) return false;
-        var raw = match.Groups[1].Value;
-        if (!double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) &&
-            !double.TryParse(raw.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out value))
-        {
-            return false;
-        }
-
-        var unit = match.Groups[2].Value;
-        gb = unit.Equals("TB", StringComparison.OrdinalIgnoreCase) ? value * 1024
-            : unit.Equals("MB", StringComparison.OrdinalIgnoreCase) ? value / 1024
-            : value;
-        return gb > 0;
     }
 
     private void OpenModelsFolder_Click(object sender, RoutedEventArgs e)
@@ -1873,13 +1793,7 @@ public partial class MainWindow : Window
     {
         var (ramGb, vramGb, hasGpu) = ParsePcMemoryGb(specs);
 
-        var effectiveGb = vramGb + ramGb * 0.5;
-        var (rawContext, rawTokens) = effectiveGb >= 24 ? (32768, 16384)
-            : effectiveGb >= 12 ? (16384, 8192)
-            : effectiveGb >= 6 ? (8192, 4096)
-            : (4096, 2048);
-        var context = SettingsService.SnapToSelectableContextOption(rawContext);
-        var tokens = SettingsService.SnapToSelectableMaxTokensOption(rawTokens);
+        var (context, tokens) = EngineLaunchTuning.RecommendContextTokens(ramGb, vramGb, hasGpu);
 
         var basis = ramGb > 0 ? $"{ramGb:0.#} GB RAM" : "RAM unknown";
         basis += vramGb > 0
@@ -2206,6 +2120,7 @@ public partial class MainWindow : Window
     private void RefreshEngineInstallUi()
     {
         var settings = _settingsService.Settings;
+        var hardware = PcHardware.Detect();
         var basalt = IsEngineInstalled(InstallableEngine.Basalt, settings);
         var llama = IsEngineInstalled(InstallableEngine.LlamaCpp, settings);
         var strataPath = StrataLocator.FindStrata(settings.EnginesFolder, settings.StrataExePath);
@@ -2215,6 +2130,14 @@ public partial class MainWindow : Window
         {
             settings.StrataExePath = strataPath;
             _settingsService.Save();
+        }
+
+        if (BasaltBadgeText is not null)
+        {
+            BasaltBadgeText.Text = EngineInstallCatalog.BadgeFor(InstallableEngine.Basalt, hardware);
+            var issue = EngineInstallService.CheckBasaltCompatibility(hardware);
+            InstallBasaltButton.ToolTip = issue
+                ?? $"Install Basalt for {hardware.GpuName} (CUDA runtime libraries are installed automatically).";
         }
 
         SetInstallButton(InstallBasaltButton, InstallableEngine.Basalt, basalt);
@@ -2245,8 +2168,18 @@ public partial class MainWindow : Window
     private void SetInstallButton(Button button, InstallableEngine engine, bool installed)
     {
         var busy = _engineOperationInProgress && _busyEngine == engine;
+        if (busy && !_busyEngineUninstalling)
+        {
+            // A running engine download behaves like the model Download button: Stop
+            // interrupts the operation and removes unfinished files.
+            button.Content = _engineInstallStopping ? "Stopping..." : "Stop";
+            button.IsEnabled = !_engineInstallStopping;
+            if (TryFindResource("BaseButton") is Style stopStyle) button.Style = stopStyle;
+            return;
+        }
+
         button.Content = busy
-            ? (_busyEngineUninstalling ? "Uninstalling..." : "Installing...")
+            ? "Uninstalling..."
             : installed ? "Uninstall" : "Install";
         button.IsEnabled = !_engineOperationInProgress;
 
@@ -2257,10 +2190,23 @@ public partial class MainWindow : Window
 
     private async void EngineAction_Click(object sender, RoutedEventArgs e)
     {
-        if (_engineOperationInProgress ||
-            sender is not Button { Tag: string tag } ||
+        if (sender is not Button { Tag: string tag } ||
             !Enum.TryParse<InstallableEngine>(tag, out var engine))
         {
+            return;
+        }
+
+        if (_engineOperationInProgress)
+        {
+            // Clicking Stop on the busy install button cancels the download/install.
+            if (_busyEngine == engine && !_busyEngineUninstalling && !_engineInstallStopping)
+            {
+                _engineInstallStopping = true;
+                _engineInstallCts?.Cancel();
+                EngineInstallStatusText.Text =
+                    "Stopping " + EngineInstallCatalog.DisplayName(engine) + " installation...";
+                RefreshEngineInstallUi();
+            }
             return;
         }
 
@@ -2280,29 +2226,49 @@ public partial class MainWindow : Window
         var root = settings.EnginesFolder;
         var name = EngineInstallCatalog.DisplayName(engine);
         var target = Path.Combine(root, EngineInstallCatalog.TargetFolderName(engine));
+
+        if (engine == InstallableEngine.Basalt)
+        {
+            var issue = EngineInstallService.CheckBasaltCompatibility(PcHardware.Detect());
+            if (issue is not null)
+            {
+                EngineInstallStatusText.Visibility = Visibility.Visible;
+                EngineInstallStatusText.Text = issue;
+                AppendLog("[install] " + issue);
+                MessageBox.Show(this, issue, "Basalt not supported on this PC",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+
         var answer = ConfirmDialog.Ask(
             this,
             "Install " + name + "?",
             "Install " + name + " in:\n\n" + target +
             "\n\nThe app will download the official release and install it there. " +
+            "Any old incomplete files in the target folder are removed first. " +
             "You can change the Engines folder in Settings -> General.",
             approveText: "Install",
             denyText: "Cancel");
 
         if (answer != ConfirmResult.Approve) return;
 
+        using var cts = new CancellationTokenSource();
+        _engineInstallCts = cts;
+        _engineInstallStopping = false;
         BeginEngineOperation(engine, uninstalling: false, "Preparing " + name + "...");
         AppendLog("[install] Installing " + name + " in \"" + target + "\".");
 
         var progress = new Progress<string>(message =>
         {
+            if (_engineInstallStopping) return;
             EngineInstallStatusText.Text = message;
             AppendLog("[install] " + message);
         });
 
         try
         {
-            var installedPath = await _engineInstaller.InstallAsync(engine, root, progress);
+            var installedPath = await _engineInstaller.InstallAsync(engine, root, progress, cts.Token);
             var detected = EngineCatalog.Detect(settings);
             if (engine == InstallableEngine.Strata)
             {
@@ -2319,6 +2285,13 @@ public partial class MainWindow : Window
 
             EngineInstallStatusText.Text = name + " installed in " + installedPath + ".";
             AppendLog("[install] " + name + " installed in \"" + installedPath + "\".");
+        }
+        catch (OperationCanceledException)
+        {
+            EngineInstallStatusText.Text = name + " installation stopped. Unfinished files were removed.";
+            AppendLog("[install] " + name + " installation stopped; unfinished files removed.");
+            UpdateEngineAvailabilityUi();
+            RefreshEngineInstallUi();
         }
         catch (Exception ex)
         {
@@ -2449,9 +2422,42 @@ public partial class MainWindow : Window
         _engineOperationInProgress = false;
         _busyEngine = null;
         _busyEngineUninstalling = false;
+        _engineInstallStopping = false;
+        _engineInstallCts = null;
         RefreshEngineInstallUi();
         EnginesFolderBox.IsEnabled = true;
         EnginesBrowseBtn.IsEnabled = true;
+    }
+
+    private async void HealthCheck_Click(object sender, RoutedEventArgs e)
+    {
+        if (_healthCheckInProgress) return;
+        _healthCheckInProgress = true;
+        HealthCheckButton.IsEnabled = false;
+        HealthCheckStatusText.Text = "Checking download links…";
+
+        var progress = new Progress<string>(message => HealthCheckStatusText.Text = message);
+        try
+        {
+            var report = await _healthService.CheckAllAsync(progress);
+            HealthCheckStatusText.Text = report.Summary;
+            AppendLog("[health] " + report.Summary);
+            foreach (var item in report.BrokenItems)
+            {
+                AppendLog("[health] unavailable: " + item.Name + " — " + item.Url +
+                          " (" + (item.Error ?? "HTTP " + item.StatusCode) + ")");
+            }
+        }
+        catch (Exception ex)
+        {
+            HealthCheckStatusText.Text = "Health check failed: " + ex.Message;
+            AppendLog("[health] Health check failed: " + ex.Message);
+        }
+        finally
+        {
+            _healthCheckInProgress = false;
+            HealthCheckButton.IsEnabled = true;
+        }
     }
 
     /// <summary>
@@ -2494,8 +2500,9 @@ public partial class MainWindow : Window
         var missing = !HasEngineInstalled && !settings.IsRemoteMode;
 
         NoEngineBanner.Visibility = missing ? Visibility.Visible : Visibility.Collapsed;
+        UpdateNoModelBanner();
 
-        ToggleBtn.IsEnabled = !missing;
+        ToggleBtn.IsEnabled = !missing && CanStartLocalServer();
         ModelCombo.IsEnabled = !missing;
         // Managing the model folder and reading/exporting the log works without an engine
         // (and is exactly what you need while installing one), so these stay available.
@@ -2511,6 +2518,46 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
+    /// Shows the no-model warning banner when the local AI source has an engine
+    /// installed but no model is available/selected. Hidden in remote mode, while no
+    /// engine is installed (the no-engine banner covers that), and as soon as a model
+    /// exists and is selected (e.g. after changing the Models folder).
+    /// </summary>
+    private void UpdateNoModelBanner()
+    {
+        if (NoModelBanner is null) return;
+
+        var settings = _settingsService.Settings;
+        var localMode = !settings.IsRemoteMode;
+        var noModel = localMode && HasEngineInstalled && ModelCombo.SelectedItem is not ModelItem;
+        NoModelBanner.Visibility = noModel ? Visibility.Visible : Visibility.Collapsed;
+        if (!noModel) return;
+
+        var hasAnyModels = (ModelCombo.ItemsSource as IEnumerable<ModelItem>)?.Any() == true ||
+                           ModelCombo.Items.Count > 0;
+        var engineName = EngineCatalog.Get(settings.EngineKindValue).DisplayName;
+        if (hasAnyModels)
+        {
+            NoModelBannerTitle.Text = "⚠  No model selected";
+            NoModelBannerText.Text =
+                $"Pick a model for {engineName} in the AI panel (☰ menu), or press Download model.";
+        }
+        else
+        {
+            NoModelBannerTitle.Text = "⚠  No local AI model found";
+            NoModelBannerText.Text =
+                $"No models were found in \"{settings.ModelsFolder}\". Download one, put a model file there, " +
+                "or change the Models folder in Settings → General.";
+        }
+    }
+
+    private void DownloadModelFromBanner_Click(object sender, RoutedEventArgs e)
+    {
+        ShowAiPanel();
+        DownloadModels_Click(sender, e);
+    }
+
+    /// <summary>
     /// Keeps the selected engine in step with what is installed: if the stored engine
     /// is missing while another was detected, switches to the first detected engine
     /// (and its port). Returns true when it changed the settings.
@@ -2519,12 +2566,79 @@ public partial class MainWindow : Window
     {
         var settings = _settingsService.Settings;
         var choices = EngineCatalog.SelectableEngines(detected);
-        var selected = EngineCatalog.ResolveSelection(settings.EngineKindValue, choices);
-        if (selected is null || selected.Value == settings.EngineKindValue) return false;
+        var resolved = EngineCatalog.ResolveSelection(settings.EngineKindValue, choices);
+        if (resolved is null) return false;
 
-        settings.EngineKind = selected.Value.ToString();
-        settings.Port = EngineCatalog.Get(selected.Value).DefaultPort;
+        // Keep an explicit choice the user already made when it is installed;
+        // otherwise auto-select what suits this PC (Basalt on strong NVIDIA PCs,
+        // llama.cpp on weaker/any-GPU machines).
+        var hasExplicitInstalledChoice = !string.IsNullOrWhiteSpace(settings.EngineKind) &&
+                                         choices.Contains(settings.EngineKindValue);
+        var selected = hasExplicitInstalledChoice
+            ? resolved.Value
+            : EngineCatalog.RecommendEngine(choices, PcHardware.Detect()) ?? resolved.Value;
+
+        if (string.Equals(settings.EngineKind, selected.ToString(), StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        settings.EngineKind = selected.ToString();
+        settings.Port = EngineCatalog.Get(selected).DefaultPort;
         return true;
+    }
+
+    /// <summary>
+    /// Re-detects installed engines and refreshes the AI engine picker: when the stored
+    /// engine is not installed, the first detected engine is selected automatically (and
+    /// its settings saved). Called when the Local engine AI source is selected so the
+    /// engine picker always reflects the first engine detected as installed.
+    /// </summary>
+    private void SyncDetectedEngineSelection()
+    {
+        var settings = _settingsService.Settings;
+        var detected = EngineCatalog.Detect(settings);
+        if (AlignEngineKindWithDetected(detected)) _settingsService.Save();
+        var choices = EngineCatalog.SelectableEngines(detected);
+
+        if (choices.Count == 0)
+        {
+            if (EngineCombo.Items.Count != 1 ||
+                EngineCombo.Items[0] is not EngineChoice { Kind: null })
+            {
+                EngineCombo.Items.Clear();
+                EngineCombo.Items.Add(new EngineChoice { Label = "No engine installed" });
+                EngineCombo.SelectedIndex = 0;
+            }
+            UpdateEngineAvailabilityUi(detected);
+            return;
+        }
+
+        var listed = EngineCombo.Items.OfType<EngineChoice>().Select(c => c.Kind).ToList();
+        var inSync = listed.Count == choices.Count &&
+                     listed.SequenceEqual(choices.Select(k => (EngineKind?)k));
+        if (!inSync)
+        {
+            EngineCombo.Items.Clear();
+            foreach (var kind in choices)
+            {
+                EngineCombo.Items.Add(new EngineChoice
+                {
+                    Kind = kind,
+                    Label = EngineCatalog.Get(kind).DisplayName
+                });
+            }
+        }
+
+        var selectedKind = EngineCatalog.ResolveSelection(settings.EngineKindValue, choices);
+        var selectedItem = EngineCombo.Items
+            .OfType<EngineChoice>()
+            .FirstOrDefault(c => c.Kind == selectedKind)
+            ?? EngineCombo.Items[0];
+        if (!ReferenceEquals(EngineCombo.SelectedItem, selectedItem))
+        {
+            EngineCombo.SelectedItem = selectedItem;
+        }
+
+        UpdateEngineAvailabilityUi(detected);
     }
 
     private void LoadSettingsIntoPanel()
@@ -2564,6 +2678,8 @@ public partial class MainWindow : Window
         ModelsFolderBox.Text = SettingsService.DisplayPath(settings.ModelsFolder);
         EnginesFolderBox.Text = SettingsService.DisplayPath(settings.EnginesFolder);
         ResourcesFolderBox.Text = SettingsService.DisplayPath(settings.ResourcesFolder);
+        TrainingFolderBox.Text = SettingsService.DisplayPath(settings.TrainingFolder);
+        UpdateTrainingStatus(settings.TrainingFolder);
         PortBox.Text = EffectivePort(settings).ToString(CultureInfo.InvariantCulture);
 
         if (ContextCombo.Items.Count == 0 && MaxTokensCombo.Items.Count == 0)
@@ -2668,8 +2784,8 @@ public partial class MainWindow : Window
         EngineLabel.Visibility = localVisibility;
         EngineCombo.Visibility = localVisibility;
         EngineGrid.Visibility = localVisibility;
-        AutoEngineBtn.Visibility = Visibility.Visible;
-        AutoEngineStatusText.Visibility = remote || string.IsNullOrWhiteSpace(AutoEngineStatusText.Text)
+        DownloadModelsBtn.Visibility = Visibility.Visible;
+        ModelDownloadStatusText.Visibility = remote || string.IsNullOrWhiteSpace(ModelDownloadStatusText.Text)
             ? Visibility.Collapsed
             : Visibility.Visible;
         ModelSectionPanel.Visibility = localVisibility;
@@ -2696,6 +2812,10 @@ public partial class MainWindow : Window
         EnginesBrowseBtn.IsEnabled = !_engineOperationInProgress;
         ResourcesFolderBox.IsEnabled = true;
         ResourcesBrowseBtn.IsEnabled = true;
+        TrainingFolderBox.IsEnabled = true;
+        TrainingBrowseBtn.IsEnabled = true;
+        TrainingOpenBtn.IsEnabled = true;
+        TrainingClearBtn.IsEnabled = true;
         PortBox.IsEnabled = !remote;
         UpdateEngineSettingsLock();
         _chatController.RefreshAvailability();
@@ -2731,11 +2851,10 @@ public partial class MainWindow : Window
             ? "KV cache format is set when the server starts: stop the server to change it."
             : "Applied when the server starts. int8 is the default; nvfp4 uses about 40% less KV memory, leaving more GPU memory for experts at long context.";
 
-        const string autoToolTip = "Pick the best model for this PC and set max context / max tokens to the recommended values for its RAM and VRAM.";
-        AutoEngineBtn.IsEnabled = !remote && !locked;
-        AutoEngineBtn.ToolTip = locked
-            ? "Stop the server to use Auto: it changes max context, which applies when the server starts."
-            : autoToolTip;
+        DownloadModelsBtn.IsEnabled = !remote && HasEngineInstalled;
+        DownloadModelsBtn.ToolTip = !HasEngineInstalled
+            ? "No local AI engine installed. Install one above to download models."
+            : "Browse and download models for the selected AI engine.";
         AutoContextBtn.IsEnabled = remote;
     }
 
@@ -2953,6 +3072,21 @@ public partial class MainWindow : Window
         ApplyResourcesFolder(dialog.FolderName);
     }
 
+    private void BrowseTrainingFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFolderDialog
+        {
+            Title = "Select the training folder"
+        };
+
+        var trainingInitial = SettingsService.ResolveRuntimePath(TrainingFolderBox.Text);
+        if (Directory.Exists(trainingInitial)) dialog.InitialDirectory = trainingInitial;
+        if (dialog.ShowDialog(this) != true) return;
+
+        TrainingFolderBox.Text = SettingsService.DisplayPath(dialog.FolderName);
+        ApplyTrainingFolder(dialog.FolderName);
+    }
+
     // ---------------------------------------------------------------------
     // Settings auto-save: every control applies its change immediately.
     // Numeric boxes apply as soon as the text parses; invalid text is left
@@ -3071,24 +3205,21 @@ public partial class MainWindow : Window
         settings.AiSource = remote ? "Remote" : "Local";
         _settingsService.Save();
 
-        // Switching to Remote hides Start/Stop, so stop a running local engine now
-        // instead of stranding it (an adopted Ollama server just detaches).
+        // Switching to Remote hides Start/Stop, so stop a running local engine now.
         if (remote)
         {
-            // Release any models this app loaded into an Ollama server, even when
-            // the server is already Stopped (the Toggle button is hidden in Remote
-            // mode, so this is the only chance to release a leftover model).
-            try
+            if (_server.State is ServerState.Running or ServerState.Starting)
             {
-                var settingsNow = _settingsService.Settings;
-                if (settingsNow.EngineKindValue == EngineKind.Ollama && !string.IsNullOrWhiteSpace(settingsNow.LastModelPath))
-                {
-                    var name = EngineCatalog.Get(settingsNow.EngineKindValue).ModelNameForChat(settingsNow.LastModelPath);
-                    _server.NoteModelUsed(name);
-                }
-                _ = _server.ReleaseLoadedModelsAsync();
+                AppendLog("[app] Remote mode selected: stopping the local engine (switch back to Local engine to use it again).");
+                _ = StopServerFromTrayAsync();
             }
-            catch { }
+        }
+        else
+        {
+            // Local engine source selected: detect installed engines and automatically
+            // pick the first detected one when the stored choice is not installed (or
+            // refresh the picker so the first installed engine is selected).
+            SyncDetectedEngineSelection();
         }
         if (remote && _server.State is ServerState.Running or ServerState.Starting)
         {
@@ -3306,11 +3437,10 @@ public partial class MainWindow : Window
         UpdateTaskTopmost();
     }
 
-    /// <summary>Applies the "Always on top" preference to the main window.</summary>
+    /// <summary>Applies the "Always on top" preference to every app window.</summary>
     private void UpdateTaskTopmost()
     {
-        var wantMainTopmost = _settingsService.Settings.AlwaysOnTop;
-        if (Topmost != wantMainTopmost) Topmost = wantMainTopmost;
+        WindowSettings.ApplyAlwaysOnTopToAllWindows();
     }
 
     private void NumericSetting_TextChanged(object sender, TextChangedEventArgs e)
@@ -3495,6 +3625,124 @@ public partial class MainWindow : Window
         _ = Task.Run(() => _resources.ReloadAsync(folder, AppendLog));
     }
 
+    private void TrainingFolderBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyTrainingFolder(TrainingFolderBox.Text);
+    }
+
+    private void ApplyTrainingFolder(string? text)
+    {
+        var settings = _settingsService.Settings;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            TrainingFolderBox.Text = SettingsService.DisplayPath(settings.TrainingFolder);
+            return;
+        }
+
+        var folder = SettingsService.ResolveRuntimePath(text);
+
+        if (string.Equals(folder, settings.TrainingFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            TrainingFolderBox.Text = SettingsService.DisplayPath(folder);
+            UpdateTrainingStatus(folder);
+            return;
+        }
+
+        settings.TrainingFolder = folder;
+        _settingsService.Save();
+        SettingsService.EnsureTrainingFolder(folder);
+        RebindTrainingStore(folder);
+        TrainingFolderBox.Text = SettingsService.DisplayPath(folder);
+        UpdateTrainingStatus(folder);
+        AppendLog("[app] Training folder changed to \"" + folder + "\".");
+    }
+
+    private void RebindTrainingStore(string folder)
+    {
+        if (System.Windows.Application.Current is not App app) return;
+        var store = app.RefreshTrainingStore(SettingsService.EnsureTrainingFolder(folder));
+        _chatController.SetTrainingStore(store);
+    }
+
+    private void OpenTrainingFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var folder = SettingsService.EnsureTrainingFolder(_settingsService.Settings.TrainingFolder);
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(folder) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] Could not open the Training folder: " + ex.Message);
+        }
+
+        UpdateTrainingStatus(folder);
+    }
+
+    private void ClearTrainingFolder_Click(object sender, RoutedEventArgs e)
+    {
+        var folder = SettingsService.EnsureTrainingFolder(_settingsService.Settings.TrainingFolder);
+        var full = Path.GetFullPath(folder);
+        var root = Path.GetPathRoot(full) ?? "";
+        if (string.Equals(full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            AppendLog("[app] Refusing to clear a drive root as the Training folder.");
+            return;
+        }
+
+        var confirm = MessageBox.Show(
+            $"Delete everything inside the Training folder?\n\n{folder}",
+            "Clear training folder",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        try
+        {
+            foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
+            {
+                if (Directory.Exists(entry)) Directory.Delete(entry, recursive: true);
+                else File.Delete(entry);
+            }
+
+            SettingsService.EnsureTrainingFolder(folder);
+            RebindTrainingStore(folder);
+            AppendLog("[app] Cleared the Training folder: " + folder);
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] Could not clear the Training folder: " + ex.Message);
+        }
+
+        UpdateTrainingStatus(folder);
+    }
+
+    private void UpdateTrainingStatus(string? folder)
+    {
+        if (TrainingStatusText is null) return;
+        var resolved = SettingsService.EnsureTrainingFolder(folder);
+        var skills = CountTrainingEntries(Path.Combine(resolved, TrainingStore.SkillsFolderName));
+        var reflections = CountTrainingEntries(Path.Combine(resolved, TrainingStore.ReflectionsFolderName));
+        TrainingStatusText.Text = $"{skills} skills, {reflections} reflections";
+    }
+
+    private static int CountTrainingEntries(string folder)
+    {
+        try
+        {
+            return Directory.Exists(folder)
+                ? Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).Count()
+                : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     private void SystemPromptBox_LostFocus(object sender, RoutedEventArgs e)
     {
         if (_loadingSettings) return;
@@ -3549,8 +3797,14 @@ public partial class MainWindow : Window
             defaults.ResourcesFolder = SettingsService.ResolveRuntimePath(SettingsService.DefaultResourcesFolderName);
         }
 
+        defaults.TrainingFolder = SettingsService.ResolveRuntimePath(
+            string.IsNullOrWhiteSpace(defaults.TrainingFolder) ? SettingsService.DefaultTrainingFolderName : defaults.TrainingFolder);
+
         var detected = EngineCatalog.Detect(defaults);
-        defaults.EngineKind = detected.Count > 0 ? detected[0].ToString() : EngineKind.Basalt.ToString();
+        var choices = EngineCatalog.SelectableEngines(detected);
+        var recommended = EngineCatalog.RecommendEngine(choices, PcHardware.Detect())
+                          ?? (detected.Count > 0 ? detected[0] : EngineKind.Basalt);
+        defaults.EngineKind = recommended.ToString();
         defaults.Port = EngineCatalog.Get(defaults.EngineKindValue).DefaultPort;
         defaults.SystemPrompt = AppSettings.DefaultSystemPrompt;
 
@@ -3567,6 +3821,7 @@ public partial class MainWindow : Window
         settings.ModelsFolder = defaults.ModelsFolder;
         settings.EnginesFolder = defaults.EnginesFolder;
         settings.ResourcesFolder = defaults.ResourcesFolder;
+        settings.TrainingFolder = SettingsService.EnsureTrainingFolder(defaults.TrainingFolder);
         settings.Port = defaults.Port;
         settings.ContextSize = defaults.ContextSize;
         settings.Temperature = defaults.Temperature;

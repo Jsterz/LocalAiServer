@@ -13,51 +13,48 @@ public sealed class BrowserPromptContractTests
     private static string Tools() => ChatClient.ToolContractsJsonForTests();
 
     [Fact]
-    public void BookmarkWorkflow_IsCanonicalAndHasNoContradictoryBookmarksMenuInstruction()
+    public void BookmarkWorkflow_RecipesAreRemoved_AndBookmarkSafetyRemains()
     {
         var hint = Hint();
         var tools = Tools();
 
-        var list = hint.IndexOf("call list_bookmarks FIRST", StringComparison.Ordinal);
-        var open = hint.IndexOf("open the chosen bookmark", StringComparison.Ordinal);
-        var freshView = hint.IndexOf("take a fresh screenshot to get a fresh view_id", StringComparison.Ordinal);
-        var clickField = hint.IndexOf("click the site's VISIBLE page search field", StringComparison.Ordinal);
-        var verifiedFocus = hint.IndexOf("target=\"page_field\"", freshView);
-        var submit = hint.IndexOf("submit ONCE", StringComparison.Ordinal);
-        var results = hint.IndexOf("verify the site's results state", StringComparison.Ordinal);
+        Assert.DoesNotContain("call list_bookmarks FIRST", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("CANONICAL BOOKMARK-SEARCH WORKFLOW", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("open the chosen bookmark", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("submit ONCE", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("canonical first step ONLY", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("BookmarkWorkflow", hint, StringComparison.OrdinalIgnoreCase);
 
-        Assert.True(list >= 0 && open > list && freshView > open && clickField > freshView &&
-                    verifiedFocus > clickField && submit > verifiedFocus && results > submit,
-            $"canonical workflow order missing: {list},{open},{freshView},{clickField},{verifiedFocus},{submit},{results}");
-
-        Assert.DoesNotContain("open the bookmarks menu/folder", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("open the bookmarks menu/folder", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("never use the browser's bookmarks sidebar, toolbar or manager", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("never click bookmarks in browser chrome", hint, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("bookmarks menu", hint, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("bookmarks menu", tools, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("FIRST read the whole bookmarks list", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("never use the browser's bookmarks sidebar, toolbar or manager", hint, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
-    public void SiteSearchUsesVisibleUi_NoInventedFilterRoutes_AndCategoryDistinctions()
+    public void SiteSearchPlaybookAndResultListRecipes_AreRemoved_WhileSearchSafetyRemains()
     {
         var hint = Hint();
+        var tools = Tools();
 
-        Assert.Contains("Use the site's visible search UI rather than inventing /filter?keyword=... routes",
-            hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("only follow a URL pattern actually observed", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("VERIFIED NO RESULTS", hint);
-        Assert.Contains("AUTOMATION/FOCUS FAILURE", hint);
-        Assert.Contains("SITE ERROR", hint);
-        Assert.Contains("SECURITY BLOCK", hint);
-        Assert.Contains("search was NOT performed", hint);
-        Assert.Contains("in_progress/incomplete", hint);
-        Assert.Contains("visibly playing", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("SITE SEARCH + RESULT LIST BROWSING", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Run a search ONCE per site", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("mouse_move to hover", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("browser_back to return to the results list", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("move to the NEXT bookmarked site", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("VERIFIED NO RESULTS", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("AUTOMATION/FOCUS FAILURE", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("SECURITY BLOCK", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("visibly playing", hint, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Contains("no key_press 'ctrl+l'", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no type_text with target=\"address_bar\"", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("target=\"page_field\"", hint);
+        Assert.Contains("never use the browser address bar", hint, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("changed=false", hint, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("title stability", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Observations for recovery", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("retained until target-specific evidence exists", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Bound repeated focus/click correction", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("never use the address bar", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("never use the browser address bar", tools, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -77,8 +74,6 @@ public sealed class BrowserPromptContractTests
         Assert.DoesNotContain("no longer active", hint, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("conflicting crop_* values are rejected", tools, StringComparison.OrdinalIgnoreCase);
 
-        // Prompt coordinate wording matches view_id enforcement (no old "last screenshot" /
-        // "older or virtual screenshot" / region-only aiming advice).
         Assert.DoesNotContain("older or virtual screenshot", hint, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("over the last screenshot", hint, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("default to that screenshot's monitor when region is omitted", hint, StringComparison.OrdinalIgnoreCase);
@@ -104,23 +99,21 @@ public sealed class BrowserPromptContractTests
     }
 
     [Fact]
-    public void CandidateLists_AreTriedInOrderWithBackNavigationNotByPosition()
+    public void CandidateListRecipes_AreAbsent()
     {
         var hint = Hint();
         var tools = Tools();
 
-        Assert.Contains("CANDIDATE LISTS", hint);
-        Assert.Contains("Never assume the list is ordered left-to-right", hint);
-        Assert.Contains("leftmost or first item", hint);
-        Assert.Contains("try the 1st candidate", hint);
-        Assert.Contains("try the 2nd candidate", hint);
-        Assert.Contains("browser_back once to return to the list", hint);
-        Assert.Contains("next untried candidate", hint);
-        Assert.Contains("ALREADY TRIED", hint);
-        Assert.Contains("never click an already tried candidate again", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("never assume left-to-right order", tools, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("ALREADY TRIED", tools);
-        Assert.Contains("try the next untried candidate", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("CANDIDATE LISTS", hint);
+        Assert.DoesNotContain("Never assume the list is ordered left-to-right", hint);
+        Assert.DoesNotContain("leftmost or first item", hint);
+        Assert.DoesNotContain("try the 1st candidate", hint);
+        Assert.DoesNotContain("try the 2nd candidate", hint);
+        Assert.DoesNotContain("browser_back once to return to the list", hint);
+        Assert.DoesNotContain("next untried candidate", hint);
+        Assert.DoesNotContain("never assume left-to-right order", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("try the next untried candidate", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("ALREADY TRIED", tools);
     }
 
     [Fact]
@@ -137,8 +130,8 @@ public sealed class BrowserPromptContractTests
         Assert.StartsWith("Task page history", text);
         Assert.Contains("#1 Mushoku Tensei Season 3", text);
         Assert.Contains("#2 Mushoku Tensei Season 1 (opened 2x - ALREADY TRIED, do not reopen)", text);
-        Assert.Contains("browser_back", text);
-        Assert.Contains("next untried candidate", text);
+        Assert.DoesNotContain("browser_back", text);
+        Assert.DoesNotContain("next untried candidate", text);
         Assert.True(text.Length <= 560);
 
         var many = new List<PcTools.TaskPageAttempt>();
@@ -155,21 +148,24 @@ public sealed class BrowserPromptContractTests
     }
 
     [Fact]
-    public void PlaylistRequests_CheckHistoryWithYouTubeWeightedHighest_NotBookmarksFirst()
+    public void PlaylistRecipes_AndYouTubeDefault_AreAbsent_HistoryToolKeepsMediaSemantics()
     {
         var hint = Hint();
         var tools = Tools();
 
         Assert.Contains("\"name\":\"list_history\"", tools);
         Assert.Contains("media_only", tools);
-        Assert.Contains("YouTube highest", tools);
-        Assert.Contains("list_history", hint);
-        Assert.Contains("media_only=true", hint);
-        Assert.Contains("Do not use list_bookmarks for this", hint);
-        Assert.Contains("YouTube are weighted highest", hint);
-        Assert.Contains("https://www.youtube.com/feed/library", hint);
-        Assert.Contains("CANONICAL BOOKMARK-SEARCH WORKFLOW (only when the user explicitly asks for a bookmark", hint);
-        Assert.Contains("list_history", Tools());
+        Assert.DoesNotContain("YouTube highest", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("playlist sites weighted", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("list_history", hint);
+        Assert.DoesNotContain("media_only=true", hint);
+        Assert.DoesNotContain("Do not use list_bookmarks for this", hint);
+        Assert.DoesNotContain("YouTube are weighted highest", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("https://www.youtube.com/feed/library", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Default to YouTube", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("default to YouTube", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("play my playlist", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Prefer a direct link", hint, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -191,8 +187,6 @@ public sealed class BrowserPromptContractTests
         Assert.Contains("timeout/timer is running", tools, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("extends by another second", hint, StringComparison.OrdinalIgnoreCase);
 
-        // Repeated waiting is allowed (duplicate guard exempt) and does not reset the task
-        // timeout: waiting for the full global timeout stops the whole request.
         Assert.True(ChatClient.IsDuplicateGuardExempt("wait"));
         var waitCall = new ToolCall("w1", "wait", "{\"seconds\":1}");
         Assert.False(ChatClient.IsProgressCall(waitCall, new ToolResult("Waited 1 seconds."),
@@ -200,20 +194,14 @@ public sealed class BrowserPromptContractTests
     }
 
     [Fact]
-    public void SiteSearchLoop_NeverUsesAddressBar_AndRefusesRepeatedSiteSearchesAndGuessedRoutes()
+    public void SiteSearchSafety_NeverUsesAddressBar_AndRefusesGuessedRoutes()
     {
         var hint = Hint();
         var tools = Tools();
 
-        Assert.Contains("SITE SEARCH + RESULT LIST BROWSING", hint);
-        Assert.Contains("Never use the browser address bar", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("never use the browser address bar", hint, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("no key_press 'ctrl+l'", hint, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("no type_text with target=\"address_bar\"", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Run a search ONCE per site", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("mouse_move to hover", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("browser_back to return to the results list", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("move to the NEXT bookmarked site", hint, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("repeating the same search or spamming searches on the same site is refused", hint);
 
         Assert.True(PcTools.LooksLikeSearchOrFilterRoute(new Uri("https://aniwave.si/search?keyword=konosuba")));
         Assert.True(PcTools.LooksLikeSearchOrFilterRoute(new Uri("https://aniwave.si/filter?keyword=konosuba&type=tv&status=all")));
@@ -260,5 +248,35 @@ public sealed class BrowserPromptContractTests
         Assert.DoesNotContain("for a deliberate web search", tools, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("type the query, then press Enter", hint, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("type the query, then press Enter", tools, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void RemovedRecipeStrings_AreAbsentFromPromptAndToolContracts()
+    {
+        var hint = Hint();
+        var tools = Tools();
+        var removed = new[]
+        {
+            "CANONICAL BOOKMARK-SEARCH WORKFLOW",
+            "CANDIDATE LISTS",
+            "SITE SEARCH + RESULT LIST BROWSING",
+            "Default to YouTube",
+            "default to YouTube",
+            "https://www.youtube.com/feed/library",
+            "Prefer a direct link",
+            "For requests like 'play my playlist'",
+            "call list_bookmarks FIRST",
+            "move to the NEXT bookmarked site",
+            "next untried candidate",
+            "try the 1st candidate",
+            "try the 2nd candidate",
+            "media_only=true",
+            "submit ONCE",
+        };
+        foreach (var phrase in removed)
+        {
+            Assert.DoesNotContain(phrase, hint, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(phrase, tools, StringComparison.OrdinalIgnoreCase);
+        }
     }
 }

@@ -12,10 +12,8 @@ namespace LocalAiServer;
 /// Pop-out of the Status tab: a second <see cref="StatusView"/>
 /// (same live cards and server log as the docked panel) in its own window.
 /// Opened from the Status panel's Pop out button; closing hides it (Esc too),
-/// and only <see cref="ForceClose"/> really closes it on app exit. The
-/// Always-on-top checkbox starts unticked so the pop-out does not cover apps
-/// an agent task is operating; tick it to pin the window above the others
-/// (the choice is kept while the window is hidden/reopened in the session).
+/// and only <see cref="ForceClose"/> really closes it on app exit. Always-on-top
+/// follows the app-wide Setting in Settings → Startup &amp; Window.
 /// </summary>
 public sealed class StatusWindow : Window
 {
@@ -34,7 +32,7 @@ public sealed class StatusWindow : Window
         MinHeight = 480;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         ShowInTaskbar = true;
-        Topmost = false;
+        WindowSettings.ApplyAlwaysOnTop(this);
         Background = ResBrush("BgBrush", "#0A0A0A");
         Foreground = ResBrush("TextBrush", "#FFFFFF");
         SetResourceReference(BackgroundProperty, "BgBrush");
@@ -65,20 +63,6 @@ public sealed class StatusWindow : Window
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center
         };
-        var topmostCheck = new CheckBox
-        {
-            Content = "Always on top",
-            IsChecked = false,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 10, 0),
-            Foreground = ResBrush("TextBrush", "#FFFFFF"),
-            ToolTip = "Keep this window above all others. Untick it while an agent task operates other apps."
-        };
-        topmostCheck.SetResourceReference(Control.ForegroundProperty, "TextBrush");
-        topmostCheck.Checked += (_, _) => Topmost = true;
-        topmostCheck.Unchecked += (_, _) => Topmost = false;
-        headerButtons.Children.Add(topmostCheck);
-
         var closeButton = new Button
         {
             Content = "Close  (Esc)",

@@ -1,39 +1,43 @@
 # Local AI Server
 
-Local AI Server is a Windows desktop chat app for a local AI engine (Basalt,
-llama.cpp or Ollama) or a remote OpenAI-compatible API. It also lets the model
+Local AI Server is a Windows desktop chat app for a local AI engine (Basalt or
+llama.cpp) or a remote OpenAI-compatible API. It also lets the model
 use your PC for tasks, with confirmation.
 
 **v0.4 is a self-contained Windows x64 executable: no .NET SDK or .NET Desktop
 Runtime is required.** A local engine starts only when you press **Start**.
-
+****
 ## Quick start
 
 Run `LocalAiServer.exe` (v0.4, Windows 10/11 x64) from its own folder; settings
 and default folders live next to it.
 
-### Local AI
-
+### Local AI****
+****
 1. Install one engine and add a model:
-   - **Basalt** — NVIDIA Blackwell GPU, CUDA 13, and
+   - **Basalt** — NVIDIA RTX 30/40/50 series GPU, CUDA 13, and
      [uv](https://docs.astral.sh/uv/getting-started/installation/) (current
-     releases ship a `pyproject.toml`; older ones need Python 3.12).
+     releases ship a `pyproject.toml`; older ones need Python 3.12). The AI panel
+     installer verifies the card/driver and downloads the matching Basalt build
+     plus the CUDA 13 cuBLAS runtime DLLs automatically.
      Unzip [Basalt](https://github.com/jesdga95/basalt/releases) to `C:\Basalt`
      or `C:\Development\AiModel`, then put a `.basalt` model in `Models`
      (e.g. [Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)).
    - **llama.cpp** — run `winget install ggml.llamacpp` (or unzip a release onto
      PATH) and put a `.gguf` model in `Models`.
-   - **Ollama** — install [Ollama](https://ollama.com/download) and run
-     `ollama pull llama3.1`.
 2. Or install Basalt, llama.cpp or Strata automatically from ☰ menu → **AI**
    (**Provider** section; the target folder is **Engines**, set in
    **Settings → General**). Press **Re-check** on the no-engine banner if
-   needed, then pick the engine and model in **AI** (☰ menu).
+   needed, then pick the engine and model in **AI** (☰ menu). With the
+   **Local engine** AI source, the first installed engine is selected
+   automatically. Press **Download** next to **AI engine** to open the model
+   browser for that engine (Basalt `.basalt` or llama.cpp `.gguf`). It lists compatible
+   models that fit this PC's RAM and VRAM, opens focused on the recommended one, marks
+   already-installed models, and **Download** saves the selected model to **Models**.
 3. Press **Start** (header or tray) to load the model, then chat. Basalt creates
    its Python `.venv` on first Start (one-time, needs network; `uv sync` for
    current releases, or Python 3.12 + pip for older archives with
-   `requirements.txt`). For Ollama, Start adopts a running server; Stop leaves it
-   running.
+   `requirements.txt`).
 
 ### Remote API
 
@@ -61,8 +65,8 @@ and default folders live next to it.
   Approving the first action covers the rest of that task; audio, fullscreen,
   window and media tools always ask separately. Confirmation bypass in Settings
   is off by default and not recommended.
-- **Stop** unloads any models this app loaded into an Ollama server (via
-  `keep_alive=0`) but leaves an external Ollama server process running.
+- **Downloaded model management** — select a downloaded model in the Download
+  browser and the Download button becomes Delete; confirm to remove its file(s).
 - **Tray** — **Minimize to tray** hides to the tray when minimizing; **Minimize
   on close** minimizes on close instead of exiting (to the tray when Minimize
   to tray is also on). **Always on top** pins the window above others.
@@ -110,10 +114,11 @@ and default folders live next to it.
   **Re-check** (no restart; it only re-detects), or switch **AI source** to
   **Remote API**. Or install one from ☰ menu → **AI**.
 - **Another device cannot connect** — turn off loopback-only, use a chat port
-  (default `8081`) different from the engine port (`8080` Basalt/llama.cpp,
-  `11434` Ollama), and add the firewall rule above.
-- **Files** — `LocalAiServer.json`, `Models`, `Engines`, `Resources` and
-  `startup-error.log` (startup-crash details) are next to `LocalAiServer.exe`.
+  (default `8081`) different from the engine port (`8080` Basalt/llama.cpp), and add the firewall rule above.
+- **Files** — `LocalAiServer.json`, `Models`, `Engines`, `Resources`,
+  `Training` (with `Skills` and `Reflections` subfolders; deleting it resets
+  learned experience) and `startup-error.log` (startup-crash details) are
+  next to `LocalAiServer.exe`.
 - **Build (developers)** — requires the .NET 10 SDK. A Release build produces
   one compressed, self-contained single-file Windows x64 app at
   `bin\Release\LocalAiServer.exe` (intermediates in `bin\Release\_build`).

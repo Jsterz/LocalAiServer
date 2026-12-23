@@ -903,7 +903,11 @@ internal readonly record struct BrowserViewRecord(
     IntPtr WindowHandle,
     int TaskEpoch,
     string? TabIdentity,
-    int Sequence);
+    int Sequence)
+{
+    /// <summary>Parent view_id when this view is a chained zoom, else null.</summary>
+    public string? ParentViewId { get; init; }
+}
 
 /// <summary>
 /// Tracks the current screenshot/action view. Every screenshot/action image returns a
@@ -923,15 +927,77 @@ internal sealed class BrowserViewRegistry
 
     internal BrowserViewRecord Register(
         string? region, PcTools.ScreenshotCrop? crop, Rectangle bounds,
-        IntPtr windowHandle, int taskEpoch, string? tabIdentity)
+        IntPtr windowHandle, int taskEpoch, string? tabIdentity, string? parentViewId = null)
     {
         lock (_gate)
         {
             var record = new BrowserViewRecord(
                 "v" + _nextView++, NormalizeRegion(region), crop, bounds,
-                windowHandle, taskEpoch, tabIdentity, _nextView - 1);
+                windowHandle, taskEpoch, tabIdentity, _nextView - 1)
+            {
+                ParentViewId = parentViewId
+            };
             _current = record;
             return record;
+        }
+    }
+
+    /// <summary>
+    /// Resolves the current view as the parent for a chained zoom: stale/unknown,
+    /// epoch/window/tab-mismatched or region-conflicting views are rejected.
+    /// </summary>
+    internal bool TryResolveForZoom(
+        string? viewId, string? explicitRegion,
+        int currentTaskEpoch, IntPtr currentTaskHandle, string? currentTabIdentity,
+        out BrowserViewRecord record, out string error)
+    {
+        record = default;
+        error = "";
+        lock (_gate)
+        {
+            if (_current is not { } current)
+            {
+                error = "Error: no screenshot/action view is available yet. Take a fresh screenshot and pass its view_id.";
+                return false;
+            }
+            if (string.IsNullOrWhiteSpace(viewId))
+            {
+                error = "Error: a chained zoom requires the view_id returned with the screenshot/action image you are zooming from. Take a fresh screenshot and pass its view_id.";
+                return false;
+            }
+            var id = viewId.Trim();
+            if (!string.Equals(current.ViewId, id, StringComparison.OrdinalIgnoreCase))
+            {
+                error = $"Error: view_id \"{id}\" is stale or unknown (the current view_id is \"{current.ViewId}\"). " +
+                        "An older crop/view is rejected instead of silently reusing the latest mutable crop; " +
+                        "take a fresh screenshot before zooming.";
+                return false;
+            }
+            if (current.TaskEpoch != currentTaskEpoch)
+            {
+                error = "Error: that view belongs to an earlier task; take a fresh screenshot before zooming.";
+                return false;
+            }
+            if (current.WindowHandle != IntPtr.Zero && currentTaskHandle != IntPtr.Zero &&
+                current.WindowHandle != currentTaskHandle)
+            {
+                error = "Error: that view belongs to a different browser window/task tab; take a fresh screenshot of the intended page.";
+                return false;
+            }
+            if (!string.IsNullOrEmpty(current.TabIdentity) &&
+                !string.Equals(current.TabIdentity, currentTabIdentity ?? "", StringComparison.Ordinal))
+            {
+                error = "Error: the selected task tab changed since that screenshot; take a fresh screenshot before zooming.";
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(explicitRegion) &&
+                !string.Equals(NormalizeRegion(explicitRegion), current.Region, StringComparison.OrdinalIgnoreCase))
+            {
+                error = $"Error: region \"{explicitRegion}\" does not match view_id \"{current.ViewId}\" (the view is on {current.Region}); coordinates are ambiguous. Omit region or take a fresh screenshot.";
+                return false;
+            }
+            record = current;
+            return true;
         }
     }
 

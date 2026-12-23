@@ -11,7 +11,7 @@
 - Audit conclusions (all verified with grep/reads): the codebase is otherwise clean — all `async void` are UI event handlers, timers are stopped/disposed, event subscriptions are cleaned up, `ChatController`/`ChatMessage` raise PropertyChanged for every bound property, disposal chains in `App.OnExit`/`MainWindow.Closed` are complete, and the chat list already uses a virtualizing panel. Rejected as NOT bugs/NOT dead: quick-chat↔main `DraftText` mirroring (by design, shared draft), missing try/catch around `Chat_Drop` (`ChatController.AttachFile`/`TryAddImage` handle errors internally), the 4 theme-only brushes (used by `ThemeCatalog`), and an earlier report of "missing methods" `BuildHotkeyKeycaps`/`ApplyQuickChatHotkey` (both exist; defined at `MainWindow.xaml.cs:2892` and `:2972`).
 - Standing UI constraints for EVERY slice: the app must look and behave the same except where fixing a confirmed bug. Do not change layout, panel order, styling, themes, colors, typography, margins, padding, sizes, control types or window behavior. XAML may only be edited to fix a bug or remove items confirmed unused. Do not reformat or reorder XAML or C#; make the smallest possible edits. No architecture rewrites, MVVM conversion, package upgrades, or style refactors.
 
-## [ ] Slice 1: Bug — LAN web-chat tool calls mutate desktop reply state off the UI thread
+## [x] Slice 1: Bug — LAN web-chat tool calls mutate desktop reply state off the UI thread
 - Owner: backend
 - Files: `Services/ChatController.cs` (edit), `LocalAiServer.Tests/ChatControllerTests.cs` (edit)
 - Requirements:
@@ -27,6 +27,7 @@
 - Acceptance: `dotnet build C:\GitHub\LocalAiServer\LocalAiServer.slnx -c Debug` succeeds; `dotnet test C:\GitHub\LocalAiServer\LocalAiServer.slnx -c Debug` passes including the two new tests.
 - Verify: reviewer + preflight
 - Pause for user: yes (changes threading behavior). Hand-test: run the app, open `http://127.0.0.1:8081` (or from another LAN device), with Settings → Network Chat → "Allow network chat to READ this PC" ON: ask the web chat for a directory listing and a screenshot and confirm both work and return content; while a desktop reply is streaming, trigger a web-chat read tool and confirm the desktop bubble text is not corrupted; run one desktop task with tools and confirm action status lines still appear under the bubble. Check the Visual Studio Output window for binding errors.
+  - Done: added `recordDesktopReplyState` gating to `ExecuteToolAsync`, lambda adapter at the desktop call site, `HasToolBoundaryForTest` accessor, 2 regression tests. Build 0 errors; 667 tests pass; reviewer PASS.
 
 ## [ ] Slice 2: Bug — speech replies cannot be cancelled and overlap
 - Owner: backend

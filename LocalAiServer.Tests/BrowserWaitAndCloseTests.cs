@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 using LocalAiServer.Models;
 using LocalAiServer.Services;
 using Xunit;
@@ -18,7 +21,10 @@ public sealed class BrowserWaitAndCloseTests
         Assert.InRange(PcTools.LoadPollInterval.TotalMilliseconds, 900, 1200);
         Assert.Equal(TimeSpan.FromSeconds(1), PcTools.LoadExtensionStep);
         Assert.True(PcTools.WaitMaxExtensionSeconds > 0);
-        Assert.True(PcTools.SettleMaxExtensionSeconds > 0);
+        Assert.Equal(TimeSpan.FromSeconds(1), PcTools.SettleMinWait);
+        Assert.True(PcTools.SettleMotionWindow > TimeSpan.Zero && PcTools.SettleMotionWindow <= TimeSpan.FromSeconds(3));
+        Assert.True(PcTools.SettleFallbackCeilingSeconds >= 120);
+        Assert.Equal(TimeSpan.FromSeconds(PcTools.SettleFallbackCeilingSeconds), PcTools.SettleMaxExtension);
     }
 
     [Fact]
@@ -180,5 +186,105 @@ public sealed class BrowserWaitAndCloseTests
         Assert.Contains("closes ONLY that exact tab by identity", tools);
         Assert.Contains("never all tabs/windows", tools);
         Assert.Contains("Do not use PowerShell/UIA scripts to close browser tabs or windows", tools);
+    }
+
+    [Fact]
+    public async Task ActionSettle_EnforcesMinimumOneSecond_EvenWhenScreenIsStableAndLoaded()
+    {
+        var poll = await PcTools.PollPageAsync(
+            region: null, baseWait: PcTools.SettleMotionWindow, maxExtension: PcTools.SettleMaxExtension,
+            minWait: PcTools.SettleMinWait, unchangedExitAfter: PcTools.SettleMotionWindow,
+            baseline: null, watchTitle: false, titleBefore: null, targetHandle: IntPtr.Zero,
+            cancellationToken: CancellationToken.None,
+            loadProbe: _ => Task.FromResult(BrowserPageInfo.BrowserLoadState.Loaded),
+            changeProbe: _ => Task.FromResult<double?>(0),
+            pollInterval: TimeSpan.FromMilliseconds(50));
+
+        Assert.True(poll.SettledEarly);
+        Assert.True(poll.Elapsed >= TimeSpan.FromMilliseconds(950), $"settle returned after {poll.Elapsed.TotalMilliseconds}ms");
+        Assert.True(poll.Elapsed < PcTools.SettleMotionWindow);
+    }
+
+    [Fact]
+    public async Task ActionSettle_ExtendsWhileLoading_AndHasNoArbitraryShortCap()
+    {
+        // The budget keeps extending while loading without a short fixed cap; only the
+        // generous fallback ceiling (for the no-timeout=0 setting) bounds it.
+        var budget = new PcTools.LoadWaitBudget(PcTools.SettleMotionWindow, PcTools.SettleMaxExtension);
+        var hardCap = PcTools.SettleMotionWindow + PcTools.SettleMaxExtension;
+        Assert.True(budget.ExtendWhileLoading(TimeSpan.FromSeconds(14)));
+        Assert.True(budget.ExtendWhileLoading(TimeSpan.FromSeconds(60)));
+        Assert.True(budget.ExtendWhileLoading(TimeSpan.FromSeconds(PcTools.SettleFallbackCeilingSeconds)));
+        Assert.False(budget.ExtendWhileLoading(hardCap + TimeSpan.FromSeconds(5)));
+        Assert.Equal(hardCap, budget.Deadline);
+        Assert.True(budget.Expired(hardCap));
+
+        var sw = Stopwatch.StartNew();
+        var poll = await PcTools.PollPageAsync(
+            region: null, baseWait: PcTools.SettleMinWait, maxExtension: PcTools.SettleMaxExtension,
+            minWait: PcTools.SettleMinWait, unchangedExitAfter: null,
+            baseline: null, watchTitle: false, titleBefore: null, targetHandle: IntPtr.Zero,
+            cancellationToken: CancellationToken.None,
+            loadProbe: _ => Task.FromResult(sw.Elapsed < TimeSpan.FromMilliseconds(1500)
+                ? BrowserPageInfo.BrowserLoadState.Loading
+                : BrowserPageInfo.BrowserLoadState.Loaded),
+            changeProbe: _ => Task.FromResult<double?>(0),
+            pollInterval: TimeSpan.FromMilliseconds(100));
+
+        Assert.True(poll.SettledEarly);
+        Assert.True(poll.Elapsed >= TimeSpan.FromMilliseconds(1500));
+        Assert.True(poll.LoadingExtensions >= 3);
+        Assert.Equal(BrowserPageInfo.BrowserLoadState.Loaded, poll.LoadState);
+    }
+
+    [Fact]
+    public async Task ActionSettle_DoesNotExtendForever_OnContinuouslyMovingScreen()
+    {
+        var poll = await PcTools.PollPageAsync(
+            region: null, baseWait: PcTools.SettleMotionWindow, maxExtension: PcTools.SettleMaxExtension,
+            minWait: PcTools.SettleMinWait, unchangedExitAfter: PcTools.SettleMotionWindow,
+            baseline: null, watchTitle: false, titleBefore: null, targetHandle: IntPtr.Zero,
+            cancellationToken: CancellationToken.None,
+            loadProbe: _ => Task.FromResult(BrowserPageInfo.BrowserLoadState.Loaded),
+            changeProbe: _ => Task.FromResult<double?>(0.5),
+            pollInterval: TimeSpan.FromMilliseconds(100));
+
+        Assert.False(poll.SettledEarly);
+        Assert.True(poll.SawChange);
+        Assert.Equal(0, poll.LoadingExtensions);
+        Assert.True(poll.Elapsed < PcTools.SettleMotionWindow + TimeSpan.FromMilliseconds(700));
+    }
+
+    [Fact]
+    public async Task ActionSettle_CancelledPromptly_ByAgentDeadlineOrStop_WithoutResettingDeadline()
+    {
+        using var deadline = new AgentDeadlineTracker(1, CancellationToken.None);
+        var deadlineBefore = deadline.DeadlineUtc;
+        var lastProgressBefore = deadline.LastProgressUtc;
+        var sw = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PcTools.PollPageAsync(
+            region: null, baseWait: PcTools.SettleMinWait, maxExtension: PcTools.SettleMaxExtension,
+            minWait: PcTools.SettleMinWait, unchangedExitAfter: null,
+            baseline: null, watchTitle: false, titleBefore: null, targetHandle: IntPtr.Zero,
+            cancellationToken: deadline.Token,
+            loadProbe: _ => Task.FromResult(BrowserPageInfo.BrowserLoadState.Loading),
+            changeProbe: _ => Task.FromResult<double?>(0),
+            pollInterval: TimeSpan.FromMilliseconds(100)));
+        Assert.InRange(sw.Elapsed.TotalSeconds, 0.7, 3.0);
+        // The settle wait never counts as progress and never resets the inactivity deadline.
+        Assert.Equal(deadlineBefore, deadline.DeadlineUtc);
+        Assert.Equal(lastProgressBefore, deadline.LastProgressUtc);
+
+        using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(250));
+        var stopWatch = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PcTools.PollPageAsync(
+            region: null, baseWait: PcTools.SettleMinWait, maxExtension: PcTools.SettleMaxExtension,
+            minWait: PcTools.SettleMinWait, unchangedExitAfter: null,
+            baseline: null, watchTitle: false, titleBefore: null, targetHandle: IntPtr.Zero,
+            cancellationToken: stop.Token,
+            loadProbe: _ => Task.FromResult(BrowserPageInfo.BrowserLoadState.Loading),
+            changeProbe: _ => Task.FromResult<double?>(0),
+            pollInterval: TimeSpan.FromMilliseconds(100)));
+        Assert.InRange(stopWatch.Elapsed.TotalSeconds, 0.15, 1.5);
     }
 }

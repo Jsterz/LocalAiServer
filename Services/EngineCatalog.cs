@@ -26,10 +26,10 @@ public sealed class EngineDescriptor
 
     public required string DisplayName { get; init; }
 
-    /// <summary>Model file extension without dot (e.g. "basalt", "gguf"); empty for tag-based engines like Ollama.</summary>
+    /// <summary>Model file extension without dot (e.g. "basalt", "gguf").</summary>
     public required string ModelExtension { get; init; }
 
-    /// <summary>Listen port when no server is already running (8080; Ollama uses its default 11434).</summary>
+    /// <summary>Listen port when no server is already running (8080).</summary>
     public required int DefaultPort { get; init; }
 
     public required Func<AppSettings, string?> FindExecutable { get; init; }
@@ -47,9 +47,6 @@ public sealed class EngineDescriptor
 
 public static class EngineCatalog
 {
-    /// <summary>Ollama's default listen port (where the Ollama desktop app's server runs).</summary>
-    public const int DefaultOllamaPort = 11434;
-
     /// <summary>Measured Basalt KV bytes per token on this model class (Qwen4-35B-A3B): int8 / nvfp4.</summary>
     internal const int BasaltKvBytesPerTokenInt8 = 12100;
     internal const int BasaltKvBytesPerTokenNvfp4 = 7300;
@@ -62,9 +59,6 @@ public static class EngineCatalog
             : BasaltKvBytesPerTokenInt8;
         return Math.Max(0, contextTokens) * (long)bytesPerToken;
     }
-
-    /// <summary>Process-lifetime client for Ollama /api/tags probes (reuses connections across refreshes).</summary>
-    private static readonly HttpClient OllamaHttp = new() { Timeout = TimeSpan.FromMilliseconds(1500) };
 
     private static readonly EngineDescriptor BasaltDescriptor = new()
     {
@@ -141,75 +135,84 @@ public static class EngineCatalog
         FindExecutable = settings =>
             ValidPath(settings.LlamaExePath) ?? LlamaLocator.FindLlamaServer(settings.EnginesFolder),
         BuildStartInfo = (exePath, settings, modelPath) =>
-        {
-            var exeDir = Path.GetDirectoryName(exePath) ?? "";
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = exePath,
-                WorkingDirectory = string.IsNullOrWhiteSpace(exeDir) ? Environment.CurrentDirectory : exeDir
-            };
-
-            var args = startInfo.ArgumentList;
-            args.Add("-m");
-            args.Add(modelPath);
-            args.Add("--host");
-            args.Add("127.0.0.1");
-            args.Add("--port");
-            args.Add(settings.Port.ToString());
-            args.Add("-c");
-            args.Add(settings.ContextSize.ToString());
-            args.Add("--fit");
-            args.Add("on");
-            args.Add("--jinja");
-            args.Add("-a");
-            args.Add("local");
-
-            var mmproj = FindSiblingMmproj(modelPath);
-            if (mmproj is not null)
-            {
-                args.Add("--mmproj");
-                args.Add(mmproj);
-            }
-
-            return startInfo;
-        },
+            BuildLlamaCppStartInfo(
+                exePath,
+                settings,
+                modelPath,
+                PcHardware.Detect(),
+                FindSiblingMmproj(modelPath)),
         HealthPath = "/health",
         IsReady = (status, _) => status == 200
     };
 
-    private static readonly EngineDescriptor OllamaDescriptor = new()
+    /// <summary>
+    /// Builds llama.cpp's launch arguments from this PC's hardware profile: safe
+    /// context cap, --fit margin, CPU-only for integrated/no GPU, and quantized KV
+    /// on small GPUs. --fit reduces offloaded layers to fit memory instead of
+    /// letting a KV-cache allocation fail with ErrorOutOfDeviceMemory.
+    /// </summary>
+    internal static ProcessStartInfo BuildLlamaCppStartInfo(
+        string exePath,
+        AppSettings settings,
+        string modelPath,
+        PcHardwareProfile hardware,
+        string? mmproj)
     {
-        Kind = EngineKind.Ollama,
-        DisplayName = "Ollama",
-        ModelExtension = "",
-        DefaultPort = DefaultOllamaPort,
-        FindExecutable = settings =>
-            ValidPath(settings.OllamaExePath) ?? FindOllamaExecutable(),
-        BuildStartInfo = (exePath, settings, _) =>
+        var exeDir = Path.GetDirectoryName(exePath) ?? "";
+        var startInfo = new ProcessStartInfo
         {
-            var exeDir = Path.GetDirectoryName(exePath) ?? "";
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = exePath,
-                WorkingDirectory = string.IsNullOrWhiteSpace(exeDir) ? Environment.CurrentDirectory : exeDir
-            };
+            FileName = exePath,
+            WorkingDirectory = string.IsNullOrWhiteSpace(exeDir) ? Environment.CurrentDirectory : exeDir
+        };
 
-            startInfo.ArgumentList.Add("serve");
-            startInfo.Environment["OLLAMA_HOST"] = $"127.0.0.1:{settings.Port}";
-            // Honour the configured context size for standalone serves (an adopted
-            // desktop-app server keeps its own default context).
-            startInfo.Environment["OLLAMA_CONTEXT_LENGTH"] = settings.ContextSize.ToString();
-            return startInfo;
-        },
-        HealthPath = "/api/tags",
-        IsReady = (status, _) => status == 200,
-        ModelNameForChat = modelPath => string.IsNullOrWhiteSpace(modelPath) ? "local" : modelPath
-    };
+        var args = startInfo.ArgumentList;
+        args.Add("-m");
+        args.Add(modelPath);
+        args.Add("--host");
+        args.Add("127.0.0.1");
+        args.Add("--port");
+        args.Add(settings.Port.ToString());
+        args.Add("-c");
+        var context = hardware.IsKnown
+            ? Math.Min(settings.ContextSize, EngineLaunchTuning.RecommendContextTokens(hardware).Context)
+            : settings.ContextSize;
+        args.Add(context.ToString());
+        args.Add("--fit");
+        args.Add("on");
+        args.Add("--fit-target");
+        args.Add(EngineLaunchTuning.LlamaFitTargetMiB(hardware).ToString());
+
+        if (EngineLaunchTuning.ForceLlamaCpuOnly(hardware))
+        {
+            // Integrated/no GPU: do not offload into shared system RAM through Vulkan.
+            args.Add("-ngl");
+            args.Add("0");
+        }
+
+        if (EngineLaunchTuning.UseQuantizedLlamaKv(hardware))
+        {
+            args.Add("-ctk");
+            args.Add("q8_0");
+            args.Add("-ctv");
+            args.Add("q8_0");
+        }
+
+        args.Add("--jinja");
+        args.Add("-a");
+        args.Add("local");
+
+        if (mmproj is not null)
+        {
+            args.Add("--mmproj");
+            args.Add(mmproj);
+        }
+
+        return startInfo;
+    }
 
     public static EngineDescriptor Get(EngineKind kind) => kind switch
     {
         EngineKind.LlamaCpp => LlamaCppDescriptor,
-        EngineKind.Ollama => OllamaDescriptor,
         _ => BasaltDescriptor
     };
 
@@ -247,7 +250,6 @@ public static class EngineCatalog
 
         Consider(EngineKind.Basalt, settings.BasaltExePath, p => settings.BasaltExePath = p);
         Consider(EngineKind.LlamaCpp, settings.LlamaExePath, p => settings.LlamaExePath = p);
-        Consider(EngineKind.Ollama, settings.OllamaExePath, p => settings.OllamaExePath = p);
 
         return found;
     }
@@ -261,7 +263,7 @@ public static class EngineCatalog
     {
         var available = new HashSet<EngineKind>(detected);
         var choices = new List<EngineKind>();
-        foreach (var kind in new[] { EngineKind.Basalt, EngineKind.LlamaCpp, EngineKind.Ollama })
+        foreach (var kind in new[] { EngineKind.Basalt, EngineKind.LlamaCpp })
         {
             if (available.Contains(kind)) choices.Add(kind);
         }
@@ -280,81 +282,24 @@ public static class EngineCatalog
     }
 
     /// <summary>
-    /// Installed Ollama models (name + human size). A running server is authoritative;
-    /// the Ollama desktop app's server (default port) and a standalone `ollama serve`
-    /// can hold different model stores, so /api/tags on the app's port, then the default
-    /// port, is preferred; `ollama list` (which talks to the default server) is the fallback.
+    /// Picks the engine to auto-select from the installed choices for this PC:
+    /// Basalt on strong NVIDIA machines when available, otherwise llama.cpp (works
+    /// on any GPU/CPU), then Basalt as a last resort.
     /// </summary>
-    public static async Task<List<(string Name, string Size)>> ListOllamaModelsAsync(
-        string? exePath,
-        int preferredPort,
-        CancellationToken ct = default)
+    internal static EngineKind? RecommendEngine(IReadOnlyList<EngineKind> choices, PcHardwareProfile hardware)
     {
-        ct.ThrowIfCancellationRequested();
-
-        var fromServer = await ListOllamaModelsFromServerAsync(preferredPort, ct);
-        if (fromServer is null && preferredPort != DefaultOllamaPort)
-        {
-            ct.ThrowIfCancellationRequested();
-            fromServer = await ListOllamaModelsFromServerAsync(DefaultOllamaPort, ct);
-        }
-        if (fromServer is not null) return fromServer;
-
-        ct.ThrowIfCancellationRequested();
-        return exePath is null
-            ? new List<(string Name, string Size)>()
-            : await ListOllamaModelsFromCliAsync(exePath, ct);
+        if (choices.Count == 0) return null;
+        if (hardware.CanRunBasalt && choices.Contains(EngineKind.Basalt)) return EngineKind.Basalt;
+        if (choices.Contains(EngineKind.LlamaCpp)) return EngineKind.LlamaCpp;
+        if (choices.Contains(EngineKind.Basalt)) return EngineKind.Basalt;
+        return choices[0];
     }
 
-    /// <summary>Models from a running server's /api/tags on <paramref name="port"/>, or null when unreachable.</summary>
-    private static async Task<List<(string Name, string Size)>?> ListOllamaModelsFromServerAsync(int port, CancellationToken ct)
-    {
-        try
-        {
-            var json = await OllamaHttp.GetStringAsync($"http://127.0.0.1:{port}/api/tags", ct);
-            return ParseOllamaTagsJson(json);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    /// <summary>Parses an Ollama /api/tags response body, or returns null when it has no "models" array.</summary>
-    internal static List<(string Name, string Size)>? ParseOllamaTagsJson(string json)
-    {
-        using var document = JsonDocument.Parse(json);
-        if (!document.RootElement.TryGetProperty("models", out var models) ||
-            models.ValueKind != JsonValueKind.Array)
-        {
-            return null;
-        }
-
-        var results = new List<(string Name, string Size)>();
-        foreach (var model in models.EnumerateArray())
-        {
-            var name = model.TryGetProperty("name", out var nameElement) &&
-                       nameElement.ValueKind == JsonValueKind.String
-                ? nameElement.GetString()
-                : null;
-            if (string.IsNullOrWhiteSpace(name)) continue;
-
-            var size = "";
-            if (model.TryGetProperty("size", out var sizeElement) &&
-                sizeElement.TryGetInt64(out var bytes) && bytes > 0)
-            {
-                size = FormatBytes(bytes);
-            }
-
-            results.Add((name, size));
-        }
-
-        return results;
-    }
+    /// <summary>
+    /// Auto-discovers installed engines, recording any newly found executable paths
+    /// back into settings. Returns the detected kinds.
+    /// </summary>
+    // (Detect is defined above.)
 
     /// <summary>
     /// Automatic Basalt resident-RAM budget in GiB: leave about 6.5 GiB free for Windows, the
@@ -401,122 +346,39 @@ public static class EngineCatalog
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx buffer);
 
-    private static string FormatBytes(long bytes)
+    private static string? ValidPath(string? path) =>
+        !string.IsNullOrWhiteSpace(path) && IsUsableExecutableFile(path) ? path : null;
+
+    /// <summary>
+    /// True when <paramref name="path"/> is a complete, runnable-looking executable:
+    /// a non-empty file, and for .exe files a plausible PE header ("MZ") with a minimum
+    /// size, so an interrupted or truncated download is not reported as an installed engine.
+    /// </summary>
+    public static bool IsUsableExecutableFile(string? path)
     {
-        var gb = bytes / 1024d / 1024d / 1024d;
-        if (gb >= 1) return $"{gb:0.0} GB";
-
-        var mb = bytes / 1024d / 1024d;
-        return $"{mb:0} MB";
-    }
-
-    private static async Task<List<(string Name, string Size)>> ListOllamaModelsFromCliAsync(string exePath, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-        var results = new List<(string, string)>();
-
         try
         {
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = exePath,
-                Arguments = "list",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true,
-                StandardOutputEncoding = Encoding.UTF8
-            };
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length <= 0) return false;
 
-            using var process = Process.Start(startInfo);
-            if (process is null) return results;
-
-            var outputTask = process.StandardOutput.ReadToEndAsync(ct);
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(10));
-            try
+            if (info.Extension.Equals(".exe", StringComparison.OrdinalIgnoreCase))
             {
-                await process.WaitForExitAsync(cts.Token);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                try { process.Kill(entireProcessTree: true); } catch { }
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                try { process.Kill(entireProcessTree: true); } catch { }
-                return results;
+                if (info.Length < 64) return false;
+                Span<byte> header = stackalloc byte[2];
+                using var stream = new FileStream(
+                    path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                return stream.Read(header) == 2 &&
+                       header[0] == (byte)'M' && header[1] == (byte)'Z';
             }
 
-            var standardOutput = await outputTask;
-            var lines = standardOutput.Split('\n');
-            for (var i = 1; i < lines.Length; i++) // skip header
-            {
-                var parts = lines[i].Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length == 0) continue;
-
-                var size = "";
-                for (var t = 1; t + 1 < parts.Length; t++)
-                {
-                    if (IsSizeUnit(parts[t + 1]))
-                    {
-                        size = $"{parts[t]} {parts[t + 1]}";
-                        break;
-                    }
-                }
-
-                results.Add((parts[0], size));
-            }
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
+            // Script launchers (.cmd/.bat) and other files just need to be non-empty.
+            return true;
         }
         catch
         {
-            // Best effort; an empty list just shows the empty-hint.
+            return false;
         }
-
-        return results;
-    }
-
-    private static bool IsSizeUnit(string token) =>
-        token is "B" or "KB" or "MB" or "GB" or "TB";
-
-    private static string? ValidPath(string? path) =>
-        !string.IsNullOrWhiteSpace(path) && File.Exists(path) ? path : null;
-
-    private static string? FindOllamaExecutable()
-    {
-        var fromPath = FindOnPath("ollama.exe");
-        if (fromPath is not null) return fromPath;
-
-        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        var candidate = Path.Combine(localAppData, "Programs", "Ollama", "ollama.exe");
-        return File.Exists(candidate) ? candidate : null;
-    }
-
-    private static string? FindOnPath(string exeName)
-    {
-        var pathVariable = Environment.GetEnvironmentVariable("PATH") ?? "";
-        foreach (var rawDir in pathVariable.Split(';', StringSplitOptions.RemoveEmptyEntries))
-        {
-            var dir = rawDir.Trim().Trim('"');
-            if (dir.Length == 0) continue;
-            try
-            {
-                var candidate = Path.Combine(dir, exeName);
-                if (File.Exists(candidate)) return candidate;
-            }
-            catch
-            {
-                // Ignore malformed PATH entries.
-            }
-        }
-
-        return null;
     }
 
     private static string? FindSiblingMmproj(string modelPath)
@@ -600,7 +462,7 @@ public static class LlamaLocator
             try
             {
                 var candidate = Path.Combine(dir, ExeName);
-                if (File.Exists(candidate)) return candidate;
+                if (EngineCatalog.IsUsableExecutableFile(candidate)) return candidate;
             }
             catch
             {
@@ -621,7 +483,7 @@ public static class LlamaLocator
                 {
                     foreach (var exe in Directory.EnumerateFiles(packageDir, ExeName, SearchOption.AllDirectories))
                     {
-                        return exe;
+                        if (EngineCatalog.IsUsableExecutableFile(exe)) return exe;
                     }
                 }
             }
@@ -637,7 +499,7 @@ public static class LlamaLocator
             if (!string.IsNullOrWhiteSpace(enginesFolder) && Directory.Exists(enginesFolder))
             {
                 var installed = Directory.EnumerateFiles(enginesFolder, ExeName, SearchOption.AllDirectories)
-                    .FirstOrDefault();
+                    .FirstOrDefault(EngineCatalog.IsUsableExecutableFile);
                 if (installed is not null) return installed;
             }
         }
@@ -659,7 +521,7 @@ public static class LlamaLocator
 
         foreach (var candidate in common)
         {
-            if (File.Exists(candidate)) return candidate;
+            if (EngineCatalog.IsUsableExecutableFile(candidate)) return candidate;
         }
 
         return null;

@@ -178,7 +178,7 @@ public partial class StatusView : UserControl
 
         try
         {
-            File.WriteAllText(dialog.FileName, LogBox.Text);
+            File.WriteAllText(dialog.FileName, BuildDiagnostics() + Environment.NewLine + LogBox.Text);
         }
         catch (Exception ex)
         {
@@ -511,6 +511,37 @@ public partial class StatusView : UserControl
                 fraction);
     }
 
+    /// <summary>
+    /// Describes the GPU's VRAM usage (nvidia-smi MiB values) as used/total text,
+    /// used fraction and percentage note (the Engine card shows VRAM; App Status
+    /// no longer duplicates it). Not available without a parsed NVIDIA GPU reading.
+    /// </summary>
+    internal static (string Value, double? Fraction, string? Note) DescribeVram(double usedMiB, double totalMiB, bool parsed)
+    {
+        if (!parsed || totalMiB <= 0) return ("not available", null, null);
+
+        var used = Math.Max(0, usedMiB);
+        var usedBytes = (long)Math.Round(used * 1024 * 1024);
+        var totalBytes = (long)Math.Round(totalMiB * 1024 * 1024);
+        var fraction = used / totalMiB;
+        return ($"{FormatSize(usedBytes)} used of {FormatSize(totalBytes)}",
+                fraction,
+                $"{fraction * 100:0}% used");
+    }
+
+    /// <summary>
+    /// Latest prompt token count as "used / configured context tokens" so the Engine
+    /// card can show context occupancy as a bar against the Settings context size.
+    /// Zero/negative context sizes yield a zero fraction and a 0 maximum.
+    /// </summary>
+    internal static (string Value, double Fraction) DescribeContextUsage(long? promptTokens, int contextSize)
+    {
+        var max = Math.Max(0, contextSize);
+        var used = Math.Max(0, promptTokens ?? 0);
+        var fraction = max > 0 ? used / (double)max : 0.0;
+        return ($"{used:N0} / {max:N0} tokens", fraction);
+    }
+
     private void RefreshAppCard()
     {
         RefreshSystemMemoryAndStorage();
@@ -537,19 +568,23 @@ public partial class StatusView : UserControl
 
         var ramUsedBytes = _ramTotalBytes > _ramFreeBytes ? _ramTotalBytes - _ramFreeBytes : 0UL;
         var appUsage = DescribeAppUsage(_workingSetBytes, _ramFreeBytes);
-        AppLeftPanel.Children.Clear();
-        AddGaugePair(AppLeftPanel, "▥", "RAM",
+
+        // Row 1: RAM next to Storage. Row 2: App usage next to the memory trend chart.
+        AppRamPanel.Children.Clear();
+        AddGaugePair(AppRamPanel, "▥", "RAM",
             _ramTotalBytes > 0
                 ? $"{FormatSize((long)ramUsedBytes)} used of {FormatSize((long)_ramTotalBytes)}"
                 : "not available",
             _ramTotalBytes > 0 ? ramUsedBytes / (double)_ramTotalBytes : null);
+
         // App usage is the app process (chat, network chat, logs and UI), which excludes
         // the separately launched engine process, shown against the RAM still free.
-        AddGaugePair(AppLeftPanel, "↻", "App usage", appUsage.Value, appUsage.Fraction, appUsage.Note);
+        AppUsagePanel.Children.Clear();
+        AddGaugePair(AppUsagePanel, "↻", "App usage", appUsage.Value, appUsage.Fraction, appUsage.Note);
 
         var storageUsedBytes = _storageTotalBytes > _storageFreeBytes ? _storageTotalBytes - _storageFreeBytes : 0L;
-        AppRightPanel.Children.Clear();
-        AddGaugePair(AppRightPanel, "▤", "Storage",
+        AppStoragePanel.Children.Clear();
+        AddGaugePair(AppStoragePanel, "▤", "Storage",
             _storageTotalBytes > 0
                 ? $"{_storageRoot} {FormatSize(storageUsedBytes)} used of {FormatSize(_storageTotalBytes)}"
                 : "not available",
@@ -665,7 +700,6 @@ public partial class StatusView : UserControl
                 string.IsNullOrWhiteSpace(model) ? "(none selected)" : model);
             AddPair(EngineRightPanel, "◎", "PID",
                 _server.ProcessId?.ToString() ?? "(Not launched / adopted)");
-            AddPair(EngineRightPanel, "▥", "Context Budget", FormatContextBudget(settings));
 
             if (!string.IsNullOrWhiteSpace(_server.LastError))
             {
@@ -975,8 +1009,8 @@ public partial class StatusView : UserControl
 
     private void RenderAppMeters()
     {
-        AppMetersPanel.Children.Clear();
-        AppMetersPanel.Children.Add(MemoryChartElement());
+        AppChartPanel.Children.Clear();
+        AppChartPanel.Children.Add(MemoryChartElement());
     }
 
     private void RenderEngineMeters()
@@ -1012,70 +1046,13 @@ public partial class StatusView : UserControl
             return;
         }
 
-        // GPU Information section.
-        var header = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 14, 0, 6) };
-        header.Children.Add(new TextBlock
-        {
-            Text = "▩",
-            Width = 20,
-            FontSize = 11,
-            Foreground = ResBrush("LabelBrush", "#9E9E9E"),
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        header.Children.Add(new TextBlock
-        {
-            Text = "GPU Information",
-            FontSize = 11,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = ResBrush("LabelBrush", "#9E9E9E"),
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        EngineMetersPanel.Children.Add(header);
-
-        var gpuInfo = new StackPanel { Margin = new Thickness(20, 0, 0, 0) };
-        if (_gpuParsed)
-        {
-            var gpuName = _gpuText.Split(',')[0].Trim();
-            gpuInfo.Children.Add(new TextBlock
-            {
-                Text = gpuName,
-                FontSize = 12.5,
-                Foreground = ResBrush("TextBrush", "#FFFFFF"),
-                TextWrapping = TextWrapping.Wrap
-            });
-            gpuInfo.Children.Add(new TextBlock
-            {
-                Text = $"{_gpuUsedMiB:N0} MiB / {_gpuTotalMiB:N0} MiB VRAM used, {_gpuUtilPercent:0}%",
-                FontSize = 12,
-                Foreground = ResBrush("TextBrush", "#FFFFFF"),
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 1, 0, 0)
-            });
-        }
-        else
-        {
-            gpuInfo.Children.Add(new TextBlock
-            {
-                Text = _gpuText,
-                FontSize = 12,
-                Foreground = ResBrush("TextBrush", "#FFFFFF"),
-                TextWrapping = TextWrapping.Wrap
-            });
-        }
-        EngineMetersPanel.Children.Add(gpuInfo);
-
         if (_gpuParsed && _gpuTotalMiB > 0)
         {
-            EngineMetersPanel.Children.Add(FullWidthMeter(
-                "GPU VRAM",
+            EngineMetersPanel.Children.Add(GpuMetersRow(
                 $"{_gpuUsedMiB / 1024:0.#} / {_gpuTotalMiB / 1024:0.#} GB",
                 _gpuUsedMiB / _gpuTotalMiB,
-                "MeterBrush", "#EDEDED"));
-            EngineMetersPanel.Children.Add(FullWidthMeter(
-                "GPU Load",
                 $"{_gpuUtilPercent:0}%",
-                _gpuUtilPercent / 100.0,
-                "MeterBrush", "#EDEDED"));
+                _gpuUtilPercent / 100.0));
         }
 
         if (_server.State == ServerState.Starting && _server.LoadPercent is { } loadPercent)
@@ -1087,61 +1064,48 @@ public partial class StatusView : UserControl
                 "WarningBrush", "#F5A623"));
         }
 
-        // Engine state row: label left, coloured dot + state right.
-        var engineRow = new Grid { Margin = new Thickness(0, 14, 0, 0) };
-        engineRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        engineRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        var engineLabel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        engineLabel.Children.Add(new TextBlock
-        {
-            Text = "⚙",
-            Width = 20,
-            FontSize = 11,
-            Foreground = ResBrush("LabelBrush", "#9E9E9E"),
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        engineLabel.Children.Add(new TextBlock
-        {
-            Text = "Engine",
-            FontSize = 12,
-            Foreground = ResBrush("LabelBrush", "#9E9E9E"),
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        Grid.SetColumn(engineLabel, 0);
-        engineRow.Children.Add(engineLabel);
-
-        var (stateKey, stateFallback) = _server.State switch
-        {
-            ServerState.Running => ("SuccessBrush", "#3DD68C"),
-            ServerState.Starting => ("WarningBrush", "#F5A623"),
-            _ => ("DangerBrush", "#E5484D")
-        };
-        var stateCell = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        stateCell.Children.Add(new Ellipse
-        {
-            Width = 8,
-            Height = 8,
-            Fill = ResBrush(stateKey, stateFallback),
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        stateCell.Children.Add(new TextBlock
-        {
-            Text = _server.State.ToString(),
-            FontSize = 12,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = ResBrush("TextBrush", "#FFFFFF"),
-            Margin = new Thickness(7, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        Grid.SetColumn(stateCell, 1);
-        engineRow.Children.Add(stateCell);
-        EngineMetersPanel.Children.Add(engineRow);
+        // Context usage: latest prompt tokens out of the configured context size.
+        var contextUsage = DescribeContextUsage(AppStatusService.LastPromptTokens, settings.ContextSize);
+        EngineMetersPanel.Children.Add(FullWidthMeter(
+            "Context",
+            contextUsage.Value,
+            contextUsage.Fraction,
+            "MeterBrush", "#EDEDED"));
     }
 
     /// <summary>Label left, value right on one line, with the bar filling the row below.</summary>
     private FrameworkElement FullWidthMeter(string label, string value, double fraction, string colorKey, string colorFallback)
     {
-        var container = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
+        var width = EngineMetersPanel.ActualWidth > 60 ? EngineMetersPanel.ActualWidth : 460;
+        return MeterElement(label, value, fraction, colorKey, colorFallback, width, new Thickness(0, 12, 0, 0));
+    }
+
+    /// <summary>GPU VRAM and load gauges side by side, like RAM and Storage in App Status.</summary>
+    private FrameworkElement GpuMetersRow(string vramValue, double vramFraction, string loadValue, double loadFraction)
+    {
+        const double gap = 18;
+        var available = EngineMetersPanel.ActualWidth > 60 ? EngineMetersPanel.ActualWidth : 460;
+        var columnWidth = Math.Max(80, (available - gap) / 2);
+
+        var row = new Grid { Margin = new Thickness(0, 12, 0, 0) };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(gap) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var vram = MeterElement("GPU VRAM", vramValue, vramFraction, "MeterBrush", "#EDEDED", columnWidth, new Thickness(0));
+        Grid.SetColumn(vram, 0);
+        row.Children.Add(vram);
+
+        var load = MeterElement("GPU Load", loadValue, loadFraction, "MeterBrush", "#EDEDED", columnWidth, new Thickness(0));
+        Grid.SetColumn(load, 2);
+        row.Children.Add(load);
+        return row;
+    }
+
+    private FrameworkElement MeterElement(string label, string value, double fraction, string colorKey, string colorFallback,
+        double width, Thickness margin)
+    {
+        var container = new StackPanel { Margin = margin };
 
         var header = new Grid();
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1167,7 +1131,6 @@ public partial class StatusView : UserControl
         header.Children.Add(valueBlock);
         container.Children.Add(header);
 
-        var width = EngineMetersPanel.ActualWidth > 60 ? EngineMetersPanel.ActualWidth : 460;
         var bar = BarCanvas(fraction, colorKey, colorFallback, width, height: 8);
         bar.Margin = new Thickness(0, 6, 0, 0);
         container.Children.Add(bar);
@@ -1211,22 +1174,22 @@ public partial class StatusView : UserControl
     /// <summary>Line chart of working-set samples (MB in <see cref="_memorySamples"/>) with min/max/current labels.</summary>
     private FrameworkElement MemoryChartElement()
     {
-        var container = new Grid { Margin = new Thickness(0, 10, 0, 8) };
+        var container = new Grid { Margin = new Thickness(0) };
         container.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         container.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         var title = new TextBlock
         {
-            Text = "Memory Trend (Working Set)",
-            FontSize = 11,
+            Text = "Memory Trend",
+            FontSize = 10.5,
             Foreground = ResBrush("LabelBrush", "#9E9E9E"),
-            Margin = new Thickness(0, 0, 0, 6)
+            Margin = new Thickness(0, 0, 0, 3)
         };
         Grid.SetRow(title, 0);
         container.Children.Add(title);
 
-        var chartWidth = AppMetersPanel.ActualWidth > 200 ? AppMetersPanel.ActualWidth - 4 : 476;
-        const double chartHeight = 84;
+        var chartWidth = AppChartPanel.ActualWidth > 100 ? AppChartPanel.ActualWidth - 2 : 200;
+        const double chartHeight = 52;
         var border = new Border
         {
             Background = ResBrush("CardBrush", "#1A1A1A"),
@@ -1266,7 +1229,7 @@ public partial class StatusView : UserControl
         {
             var x = 8 + i * ((chartWidth - 16) / Math.Max(1, samples.Length - 1));
             var normalized = (samples[i] - min) / range;
-            var y = chartHeight - 10 - normalized * (chartHeight - 20);
+            var y = chartHeight - 6 - normalized * (chartHeight - 12);
             points.Add(new Point(x, y));
         }
 
@@ -1303,19 +1266,19 @@ public partial class StatusView : UserControl
             var label = new TextBlock
             {
                 Text = text,
-                FontSize = 10.5,
+                FontSize = 9.5,
                 Foreground = ResBrush("MutedBrush", "#D2D2D2"),
-                Width = rightAlign ? 110 : double.NaN,
+                Width = rightAlign ? 96 : double.NaN,
                 TextAlignment = rightAlign ? TextAlignment.Right : TextAlignment.Left
             };
-            Canvas.SetLeft(label, rightAlign ? chartWidth - 118 : left);
+            Canvas.SetLeft(label, rightAlign ? chartWidth - 100 : left);
             Canvas.SetTop(label, top);
             canvas.Children.Add(label);
         }
 
-        AddChartLabel(FormatSize((long)(max * 1024 * 1024)), 8, 4, rightAlign: false);
-        AddChartLabel(FormatSize((long)(min * 1024 * 1024)), 8, chartHeight - 18, rightAlign: false);
-        AddChartLabel(FormatSize((long)(samples[^1] * 1024 * 1024)), 0, chartHeight - 18, rightAlign: true);
+        AddChartLabel(FormatSize((long)(max * 1024 * 1024)), 6, 1, rightAlign: false);
+        AddChartLabel(FormatSize((long)(min * 1024 * 1024)), 6, chartHeight - 14, rightAlign: false);
+        AddChartLabel(FormatSize((long)(samples[^1] * 1024 * 1024)), 0, chartHeight - 14, rightAlign: true);
         return container;
     }
 
@@ -1429,13 +1392,10 @@ public partial class StatusView : UserControl
         catch { /* nothing useful to show here; the log has the URL */ }
     }
 
-    private void CopyDiagnostics_Click(object sender, RoutedEventArgs e)
+    private void WebServingText_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        try
-        {
-            Clipboard.SetText(BuildDiagnostics());
-        }
-        catch { /* clipboard may be busy; user can retry */ }
+        OpenPage_Click(sender, e);
+        e.Handled = true;
     }
 
     private string BuildDiagnostics()

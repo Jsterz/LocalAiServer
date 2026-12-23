@@ -60,6 +60,55 @@ public sealed class ChatControllerTests
             () => controller.ExecuteToolAsync(call, cts.Token));
     }
 
+    /// <summary>
+    /// A LAN browser read-only tool must not record desktop reply bookkeeping
+    /// (it runs off the UI thread), so _hasToolBoundary stays clear after it runs.
+    /// </summary>
+    [Fact]
+    public async Task BrowserReadTool_DirectoryListing_DoesNotRecordDesktopReplyState()
+    {
+        var settingsService = new SettingsService();
+        settingsService.Settings.AllowBrowserPcRead = true;
+        using var server = new EngineServerManager();
+        var controller = new ChatController(
+            settingsService,
+            server,
+            new ResourceStore(),
+            () => "test-model",
+            () => null,
+            _ => { });
+        var call = new ToolCall("call-1", "list_directory", "{\"path\":\".\"}");
+
+        var result = await controller.ExecuteBrowserReadToolAsync(call, CancellationToken.None);
+
+        Assert.False(result.Text.StartsWith("Error:", StringComparison.Ordinal), result.Text);
+        Assert.False(controller.HasToolBoundaryForTest);
+    }
+
+    /// <summary>
+    /// The desktop path still records reply tool-boundary bookkeeping when a tool runs.
+    /// </summary>
+    [Fact]
+    public async Task ExecuteToolAsync_DirectoryListing_RecordsDesktopReplyState()
+    {
+        var settingsService = new SettingsService();
+        settingsService.Settings.AllowBrowserPcRead = true;
+        using var server = new EngineServerManager();
+        var controller = new ChatController(
+            settingsService,
+            server,
+            new ResourceStore(),
+            () => "test-model",
+            () => null,
+            _ => { });
+        var call = new ToolCall("call-2", "list_directory", "{\"path\":\".\"}");
+
+        var result = await controller.ExecuteToolAsync(call, CancellationToken.None);
+
+        Assert.False(result.Text.StartsWith("Error:", StringComparison.Ordinal), result.Text);
+        Assert.True(controller.HasToolBoundaryForTest);
+    }
+
     [Fact]
     public void BuildHistory_CarriesPlainConversationAndRecordsTaskOutcomeOnly()
     {
@@ -157,6 +206,26 @@ public sealed class ChatControllerTests
     }
 
     [Fact]
+    public void Clear_ResetsLastTokenUsageButKeepsRunTotals()
+    {
+        using var server = new EngineServerManager();
+        var controller = CreateController(server);
+        AppStatusService.RecordChatCompleted(120, 50, 9911, 40, false);
+        var promptTotal = AppStatusService.TotalPromptTokens;
+        var completionTotal = AppStatusService.TotalCompletionTokens;
+
+        Assert.Equal(9911, AppStatusService.LastPromptTokens);
+        Assert.Equal(40, AppStatusService.LastCompletionTokens);
+
+        controller.Clear();
+
+        Assert.Null(AppStatusService.LastPromptTokens);
+        Assert.Null(AppStatusService.LastCompletionTokens);
+        Assert.Equal(promptTotal, AppStatusService.TotalPromptTokens);
+        Assert.Equal(completionTotal, AppStatusService.TotalCompletionTokens);
+    }
+
+    [Fact]
     public void RememberedTasks_AreBoundedToNewestFifty()
     {
         using var server = new EngineServerManager();
@@ -196,6 +265,20 @@ public sealed class ChatControllerTests
         Assert.DoesNotContain(history, turn => turn.Text.Contains("goal 0\"", StringComparison.Ordinal));
         Assert.Contains(history, turn => turn.Text.Contains("goal 19\"", StringComparison.Ordinal));
         Assert.Equal("latest question", history[^1].Text);
+    }
+
+    [Fact]
+    public void FormatFinalAssistantText_ShowsFullFinalResultAfterTools()
+    {
+        const string full = "Let me check the manual.\n\n* First section.\n* Second section.\n* Third section.\n\nDo you want the exact steps?";
+        var boundary = "Let me check the manual.".Length;
+
+        var final = ChatController.FormatFinalAssistantText(full, usedTools: true, boundary);
+
+        Assert.Equal("* First section.\n* Second section.\n* Third section.\n\nDo you want the exact steps?", final);
+        Assert.Equal(full, ChatController.FormatFinalAssistantText(full, usedTools: false, boundary));
+        Assert.Equal(full, ChatController.FormatFinalAssistantText(full, usedTools: true, 0));
+        Assert.Equal(full, ChatController.FormatFinalAssistantText(full, usedTools: true, full.Length));
     }
 
     [Fact]

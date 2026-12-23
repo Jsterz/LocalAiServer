@@ -536,7 +536,17 @@ public static partial class PcTools
     internal static readonly TimeSpan LoadPollInterval = TimeSpan.FromSeconds(1);
     internal static readonly TimeSpan LoadExtensionStep = TimeSpan.FromSeconds(1);
     internal const double WaitMaxExtensionSeconds = 15;
-    internal const double SettleMaxExtensionSeconds = 12;
+
+    // Unified post-action settle contract: every action result waits at least 1.0 s
+    // before capturing its screenshot, then extends 1 second at a time while concrete
+    // pending-state signals remain (the browser still reports loading). There is no
+    // arbitrary short upper cap: the wait is bounded by the agent inactivity deadline
+    // token, the user's Stop/cancellation, and a generous fallback ceiling so a stuck
+    // settle can never hang forever when the inactivity timeout is 0 (no limit).
+    internal static readonly TimeSpan SettleMinWait = TimeSpan.FromSeconds(1.0);
+    internal static readonly TimeSpan SettleMotionWindow = TimeSpan.FromSeconds(2);
+    internal const double SettleFallbackCeilingSeconds = 300;
+    internal static TimeSpan SettleMaxExtension => TimeSpan.FromSeconds(SettleFallbackCeilingSeconds);
 
     /// <summary>
     /// Clock-free time allowance for the load-aware polls: starts at the requested
@@ -613,7 +623,7 @@ public static partial class PcTools
         }
     }
 
-    private sealed record SettlePollResult(
+    internal sealed record SettlePollResult(
         TimeSpan Elapsed, bool SettledEarly, bool? SawChange, bool Navigated, string? TitleAfter,
         BrowserPageInfo.BrowserLoadState LoadState, int LoadingExtensions);
 
@@ -791,7 +801,7 @@ public static partial class PcTools
     }
 
     /// <summary>A tiny grayscale-ish frame used only to tell "still changing" from "settled".</summary>
-    private readonly struct ScreenFingerprint(byte[] bgra, int stride, int width, int height)
+    internal readonly struct ScreenFingerprint(byte[] bgra, int stride, int width, int height)
     {
         public byte[] Bgra { get; } = bgra;
         public int Stride { get; } = stride;
@@ -867,19 +877,23 @@ public static partial class PcTools
     /// settles early, so a wait issued just before a slow app window appears still waits
     /// in full.
     /// </summary>
-    private static async Task<SettlePollResult> PollPageAsync(
+    internal static async Task<SettlePollResult> PollPageAsync(
         string? region, TimeSpan baseWait, TimeSpan maxExtension, TimeSpan minWait,
         TimeSpan? unchangedExitAfter, ScreenFingerprint? baseline,
         bool watchTitle, string? titleBefore, IntPtr targetHandle,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task<BrowserPageInfo.BrowserLoadState>>? loadProbe = null,
+        Func<CancellationToken, Task<double?>>? changeProbe = null,
+        TimeSpan? pollInterval = null)
     {
         var stopwatch = Stopwatch.StartNew();
         var budget = new LoadWaitBudget(baseWait, maxExtension);
+        var interval = pollInterval is { } pi && pi > TimeSpan.Zero ? pi : LoadPollInterval;
         var loadHandle = BrowserLoadCheckHandle(targetHandle);
         string TargetTitle() => targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
 
         ScreenFingerprint? previous = baseline;
-        if (previous is null)
+        if (changeProbe is null && previous is null)
         {
             try
             {
@@ -888,7 +902,7 @@ public static partial class PcTools
             catch (OperationCanceledException) { throw; }
             catch { previous = null; }
         }
-        var canObserve = previous is not null;
+        var canObserve = changeProbe is not null || previous is not null;
         bool? sawChange = null;
         var stablePolls = 0;
         var navigated = false;
@@ -898,10 +912,31 @@ public static partial class PcTools
 
         while (true)
         {
-            var delay = budget.DelayUntilNextPoll(stopwatch.Elapsed, LoadPollInterval);
+            var delay = budget.DelayUntilNextPoll(stopwatch.Elapsed, interval);
             if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellationToken);
 
-            if (canObserve)
+            if (changeProbe is not null)
+            {
+                double? fraction;
+                try { fraction = await changeProbe(cancellationToken); }
+                catch (OperationCanceledException) { throw; }
+                catch { fraction = null; }
+                if (fraction is null)
+                {
+                    canObserve = false;
+                }
+                else if (fraction.Value > 0.005)
+                {
+                    sawChange = true;
+                    stablePolls = 0;
+                }
+                else
+                {
+                    sawChange ??= false;
+                    stablePolls++;
+                }
+            }
+            else if (canObserve)
             {
                 ScreenFingerprint? current;
                 try
@@ -953,7 +988,9 @@ public static partial class PcTools
                 }
             }
 
-            loadState = await ProbeBrowserLoadStateAsync(loadHandle, cancellationToken);
+            loadState = loadProbe is not null
+                ? await loadProbe(cancellationToken)
+                : await ProbeBrowserLoadStateAsync(loadHandle, cancellationToken);
             var loading = loadState == BrowserPageInfo.BrowserLoadState.Loading;
             var elapsed = stopwatch.Elapsed;
 
@@ -1041,14 +1078,15 @@ public static partial class PcTools
         bool? navigationVerified = null;
         var loadState = BrowserPageInfo.BrowserLoadState.Unknown;
         var loadingExtensions = 0;
+        var settleWatch = Stopwatch.StartNew();
         try
         {
             TimeSpan elapsed;
             if (navigationPossible)
             {
                 var poll = await PollPageAsync(
-                    region, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(SettleMaxExtensionSeconds),
-                    minWait: TimeSpan.FromSeconds(1), unchangedExitAfter: TimeSpan.FromSeconds(2),
+                    region, SettleMotionWindow, SettleMaxExtension,
+                    minWait: SettleMinWait, unchangedExitAfter: SettleMotionWindow,
                     baseline, watchTitle: true, titleBefore, targetHandle, cancellationToken);
                 elapsed = poll.Elapsed;
                 settledEarly = poll.SettledEarly;
@@ -1076,8 +1114,8 @@ public static partial class PcTools
             else
             {
                 var poll = await PollPageAsync(
-                    region, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(SettleMaxExtensionSeconds),
-                    minWait: TimeSpan.FromSeconds(1), unchangedExitAfter: TimeSpan.FromSeconds(2),
+                    region, SettleMotionWindow, SettleMaxExtension,
+                    minWait: SettleMinWait, unchangedExitAfter: SettleMotionWindow,
                     baseline, watchTitle: false, titleBefore: null, targetHandle, cancellationToken);
                 elapsed = poll.Elapsed;
                 settledEarly = poll.SettledEarly;
@@ -1096,10 +1134,14 @@ public static partial class PcTools
             // observed, so report it as unknown rather than as "no change".
             note = ActionChangeNote(null, false, TimeSpan.Zero, false, null, reportNoChange, null);
         }
+        settleWatch.Stop();
+        var settleMs = settleWatch.ElapsedMilliseconds;
 
         string? image = null;
         string? viewId = null;
+        long mediaMs = 0;
         var shotNote = "A screenshot of the screen after the action is attached, so you can verify the result from it.";
+        var mediaWatch = Stopwatch.StartNew();
         try
         {
             var shot = await TakeScreenshotAsync(region);
@@ -1113,6 +1155,12 @@ public static partial class PcTools
             // Only the capture failed: keep the settle evidence and say the image is missing.
             shotNote = $"(Screenshot capture failed: {ex.Message})";
         }
+        finally
+        {
+            mediaWatch.Stop();
+            mediaMs = mediaWatch.ElapsedMilliseconds;
+        }
+        VisionLog?.Invoke($"[app] action settle settle_ms={settleMs}, media_ms={mediaMs}");
 
         var sem = semantics ?? new ToolResult("");
         return new ToolResult(
@@ -1221,8 +1269,8 @@ public static partial class PcTools
         IntPtr targetHandle = default, TimeSpan? maxExtension = null)
     {
         return await PollPageAsync(
-            region, maxWait, maxExtension ?? TimeSpan.FromSeconds(9),
-            minWait: TimeSpan.FromSeconds(1), unchangedExitAfter, baseline,
+            region, maxWait, maxExtension ?? SettleMaxExtension,
+            minWait: SettleMinWait, unchangedExitAfter, baseline,
             watchTitle: false, titleBefore: null, targetHandle, cancellationToken);
     }
 
@@ -1301,6 +1349,55 @@ public static partial class PcTools
         return "primary";
     }
 
+    // ---- Two-tier vision (overview + native zoom) and dynamic image tokens ----
+
+    /// <summary>Longest side of overview/crop images sent to the vision model (configurable via AppSettings.VisionOverviewMaxSide).</summary>
+    public static int VisionOverviewMaxSide { get; set; } = 1280;
+
+    /// <summary>True for NativeFullMonitor mode: send the native full-resolution frame every time.</summary>
+    public static bool VisionNativeFullMonitor { get; set; }
+
+    /// <summary>Optional log sink for capture diagnostics (follows the app's "[app] ..." style).</summary>
+    public static Action<string>? VisionLog { get; set; }
+
+    /// <summary>Applies AppSettings.VisionMode / VisionOverviewMaxSide to screenshot capture.</summary>
+    public static void ApplyVisionSettings(string? mode, int overviewMaxSide)
+    {
+        VisionNativeFullMonitor = string.Equals(mode?.Trim(), "NativeFullMonitor", StringComparison.OrdinalIgnoreCase);
+        VisionOverviewMaxSide = overviewMaxSide is >= 320 and <= 8192 ? overviewMaxSide : 1280;
+    }
+
+    /// <summary>
+    /// Overview image size: downscaled to fit <paramref name="maxSide"/> on the longest side
+    /// (never upscaled), or native full resolution in NativeFullMonitor mode.
+    /// </summary>
+    internal static (int Width, int Height) ComputeOverviewSize(int nativeWidth, int nativeHeight, int maxSide, bool nativeFullMonitor)
+    {
+        var w = Math.Max(1, nativeWidth);
+        var h = Math.Max(1, nativeHeight);
+        if (nativeFullMonitor) return (w, h);
+        var cap = maxSide >= 1 ? maxSide : 1280;
+        var maxDim = Math.Max(w, h);
+        if (maxDim <= cap) return (w, h);
+        var scale = (double)cap / maxDim;
+        return (Math.Max(1, (int)Math.Round(w * scale)), Math.Max(1, (int)Math.Round(h * scale)));
+    }
+
+    /// <summary>
+    /// Crop image size from the native bitmap: upscaled up to 4x for small crops and
+    /// always capped at <paramref name="maxSide"/> on the longest side.
+    /// </summary>
+    internal static (int Width, int Height) ComputeCropSize(int cropWidth, int cropHeight, int maxSide)
+    {
+        var w = Math.Max(1, cropWidth);
+        var h = Math.Max(1, cropHeight);
+        var cap = maxSide >= 1 ? maxSide : 1280;
+        var maxDim = Math.Max(w, h);
+        var scale = maxDim > cap ? (double)cap / maxDim : Math.Min(4.0, (double)cap / maxDim);
+        if (Math.Abs(scale - 1.0) < 0.001) return (w, h);
+        return (Math.Max(1, (int)Math.Round(w * scale)), Math.Max(1, (int)Math.Round(h * scale)));
+    }
+
     /// <summary>
     /// A zoomed sub-rectangle of a monitor, in normalized 0-1000 coordinates over that
     /// monitor (the same space the model uses for click_at/scroll_at). A cropped
@@ -1368,6 +1465,26 @@ public static partial class PcTools
             crop = new ScreenshotCrop(left, top, w, h);
             return true;
         }
+
+        /// <summary>
+        /// Normalized 0-1000 crop over <paramref name="monitorBounds"/> that maps back to
+        /// exactly <paramref name="targetBounds"/> via <see cref="ToBounds"/> (used to compose
+        /// chained zooms into a monitor-relative crop so geometry checks stay exact).
+        /// </summary>
+        public static ScreenshotCrop FromBounds(Rectangle monitorBounds, Rectangle targetBounds)
+        {
+            if (monitorBounds.Width <= 1 || monitorBounds.Height <= 1)
+                return new ScreenshotCrop(0, 0, 1000, 1000);
+            var left = Math.Clamp(targetBounds.Left, monitorBounds.Left, monitorBounds.Right - 1);
+            var top = Math.Clamp(targetBounds.Top, monitorBounds.Top, monitorBounds.Bottom - 1);
+            var right = Math.Clamp(targetBounds.Right, left + 1, monitorBounds.Right);
+            var bottom = Math.Clamp(targetBounds.Bottom, top + 1, monitorBounds.Bottom);
+            double x = Math.Clamp((left - monitorBounds.Left) * 1000.0 / (monitorBounds.Width - 1), 0, 999);
+            double y = Math.Clamp((top - monitorBounds.Top) * 1000.0 / (monitorBounds.Height - 1), 0, 999);
+            double w = Math.Clamp((right - left) * 1000.0 / (monitorBounds.Width - 1), 1, 1000 - x);
+            double h = Math.Clamp((bottom - top) * 1000.0 / (monitorBounds.Height - 1), 1, 1000 - y);
+            return new ScreenshotCrop(x, y, w, h);
+        }
     }
 
     /// <summary>Physical bounds a screenshot/action view covers: the whole region, or its zoomed crop.</summary>
@@ -1386,45 +1503,93 @@ public static partial class PcTools
     /// only that zoomed rectangle is captured (upscaled up to 4x, to at most 1280px on its
     /// longest side); without one the full monitor is downscaled to fit 1280px as before.
     /// </summary>
-    public static async Task<(string Text, string ImageDataUri, int Width, int Height, Rectangle ViewBounds, ScreenshotCrop? Crop, string ViewId)>
+    public static Task<(string Text, string ImageDataUri, int Width, int Height, Rectangle ViewBounds, ScreenshotCrop? Crop, string ViewId, int NativeWidth, int NativeHeight, long EncodeMs)>
         TakeScreenshotAsync(string? region, ScreenshotCrop? crop = null) =>
+        CaptureScreenshotAsync(region, crop, null);
+
+    /// <summary>
+    /// Captures the native monitor bitmap once, then produces either the overview
+    /// (downscaled to the vision cap, or native full-res in NativeFullMonitor mode) or a
+    /// crop taken from that native bitmap (upscaled up to 4x, capped on the longest side).
+    /// With a <paramref name="parent"/> view the crop is normalized 0-1000 over the parent's
+    /// bounds (chained zoom); the composed crop stays monitor-relative for geometry checks.
+    /// </summary>
+    internal static async Task<(string Text, string ImageDataUri, int Width, int Height, Rectangle ViewBounds, ScreenshotCrop? Crop, string ViewId, int NativeWidth, int NativeHeight, long EncodeMs)>
+        CaptureScreenshotAsync(string? region, ScreenshotCrop? crop, BrowserViewRecord? parent) =>
         await Task.Run(() =>
         {
-            var viewBounds = GetViewBounds(region, crop);
-            var view = RegisterScreenshotView(region, crop, viewBounds);
-            using var bitmap = new Bitmap(viewBounds.Width, viewBounds.Height);
-            using (var graphics = Graphics.FromImage(bitmap))
+            var effectiveRegion = parent is { } parentView
+                ? parentView.Region
+                : (string.IsNullOrWhiteSpace(region) ? "primary" : region.Trim());
+            var monitorBounds = GetScreenBounds(effectiveRegion);
+            Rectangle viewBounds;
+            ScreenshotCrop? effectiveCrop;
+            string? parentViewId = null;
+            if (parent is { } pv)
             {
-                graphics.CopyFromScreen(viewBounds.Left, viewBounds.Top, 0, 0, viewBounds.Size, CopyPixelOperation.SourceCopy);
-            }
-
-            Bitmap? resized = null;
-            var source = bitmap;
-            var maxDim = Math.Max(viewBounds.Width, viewBounds.Height);
-            double scale;
-            if (maxDim > MaxScreenshotDimension)
-            {
-                scale = (double)MaxScreenshotDimension / maxDim;
-            }
-            else if (crop is not null && maxDim > 0)
-            {
-                scale = Math.Min(4.0, (double)MaxScreenshotDimension / maxDim);
+                parentViewId = pv.ViewId;
+                var child = crop ?? throw new InvalidOperationException("A chained zoom requires crop_x/crop_y/crop_width/crop_height.");
+                viewBounds = child.ToBounds(pv.Bounds);
+                effectiveCrop = ScreenshotCrop.FromBounds(monitorBounds, viewBounds);
             }
             else
             {
-                scale = 1.0;
+                effectiveCrop = crop;
+                viewBounds = GetViewBounds(effectiveRegion, crop);
             }
-            if (Math.Abs(scale - 1.0) > 0.001)
+
+            var view = RegisterScreenshotView(effectiveRegion, effectiveCrop, viewBounds, parentViewId);
+            var cap = VisionOverviewMaxSide;
+            var nativeFull = VisionNativeFullMonitor;
+            using var native = new Bitmap(Math.Max(1, monitorBounds.Width), Math.Max(1, monitorBounds.Height));
+            using (var graphics = Graphics.FromImage(native))
             {
-                resized = new Bitmap(
-                    Math.Max(1, (int)Math.Round(viewBounds.Width * scale)),
-                    Math.Max(1, (int)Math.Round(viewBounds.Height * scale)));
-                using var g = Graphics.FromImage(resized);
-                g.InterpolationMode = scale > 1.0
-                    ? System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic
-                    : System.Drawing.Drawing2D.InterpolationMode.Bilinear;
-                g.DrawImage(bitmap, 0, 0, resized.Width, resized.Height);
-                source = resized;
+                graphics.CopyFromScreen(monitorBounds.Left, monitorBounds.Top, 0, 0, monitorBounds.Size, CopyPixelOperation.SourceCopy);
+            }
+
+            Bitmap? cropped = null;
+            Bitmap? resized = null;
+            Bitmap source;
+            var isCrop = crop is not null || parent is not null;
+            if (isCrop)
+            {
+                var rel = new Rectangle(
+                    viewBounds.X - monitorBounds.X, viewBounds.Y - monitorBounds.Y,
+                    viewBounds.Width, viewBounds.Height);
+                rel.Intersect(new Rectangle(0, 0, native.Width, native.Height));
+                if (rel.Width <= 0 || rel.Height <= 0) rel = new Rectangle(0, 0, native.Width, native.Height);
+                cropped = native.Clone(rel, native.PixelFormat);
+                var size = ComputeCropSize(cropped.Width, cropped.Height, cap);
+                if (size.Width != cropped.Width || size.Height != cropped.Height)
+                {
+                    resized = new Bitmap(size.Width, size.Height);
+                    using var g = Graphics.FromImage(resized);
+                    g.InterpolationMode = size.Width > cropped.Width || size.Height > cropped.Height
+                        ? System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic
+                        : System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                    g.DrawImage(cropped, 0, 0, resized.Width, resized.Height);
+                    source = resized;
+                }
+                else
+                {
+                    source = cropped;
+                }
+            }
+            else
+            {
+                var size = ComputeOverviewSize(native.Width, native.Height, cap, nativeFull);
+                if (size.Width != native.Width || size.Height != native.Height)
+                {
+                    resized = new Bitmap(size.Width, size.Height);
+                    using var g = Graphics.FromImage(resized);
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                    g.DrawImage(native, 0, 0, resized.Width, resized.Height);
+                    source = resized;
+                }
+                else
+                {
+                    source = native;
+                }
             }
 
             try
@@ -1433,35 +1598,54 @@ public static partial class PcTools
                 var encoder = ImageCodecInfo.GetImageEncoders().First(e => string.Equals(e.MimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase));
                 var parameters = new EncoderParameters(1);
                 parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 65L);
+                var encodeWatch = System.Diagnostics.Stopwatch.StartNew();
                 source.Save(stream, encoder, parameters);
+                encodeWatch.Stop();
+                var encodeMs = encodeWatch.ElapsedMilliseconds;
+                var dataUri = "data:image/jpeg;base64," + Convert.ToBase64String(stream.ToArray());
+                ImageCostRegistry.Register(dataUri, source.Width, source.Height);
+                var imageTokens = ChatClient.EstimateImageTokens(source.Width, source.Height);
+                VisionLog?.Invoke(
+                    $"[app] screenshot capture native {native.Width}x{native.Height}, shown {source.Width}x{source.Height}, " +
+                    $"encode {encodeMs}ms, image_tokens={imageTokens}");
 
-                var spec = string.IsNullOrWhiteSpace(region) ? "primary" : region.Trim();
+                var spec = string.IsNullOrWhiteSpace(effectiveRegion) ? "primary" : effectiveRegion.Trim();
                 string text;
                 var viewHint =
                     $" view_id=\"{view.ViewId}\": pass this exact view_id with mouse_move/click_at/scroll_at aimed from this image; " +
                     "coordinates are normalized 0-1000 across this view (0,0 top-left). A newer screenshot/action image makes this view_id stale and it is rejected.";
-                if (crop is { } zoom)
+                if (isCrop)
                 {
-                    text = $"Zoomed screenshot of the {RegionLabel(region)} screen ({DescribeCrop(zoom)} normalized over that monitor, " +
+                    var zoom = effectiveCrop ?? ScreenshotCrop.FromBounds(monitorBounds, viewBounds);
+                    var originDesc = parent is { } parentForText
+                        ? $"chained zoom {DescribeCrop(crop!.Value)} normalized over parent view_id=\"{parentForText.ViewId}\" " +
+                          $"(bounds origin {parentForText.Bounds.Left},{parentForText.Bounds.Top} size {parentForText.Bounds.Width}x{parentForText.Bounds.Height}), " +
+                          $"effective {DescribeCrop(zoom)} over the monitor"
+                        : $"{DescribeCrop(zoom)} normalized over that monitor";
+                    text = $"Zoomed screenshot of the {RegionLabel(effectiveRegion)} screen ({originDesc}, " +
                            $"covering screen rect origin {viewBounds.Left},{viewBounds.Top} size {viewBounds.Width}x{viewBounds.Height} native pixels, shown at {source.Width}x{source.Height})." +
                            viewHint +
-                           $" This view carries crop_x={zoom.X:0}, crop_y={zoom.Y:0}, crop_width={zoom.Width:0}, crop_height={zoom.Height:0}, region=\"{spec}\"; you do not need to resend crop_* (and conflicting crop_* values are rejected).";
+                           $" This view carries crop_x={zoom.X:0}, crop_y={zoom.Y:0}, crop_width={zoom.Width:0}, crop_height={zoom.Height:0}, region=\"{spec}\"" +
+                           (parent is { } parentMeta ? $", parent_view_id=\"{parentMeta.ViewId}\"" : "") +
+                           "; you do not need to resend crop_* (and conflicting crop_* values are rejected). " +
+                           $"For a tighter look, take another screenshot with view_id=\"{view.ViewId}\" and crop_* normalized 0-1000 over this view.";
                 }
                 else
                 {
-                    text = $"Screenshot of the {RegionLabel(region)} screen ({source.Width}x{source.Height} pixels, origin {viewBounds.Left},{viewBounds.Top})." +
+                    text = $"Screenshot of the {RegionLabel(effectiveRegion)} screen ({source.Width}x{source.Height} pixels, origin {viewBounds.Left},{viewBounds.Top}; native {native.Width}x{native.Height})." +
                            viewHint +
-                           $" This view is region=\"{spec}\" (omit region or pass the same value). To read a small control (dropdown, bookmark label), take another screenshot with crop_x/crop_y/crop_width/crop_height. " +
+                           $" This view is region=\"{spec}\" (omit region or pass the same value). To read a small control (dropdown, bookmark label), take another screenshot with crop_x/crop_y/crop_width/crop_height, " +
+                           $"or pass view_id=\"{view.ViewId}\" with crop_* to zoom relative to this image (normalized 0-1000 over this view). " +
                            "This shows only this monitor: an app missing here is on another monitor, not necessarily behind other windows - check list_windows/display_info for which monitor it is on.";
                 }
-                return (text, "data:image/jpeg;base64," + Convert.ToBase64String(stream.ToArray()), source.Width, source.Height, viewBounds, crop, view.ViewId);
+                return (text, dataUri, source.Width, source.Height, viewBounds, effectiveCrop, view.ViewId, native.Width, native.Height, encodeMs);
             }
             finally
             {
                 resized?.Dispose();
+                cropped?.Dispose();
             }
         });
-
     /// <summary>
     /// Moves the cursor to a normalized point in the view WITHOUT clicking, then returns a
     /// settled screenshot with a fresh view_id so the model can inspect the placement and

@@ -14,7 +14,7 @@ public static class StrataLocator
 
     public static string? FindStrata(string? enginesFolder, string? persistedPath = null)
     {
-        if (!string.IsNullOrWhiteSpace(persistedPath) && File.Exists(persistedPath))
+        if (!string.IsNullOrWhiteSpace(persistedPath) && EngineCatalog.IsUsableExecutableFile(persistedPath))
         {
             return persistedPath;
         }
@@ -28,7 +28,7 @@ public static class StrataLocator
                 foreach (var name in LauncherNames)
                 {
                     var found = Directory.EnumerateFiles(enginesFolder, name, SearchOption.AllDirectories)
-                        .FirstOrDefault();
+                        .FirstOrDefault(EngineCatalog.IsUsableExecutableFile);
                     if (found is not null) return found;
                 }
             }
@@ -46,7 +46,7 @@ public static class StrataLocator
         foreach (var name in LauncherNames)
         {
             var installed = Path.Combine(installedDir, name);
-            if (File.Exists(installed)) return installed;
+            if (EngineCatalog.IsUsableExecutableFile(installed)) return installed;
         }
 
         return null;
@@ -64,7 +64,7 @@ public static class StrataLocator
                 try
                 {
                     var candidate = Path.Combine(dir, name);
-                    if (File.Exists(candidate)) return candidate;
+                    if (EngineCatalog.IsUsableExecutableFile(candidate)) return candidate;
                 }
                 catch
                 {

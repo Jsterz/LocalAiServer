@@ -2,6 +2,7 @@
 using System.IO;
 using System.Threading;
 using System.Windows;
+using LocalAiServer.Models;
 using LocalAiServer.Services;
 
 namespace LocalAiServer;
@@ -13,12 +14,25 @@ public partial class App
     private Mutex? _singleInstanceMutex;
     private SettingsService? _settings;
     private EngineServerManager? _server;
+    private TrainingStore? _training;
 
     public SettingsService SettingsService => _settings!;
 
     public EngineServerManager Server => _server!;
 
+    public TrainingStore TrainingStore => _training!;
+
+    public TrainingStore RefreshTrainingStore(string folder)
+    {
+        _training = new TrainingStore(
+            folder,
+            log: message => System.Diagnostics.Trace.WriteLine(message));
+        return _training;
+    }
+
     public TrayIcon? Tray { get; private set; }
+
+    public AppSettings? CurrentSettings => _settings?.Settings;
 
     public MainWindow? Shell { get; private set; }
 
@@ -71,6 +85,11 @@ public partial class App
         {
             _settings = new SettingsService();
             var settings = _settings.Load();
+            var trainingRoot = SettingsService.EnsureTrainingFolder(settings.TrainingFolder);
+            _training = new TrainingStore(
+                trainingRoot,
+                log: message => System.Diagnostics.Trace.WriteLine(message));
+            _training.RunGc();
             ThemeManager.Apply(settings.Theme);
             _server = new EngineServerManager();
 

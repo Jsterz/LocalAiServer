@@ -10,7 +10,6 @@
         WindowStyle="None"
         ResizeMode="NoResize"
         ShowInTaskbar="False"
-        Topmost="True"
         WindowStartupLocation="Manual"
         Icon="app.ico"
         Background="{DynamicResource BgBrush}"

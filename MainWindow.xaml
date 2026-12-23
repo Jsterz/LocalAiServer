@@ -163,6 +163,48 @@
             </Grid>
         </Border>
 
+        <!-- ======================= No-model alert (shown when an engine is installed but no model is available/selected) ======================= -->
+        <Border x:Name="NoModelBanner"
+                Grid.Row="2"
+                Visibility="Collapsed"
+                Background="{DynamicResource ErrorBubbleBrush}"
+                BorderBrush="{DynamicResource ErrorBorderBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="16,9">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                    <TextBlock x:Name="NoModelBannerTitle"
+                               Text="⚠  No local AI model found"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource DangerBrush}" />
+                    <TextBlock x:Name="NoModelBannerText"
+                               Text="Local AI Server needs a model in the Models folder. Download one, put a model file there, or change the Models folder in Settings → General."
+                               FontSize="11.5"
+                               Foreground="{DynamicResource MutedBrush}"
+                               TextWrapping="Wrap"
+                               Margin="0,3,0,0" />
+                </StackPanel>
+                <StackPanel Grid.Column="1"
+                            Orientation="Horizontal"
+                            VerticalAlignment="Center"
+                            Margin="16,0,0,0">
+                    <Button Content="Download model"
+                            Style="{StaticResource AccentButton}"
+                            Click="DownloadModelFromBanner_Click" />
+                    <Button Content="Open folder"
+                            ToolTip="Open the Models folder"
+                            Style="{StaticResource BaseButton}"
+                            Margin="8,0,0,0"
+                            Click="OpenModelsFolder_Click" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
         <!-- ======================= Chat (shared ChatView, mirrored by QuickChatWindow) ======================= -->
         <local:ChatView x:Name="MainChatView" Grid.Row="3" />
 
@@ -339,9 +381,9 @@
                                             Style="{StaticResource BaseButton}"
                                             Focusable="True"
                                             IsTabStop="False"
-                                            Width="290"
                                             Background="Transparent"
-                                            Padding="8,7"
+                                            HorizontalContentAlignment="Left"
+                                            Padding="2,7"
                                             MinWidth="0"
                                             MinHeight="36"
                                             VerticalAlignment="Center"
@@ -351,7 +393,7 @@
                                             ToolTip="Disable the hotkey"
                                             Style="{StaticResource GhostButton}"
                                             VerticalAlignment="Center"
-                                            Margin="10,0,0,0"
+                                            Margin="8,0,0,0"
                                             Click="ClearQuickChatHotkey_Click" />
                                 </StackPanel>
 
@@ -418,6 +460,46 @@
                                             Click="BrowseResourcesFolder_Click" />
                                 </Grid>
 
+                                <TextBlock Text="Training folder" Style="{StaticResource FieldLabel}" Margin="2,12,0,5" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="TrainingFolderBox"
+                                             LostFocus="TrainingFolderBox_LostFocus"
+                                             ToolTip="Separate folder for training material (skills, reflections); never indexed as Resources. Relative to the app folder, default: Training next to the exe. Enter a full path for a folder elsewhere." />
+                                    <Button x:Name="TrainingBrowseBtn" MinWidth="96"
+                                            Grid.Column="1"
+                                            Content="Browse"
+                                            Style="{StaticResource BaseButton}"
+                                            Margin="8,0,0,0"
+                                            Click="BrowseTrainingFolder_Click" />
+                                </Grid>
+                                <Grid Margin="0,8,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="TrainingOpenBtn"
+                                            Content="Open"
+                                            Style="{StaticResource BaseButton}"
+                                            Click="OpenTrainingFolder_Click" />
+                                    <Button x:Name="TrainingClearBtn"
+                                            Grid.Column="1"
+                                            Content="Clear"
+                                            Style="{StaticResource BaseButton}"
+                                            Margin="8,0,0,0"
+                                            Click="ClearTrainingFolder_Click" />
+                                    <TextBlock x:Name="TrainingStatusText"
+                                               Grid.Column="2"
+                                               Style="{StaticResource FieldLabel}"
+                                               VerticalAlignment="Center"
+                                               Margin="12,0,0,0"
+                                               Text="0 skills, 0 reflections" />
+                                </Grid>
+
                                 <CheckBox x:Name="BypassConfirmationsCheck"
                                           Margin="0,14,0,0"
                                           Checked="BehaviorCheck_Changed"
@@ -450,7 +532,7 @@
                         <!-- ===== Network Chat ===== -->
                         <Border local:ResponsiveCardPanel.Order="2" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
-                                <TextBlock Text="NETWORK CHAT" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+                                <TextBlock Text="NETWORK CHAT" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
                                 <CheckBox x:Name="WebChatEnabledCheck"
                                           Margin="0,0,0,0"
@@ -490,7 +572,7 @@
                                     </Grid.ColumnDefinitions>
                                     <TextBox x:Name="WebChatPortBox"
                                              LostFocus="NumericSetting_LostFocus"
-                                             ToolTip="Must differ from the AI server port (8080 for Basalt / llama.cpp, 11434 for Ollama)." />
+                                             ToolTip="Must differ from the AI server port (8080 for Basalt / llama.cpp)." />
                                     <Button x:Name="AllowFirewallBtn"
                                             Grid.Column="1"
                                             Content="Allow through Windows Firewall…"
@@ -570,26 +652,28 @@
                         <!-- ===== Provider ===== -->
                         <Border local:ResponsiveCardPanel.Order="0" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
-                                <TextBlock Text="PROVIDER" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+                                <TextBlock Text="PROVIDER" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
                                 <StackPanel x:Name="EngineInstallCard">
-                                    <TextBlock Text="LOCAL ENGINES" Style="{StaticResource SectionLabel}" Margin="0,6,0,0" />
+                                    <TextBlock Text="LOCAL ENGINES" Style="{StaticResource FieldLabel}" FontWeight="SemiBold" Margin="0,0,0,4" />
                                     <TextBlock Text="Install an engine into the AI engine folder set in Settings → General. The app downloads the official release and installs it there."
                                                FontSize="11.5"
-                                               Foreground="{DynamicResource MutedBrush}"
+                                               Foreground="{DynamicResource LabelBrush}"
                                                TextWrapping="Wrap"
-                                               Margin="0,2,0,10" />
+                                               Margin="0,0,0,12" />
 
-                                    <Grid Margin="0,0,0,10">
+                                    <Grid Margin="0,0,0,12">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <StackPanel VerticalAlignment="Center">
                                             <TextBlock Text="Basalt" FontSize="13" FontWeight="SemiBold" />
-                                            <TextBlock Text="Blackwell GPU + CUDA 13"
+                                            <TextBlock x:Name="BasaltBadgeText"
+                                                       Text="NVIDIA RTX 30/40/50 + CUDA 13"
                                                        FontSize="10.5"
-                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       Foreground="{DynamicResource LabelBrush}"
+                                                       TextWrapping="Wrap"
                                                        Margin="0,1,0,0" />
                                         </StackPanel>
                                         <Button x:Name="InstallBasaltButton"
@@ -602,9 +686,9 @@
                                                 Click="EngineAction_Click" />
                                     </Grid>
 
-                                    <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,0,0,10" />
+                                    <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,0,0,12" />
 
-                                    <Grid Margin="0,0,0,10">
+                                    <Grid Margin="0,0,0,12">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
@@ -613,7 +697,7 @@
                                             <TextBlock Text="Llama.cpp" FontSize="13" FontWeight="SemiBold" />
                                             <TextBlock Text="Vulkan / CPU"
                                                        FontSize="10.5"
-                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       Foreground="{DynamicResource LabelBrush}"
                                                        Margin="0,1,0,0" />
                                         </StackPanel>
                                         <Button x:Name="InstallLlamaCppButton"
@@ -626,7 +710,7 @@
                                                 Click="EngineAction_Click" />
                                     </Grid>
 
-                                    <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,0,0,10" />
+                                    <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,0,0,12" />
 
                                     <Grid>
                                         <Grid.ColumnDefinitions>
@@ -637,7 +721,7 @@
                                             <TextBlock Text="Strata" FontSize="13" FontWeight="SemiBold" />
                                             <TextBlock Text="NVIDIA / AMD"
                                                        FontSize="10.5"
-                                                       Foreground="{DynamicResource MutedBrush}"
+                                                       Foreground="{DynamicResource LabelBrush}"
                                                        Margin="0,1,0,0" />
                                         </StackPanel>
                                         <Button x:Name="InstallStrataButton"
@@ -652,13 +736,13 @@
 
                                     <TextBlock x:Name="EngineInstallStatusText"
                                                FontSize="11.5"
-                                               Foreground="{DynamicResource MutedBrush}"
+                                               Foreground="{DynamicResource LabelBrush}"
                                                TextWrapping="Wrap"
                                                Margin="0,12,0,0"
                                                Visibility="Collapsed" />
                                 </StackPanel>
 
-                                <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,14,0,12" />
+                                <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,12,0,12" />
 
                                 <TextBlock Text="AI source" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
                                 <ComboBox x:Name="AiSourceCombo"
@@ -723,18 +807,18 @@
                                     <ComboBox x:Name="EngineCombo"
                                               SelectionChanged="EngineCombo_SelectionChanged"
                                               ToolTip="Installed AI engines only; install more from Local Engines above." />
-                                    <Button x:Name="AutoEngineBtn" MinWidth="96"
+                                    <Button x:Name="DownloadModelsBtn" MinWidth="96"
                                             Grid.Column="1"
-                                            Content="Auto"
+                                            Content="Download"
                                             Style="{StaticResource BaseButton}"
                                             Margin="8,0,0,0"
-                                            Click="AutoEngine_Click"
-                                            ToolTip="Pick the best model for this PC and set max context / max tokens to the recommended values for its RAM and VRAM." />
+                                            Click="DownloadModels_Click"
+                                            ToolTip="Browse and download models for the selected AI engine." />
                                 </Grid>
-                                <TextBlock x:Name="AutoEngineStatusText"
+                                <TextBlock x:Name="ModelDownloadStatusText"
                                            FontSize="11"
                                            TextWrapping="Wrap"
-                                           Foreground="{DynamicResource MutedBrush}"
+                                           Foreground="{DynamicResource LabelBrush}"
                                            Margin="2,5,0,0"
                                            Visibility="Collapsed" />
                             </StackPanel>
@@ -743,10 +827,10 @@
                         <!-- ===== Models & Connection ===== -->
                         <Border local:ResponsiveCardPanel.Order="1" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
-                                <TextBlock Text="MODELS &amp; CONNECTION" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+                                <TextBlock Text="MODELS &amp; CONNECTION" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
                                 <StackPanel x:Name="RemoteModelsPanel">
-                                    <TextBlock Text="Model" Style="{StaticResource FieldLabel}" />
+                                    <TextBlock Text="Model" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
@@ -765,7 +849,7 @@
                                                 Click="RemoteRefreshModels_Click" />
                                     </Grid>
 
-                                    <Grid Margin="0,14,0,0">
+                                    <Grid Margin="0,12,0,0">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
@@ -774,7 +858,7 @@
                                                    Grid.Column="0"
                                                    FontSize="11.5"
                                                    TextWrapping="Wrap"
-                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   Foreground="{DynamicResource LabelBrush}"
                                                    VerticalAlignment="Center"
                                                    Margin="2,0,12,0"
                                                    Text="Press Refresh for models, or type one." />
@@ -789,7 +873,7 @@
 
                                 <!-- Model picker -->
                                 <StackPanel x:Name="ModelSectionPanel" Margin="0,0,0,0">
-                                    <TextBlock Text="Model" Style="{StaticResource FieldLabel}" />
+                                    <TextBlock Text="Model" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
                                     <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -806,7 +890,7 @@
                                         <TextBlock x:Name="ModelPlaceholder"
                                                    Text="Select a model…"
                                                    FontSize="12.5"
-                                                   Foreground="{DynamicResource MutedBrush}"
+                                                   Foreground="{DynamicResource LabelBrush}"
                                                    Margin="12,0,0,0"
                                                    VerticalAlignment="Center"
                                                    IsHitTestVisible="False"
@@ -850,14 +934,14 @@
                                 <TextBlock x:Name="PortLabel" Text="Port (auto-detected)" Style="{StaticResource FieldLabel}" />
                                 <TextBox x:Name="PortBox"
                                          IsReadOnly="True"
-                                         ToolTip="Detected from the running engine. Defaults: 8080 for Basalt / llama.cpp, 11434 for Ollama." />
+                                         ToolTip="Detected from the running engine. Defaults: 8080 for Basalt / llama.cpp." />
                             </StackPanel>
                         </Border>
 
                         <!-- ===== Generation & Context ===== -->
                         <Border local:ResponsiveCardPanel.Order="2" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
                             <StackPanel>
-                                <TextBlock Text="GENERATION &amp; CONTEXT" Style="{StaticResource SectionLabel}" Margin="0,0,0,6" />
+                                <TextBlock Text="GENERATION &amp; CONTEXT" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
                                 <Grid Margin="0,0,0,0">
                                     <Grid.ColumnDefinitions>
@@ -976,21 +1060,56 @@
                                         <Image Source="app.ico" Width="38" Height="38" Margin="0,0,12,0" VerticalAlignment="Center" />
                                         <StackPanel VerticalAlignment="Center">
                                             <TextBlock Text="Local AI Server" FontSize="17" FontWeight="SemiBold" />
-                                            <Border Background="{DynamicResource CardHoverBrush}" CornerRadius="10" Padding="8,2" Margin="0,3,0,0" HorizontalAlignment="Left">
-                                                <TextBlock x:Name="AboutVersionText" Text="v0.4" FontSize="10.5" Foreground="{DynamicResource MutedBrush}" />
+                                            <Border Background="{DynamicResource BadgeBrush}" CornerRadius="10" Padding="8,2" Margin="0,3,0,0" HorizontalAlignment="Left">
+                                                <TextBlock x:Name="AboutVersionText" Text="v0.4" FontSize="10.5" Foreground="{DynamicResource TextBrush}" />
                                             </Border>
                                         </StackPanel>
                                     </StackPanel>
                                 </Grid>
 
-                                <TextBlock Text="DEVELOPER" Style="{StaticResource SectionLabel}" Foreground="{DynamicResource LabelBrush}" Margin="0,14,0,6" />
-                                <TextBlock Text="Jonathan Wong" FontSize="14" FontWeight="SemiBold" Margin="0,8,0,0" />
+                                <TextBlock Text="DEVELOPER" Style="{StaticResource FieldLabel}" Margin="0,14,0,5" />
+                                <TextBlock Text="Jonathan Wong" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}" />
                                 <TextBlock Text="Embedded Firmware Developer · Melbourne, Australia"
                                            FontSize="11.5"
-                                           Foreground="{DynamicResource MutedBrush}"
+                                           Foreground="{DynamicResource LabelBrush}"
                                            TextWrapping="Wrap"
                                            Margin="0,2,0,0" />
-                                <TextBlock Text="Local AI Server is a desktop tool designed to combine multiple actions and tasks, simplify it into one single request." FontSize="12" TextWrapping="Wrap" Margin="0,8,0,0" />
+                                <TextBlock Text="Local AI Server is a desktop tool designed to combine multiple actions and tasks, simplify it into one single request."
+                                           FontSize="12"
+                                           Foreground="{DynamicResource LabelBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,12,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="HealthCheckCard"
+                                Background="{DynamicResource CardSurfaceBrush}"
+                                BorderBrush="{DynamicResource BorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="14,12"
+                                Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock Text="HEALTH CHECK" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
+                                <TextBlock Text="Check that the model download links are still available. Engine downloads are fetched live from GitHub, so they stay current."
+                                           FontSize="11.5"
+                                           Foreground="{DynamicResource LabelBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,0,0,12" />
+                                <Button x:Name="HealthCheckButton"
+                                        Content="Health check"
+                                        Style="{StaticResource AccentButton}"
+                                        HorizontalAlignment="Left"
+                                        Padding="16,7"
+                                        FontWeight="SemiBold"
+                                        MinWidth="130"
+                                        Click="HealthCheck_Click"
+                                        ToolTip="Check that the model download links are still available." />
+                                <TextBlock x:Name="HealthCheckStatusText"
+                                           FontSize="11.5"
+                                           Foreground="{DynamicResource LabelBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,12,0,0" />
                             </StackPanel>
                         </Border>
 

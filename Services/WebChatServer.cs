@@ -549,9 +549,7 @@ public sealed class WebChatServer : IDisposable
 
     /// <summary>
     /// Context tokens the engine will actually honor for a browser request: the desktop
-    /// manager's value when a provider is wired (it knows whether the running Ollama
-    /// server was adopted), else the conservative fallback that clamps every Ollama to
-    /// 4096 so a prompt can never overrun an adopted server's own default.
+    /// manager's value when a provider is wired, else the configured fallback.
     /// </summary>
     internal int ContextTokensForRequest(AppSettings settings)
     {
@@ -640,7 +638,7 @@ public sealed class WebChatServer : IDisposable
             var keepFrom = turns.Count;
             for (var i = turns.Count - 1; i >= 0; i--)
             {
-                var cost = ChatClient.EstimateTurnTokens(turns[i].Text.Length, turns[i].Images.Count);
+                var cost = ChatClient.EstimateTurnTokens(turns[i].Text.Length, turns[i].Images);
                 if (historyTokens + cost > historyBudget && i < turns.Count - 1) break;
                 historyTokens += cost;
                 keepFrom = i;

@@ -22,6 +22,7 @@ public partial class QuickChatWindow : Window
     public QuickChatWindow()
     {
         InitializeComponent();
+        WindowSettings.ApplyAlwaysOnTop(this);
         SourceInitialized += (_, _) => WindowTheme.ApplyTitleBar(this);
         Deactivated += (_, _) => HideOnFocusLoss();
     }

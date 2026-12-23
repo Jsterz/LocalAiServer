@@ -683,11 +683,32 @@ public static partial class PcTools
         _taskTabRuntimeId is { Length: > 0 } id ? string.Join(".", id) : null;
 
     /// <summary>Associates a newly captured screenshot/action view with region, crop, window, epoch and selected tab.</summary>
-    internal static BrowserViewRecord RegisterScreenshotView(string? region, ScreenshotCrop? crop, System.Drawing.Rectangle bounds)
+    internal static BrowserViewRecord RegisterScreenshotView(string? region, ScreenshotCrop? crop, System.Drawing.Rectangle bounds, string? parentViewId = null)
     {
         var hwnd = _taskTabOwned && _taskBrowserHandle != IntPtr.Zero ? _taskBrowserHandle : IntPtr.Zero;
         return Views.Register(region, crop, bounds, hwnd, _taskTabEpoch,
-            hwnd != IntPtr.Zero ? CurrentTaskTabIdentityForViews() : null);
+            hwnd != IntPtr.Zero ? CurrentTaskTabIdentityForViews() : null, parentViewId);
+    }
+
+    /// <summary>
+    /// Resolves a parent view_id for a chained zoom, rejecting stale/unknown/epoch/tab
+    /// mismatches and geometry changes since the parent was captured.
+    /// </summary>
+    internal static bool TryResolveZoomParent(string? parentViewId, string? explicitRegion, out BrowserViewRecord parent, out string error)
+    {
+        var currentHandle = _taskTabOwned ? _taskBrowserHandle : IntPtr.Zero;
+        if (!Views.TryResolveForZoom(parentViewId, explicitRegion, _taskTabEpoch, currentHandle,
+                CurrentTaskTabIdentityForViews(), out parent, out error))
+        {
+            return false;
+        }
+        var currentBounds = GetViewBounds(parent.Region, parent.Crop);
+        if (!BrowserViewGeometry.BoundsMatch(parent.Bounds, currentBounds))
+        {
+            error = BrowserViewGeometry.GeometryChangedError(parent.ViewId);
+            return false;
+        }
+        return true;
     }
 
     /// <summary>Resolves a click/scroll normalized point through the current view identity (rejecting stale/ambiguous views).</summary>
@@ -1120,8 +1141,7 @@ public static partial class PcTools
             var entries = BrowserHistoryReader.ReadAll();
             if (entries.Count == 0)
             {
-                return "No browser history could be read (no readable Firefox places.sqlite or Chrome/Edge/Brave/Vivaldi History database found). " +
-                       "For a playlist or media request, default to YouTube: open its Library/Playlists page in the task tab and look for the playlist.";
+                return "No browser history could be read (no readable Firefox places.sqlite or Chrome/Edge/Brave/Vivaldi History database found).";
             }
 
             var q = (query ?? "").Trim();
@@ -1132,9 +1152,7 @@ public static partial class PcTools
                 if (mediaOnly)
                 {
                     return "No video/music streaming site was found in browser history" +
-                           (q.Length > 0 ? $" matching \"{q}\"" : "") +
-                           ". Default to YouTube (the most popular video/playlist site): open https://www.youtube.com/feed/library in the task tab, " +
-                           "find the playlist there, start playback, and verify from a fresh screenshot.";
+                           (q.Length > 0 ? $" matching \"{q}\"" : "") + ".";
                 }
                 return $"No browser history entries match \"{q}\". Try a shorter query or call list_history with no query.";
             }
@@ -1712,9 +1730,10 @@ public static partial class PcTools
         // exit early on an unchanged screen: only the 6s budget (and the settle itself) end it.
         // The reuse path passes a frame captured BEFORE the navigation as the baseline, so a
         // page load is seen as a change instead of being measured against the already-drawn page.
+        var settleWatch = System.Diagnostics.Stopwatch.StartNew();
         var firstPoll = await WaitForPageSettleAsync(
             located.Region, TimeSpan.FromSeconds(6), cancellationToken, unchangedExitAfter: null,
-            baseline: baseline, targetHandle: located.Handle, maxExtension: TimeSpan.FromSeconds(9));
+            baseline: baseline, targetHandle: located.Handle, maxExtension: SettleMaxExtension);
         var settleElapsed = firstPoll.Elapsed;
         var settled = firstPoll.SettledEarly;
         bool? sawChange = firstPoll.SawChange;
@@ -1727,7 +1746,7 @@ public static partial class PcTools
             // two tabs loading). Elapsed accumulates so the report stays factual.
             var extraPoll = await WaitForPageSettleAsync(
                 located.Region, TimeSpan.FromSeconds(3), cancellationToken, unchangedExitAfter: null,
-                baseline: baseline, targetHandle: located.Handle, maxExtension: TimeSpan.FromSeconds(4));
+                baseline: baseline, targetHandle: located.Handle, maxExtension: SettleMaxExtension);
             settleElapsed += extraPoll.Elapsed;
             settled = extraPoll.SettledEarly;
             settleLoadState = extraPoll.LoadState;
@@ -1737,6 +1756,8 @@ public static partial class PcTools
             else if (sawChange is null) sawChange = extraPoll.SawChange;
         }
         settled = settled && settleLoadState != BrowserPageInfo.BrowserLoadState.Loading;
+        settleWatch.Stop();
+        var settleMs = settleWatch.ElapsedMilliseconds;
         // A closed window must not read as a navigation: the handle can be reused and the
         // foreground title / screen then belong to another app. Report it as unverified
         // with no title/navigation evidence instead of guessing.
@@ -1866,8 +1887,7 @@ public static partial class PcTools
                 $"The address bar shows the actual final URL \"{shownAddress}\", reached by redirect from the requested {requestedUri} " +
                 $"(a redirect, NOT an exact requested-URL match), and {settleClause}.",
             BrowserAddressClass.WrongPage =>
-                $"WARNING: the address bar shows \"{shownAddress}\", which does NOT match the requested {requestedUri} - {settleClause}. " +
-                "The page may not have loaded: do not treat this site as open - retry open_url once or check the screenshot.",
+                $"WARNING: the address bar shows \"{shownAddress}\", which does NOT match the requested {requestedUri} - {settleClause}.",
             _ => $"The window title is \"{shownTitle}\" and {settleClause} " +
                  "(the address bar could not be read, so the loaded URL is unknown - confirm from the screenshot; " +
                  "do not treat this site as verified)."
@@ -1876,6 +1896,7 @@ public static partial class PcTools
         string? image = null;
         string? viewId = null;
         string shotNote;
+        var mediaWatch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
             var shot = await TakeScreenshotAsync(located.Region);
@@ -1887,6 +1908,8 @@ public static partial class PcTools
         {
             shotNote = $"Taking a screenshot of that monitor failed ({ex.Message}).";
         }
+        mediaWatch.Stop();
+        VisionLog?.Invoke($"[app] open_url settle settle_ms={settleMs}, media_ms={mediaWatch.ElapsedMilliseconds}");
 
         // Preamble: a reused tab reports the in-place navigation only when the address bar
         // confirmed it (exact or observed redirect); a wrong/unknown address says the
@@ -1901,7 +1924,8 @@ public static partial class PcTools
             : rememberAsTaskTab && !adoptedTaskTab
                 ? $"Opened {requestedUri} in the running {located.ProcessName} window \"{located.Title}\" on {located.Monitor}, " +
                   "but could not verify this as the task's own tab (the window's address did not change or could not be read). " +
-                  "Do not click or type there - call open_url again or key_press 'ctrl+t' to create a dedicated task tab."
+                  "Do not click or type there. Create a dedicated task tab with key_press 'ctrl+t' in that browser window " +
+                  "(or confirm the address bar now shows the requested URL); do not blindly repeat open_url, which opens another tab."
                 : isNew
                     ? $"Opened the task's tab in new window \"{located.Title}\" ({located.ProcessName}) on {located.Monitor}."
                     : $"Opened the task's tab in the running \"{located.Title}\" ({located.ProcessName}) window on {located.Monitor} (the user's existing tab was not used).";
@@ -2151,8 +2175,7 @@ public static partial class PcTools
         }
 
         const string prefix =
-            "Task page history (oldest first; #numbers are the order you tried pages; never retry a listed candidate - " +
-            "use browser_back to return to the list and pick the next untried candidate): ";
+            "Task page history (oldest first; #numbers are the order you tried pages; do not retry listed pages): ";
         var parts = attempts.Select(Format).ToArray();
         var full = prefix + string.Join(" | ", parts);
         if (full.Length <= MaxTaskPageHistoryChars) return full;
@@ -2289,11 +2312,11 @@ public static partial class PcTools
             if (!TaskSiteSearches.TryGetValue(host, out var queries) || queries.Count == 0) return null;
             if (queries.Any(existing => string.Equals(existing, q, StringComparison.OrdinalIgnoreCase)))
             {
-                return $"Refused: already searched \"{q}\" on {host} in this task. Do not run the same search again - work the results/items you already have (read labels, use mouse_move to hover for info, click an item then browser_back to the list and try the next untried item). When no more matching items remain on {host}, mark it failed/blocked and move to the NEXT bookmarked site.";
+                return $"Refused: already searched \"{q}\" on {host} in this task. Do not run the same search again.";
             }
             if (queries.Count >= MaxTaskSearchesPerSite)
             {
-                return $"Refused: already ran {queries.Count} searches on {host} in this task. Stop searching this site - use the items already on screen, or mark it failed/blocked and move to the NEXT bookmarked site.";
+                return $"Refused: already ran {queries.Count} searches on {host} in this task. Stop searching this site.";
             }
         }
         return null;
@@ -2368,7 +2391,7 @@ public static partial class PcTools
         if (!HasLiveTaskTab() && !IsVisitedHost(uri)) return null;
         if (!LooksLikeSearchOrFilterRoute(uri)) return null;
         var host = NormalizeVisitedHost(uri.Host);
-        return $"Refused: do not open or invent a search/filter URL \"{uri.AbsoluteUri}\" on {host}. Searches must use the site's visible search box (type_text target=\"page_field\") like a normal user - never the address bar, and never guessed /search?keyword=... or /filter?keyword=... routes. Use the results/items already on screen: mouse_move to hover for info, click an item, then browser_back to the list for the next untried item; when none remain on this site, move to the NEXT bookmarked site with open_url.";
+        return $"Refused: do not open or invent a search/filter URL \"{uri.AbsoluteUri}\" on {host}. Searches must use the site's visible search box (type_text target=\"page_field\") - never the address bar, and never guessed /search?keyword=... or /filter?keyword=... routes.";
     }
 
     internal static bool LooksLikeSearchOrFilterRoute(Uri uri)
@@ -2413,7 +2436,7 @@ public static partial class PcTools
             var host = CurrentTaskSiteHost();
             return "Refused: never use the browser address bar for searches or navigation during a browser task" +
                    (host.Length > 0 ? $" on {host}" : "") +
-                   ". Use the site's VISIBLE search box with type_text target=\"page_field\" (click it first and use that screenshot's view_id), or open_url with a known URL; never invent search/filter URLs or type queries into the address bar.";
+                   ". Use the site's visible search box with type_text target=\"page_field\" or open_url with a known URL; never invent search/filter URLs or type queries into the address bar.";
         }
 
         if (target == BrowserTypingTarget.Any)
@@ -2906,7 +2929,7 @@ public static partial class PcTools
         if (!NewTabWasCreated(addressBefore, titleBefore, addressAfter, titleAfter))
         {
             return "\nWARNING: could not confirm that a new tab opened, and the page that was already open was not changed. " +
-                   "Do not click or type in it - call open_url for the site (it opens a dedicated tab) or key_press 'ctrl+t' again.";
+                   "Do not act in the existing tab; use open_url or key_press 'ctrl+t' again.";
         }
 
         RememberTaskTab(current, taskUri: null, taskEpoch);
