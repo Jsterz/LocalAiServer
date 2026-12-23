@@ -94,6 +94,14 @@ public sealed class ChatClient : IDisposable
     // limit (and the duplicate-call guard) still bound runaway loops.
     private const int MaxToolRounds = 30;
 
+    /// <summary>
+    /// Marks the boundary between successive tool rounds in streamed display text.
+    /// Renderers split on it so each new agent update alternates shade as one block,
+    /// while blank-line paragraphs inside the same result stay grouped. It is never
+    /// sent to the model (browser history strips it; desktop exports clean it).
+    /// </summary>
+    public const string RoundSeparator = "\u001E";
+
     // Cap on one tool result fed back into the conversation, so a huge listing/file/web
     // page cannot blow up the prompt (and the engine's memory) in a single round. When a
     // round has several calls the cap is split between them, so one round can never inject
@@ -427,7 +435,7 @@ public sealed class ChatClient : IDisposable
                     properties = new
                     {
                         seconds = new { type = "number", description = "Maximum seconds to wait (0-60); returns early once the screen settles" },
-                        monitor = new { type = "string", description = "Which physical monitor to watch/screenshot: 'primary', '1', '2', … or 'virtual' for all monitors (default: the monitor of your last screenshot, else primary)" }
+                        monitor = new { type = "string", description = "Which physical monitor to watch/screenshot: 'primary', '1', '2', … or 'virtual' for all monitors (default: the monitor of your last screenshot, else primary). Use the live Display layout from the PC environment: the numbers are app monitor numbers (Screen order), not Windows Settings display numbers; relative positions/orientations and both numbers are listed there." }
                     },
                     required = new[] { "seconds" }
                 }
@@ -439,14 +447,14 @@ public sealed class ChatClient : IDisposable
             function = new
             {
                 name = "screenshot",
-                description = "Take a screenshot and look at it (the image is returned to you to see). Every screenshot and action result returns a view_id bound to its region, crop, physical bounds, target window, task epoch and selected-tab identity. Call this before clicking anything and after actions that change the screen, to verify the result. Coordinates for click_at/scroll_at are normalized 0-1000 across the returned image and MUST be passed with that image's view_id: a newer screenshot/action image makes older view_ids stale and they are rejected (an older crop/view is never silently reused). Use monitor to target one physical display ('primary', '1', '2', ... for the 2nd monitor, etc., see display_info for the layout) or region 'virtual' for all monitors at once. The default is the PRIMARY monitor only: if the app/window you need is not visible there, it is most likely on another monitor (or behind this app), NOT failed to open - check list_windows (each window is labelled with its monitor) and display_info, activate the window, and screenshot its monitor. To read a small control (a dropdown label, a bookmark name), pass crop_x/crop_y/crop_width/crop_height (normalized 0-1000 over the chosen monitor) to get a zoomed view; the zoom/crop belongs to that returned view_id, so pass the view_id with click_at/scroll_at and omit crop_* (conflicting crop_* values are rejected). For a chained zoom (a tighter crop of the current image), pass view_id (the parent screenshot's view_id) together with crop_x/crop_y/crop_width/crop_height normalized 0-1000 over that parent view; the result carries a fresh view_id and parent_view_id, and stale/unknown parent view_ids are rejected. The overview is downscaled to a token-light cap while crops are taken from the native bitmap and upscaled within the cap.",
+                description = "Take a screenshot and look at it (the image is returned to you to see). Every screenshot and action result returns a view_id bound to its region, crop, physical bounds, target window, task epoch and selected-tab identity. Call this before clicking anything and after actions that change the screen, to verify the result. Coordinates for click_at/scroll_at are normalized 0-1000 across the returned image and MUST be passed with that image's view_id: a newer screenshot/action image makes older view_ids stale and they are rejected (an older crop/view is never silently reused). Before choosing a monitor, read the live Display layout in the PC environment (it lists every monitor's app number, relative position, orientation, resolution, and Windows display number; do not assume a 3-monitor or portrait layout). Use monitor to target one physical display ('primary', '1', '2', ... for the 2nd monitor, etc., see display_info for the layout) or region 'virtual' for all monitors at once. The default is the PRIMARY monitor only: if the app/window you need is not visible there, it is most likely on another monitor (or behind this app), NOT failed to open - use open_url/open_application's reported monitor, or check list_windows (each window is labelled with its monitor) and display_info, activate the window, and screenshot its monitor. To read a small control (a dropdown label, a bookmark name), pass crop_x/crop_y/crop_width/crop_height (normalized 0-1000 over the chosen monitor) to get a zoomed view; the zoom/crop belongs to that returned view_id, so pass the view_id with click_at/scroll_at and omit crop_* (conflicting crop_* values are rejected). For a chained zoom (a tighter crop of the current image), pass view_id (the parent screenshot's view_id) together with crop_x/crop_y/crop_width/crop_height normalized 0-1000 over that parent view; the result carries a fresh view_id and parent_view_id, and stale/unknown parent view_ids are rejected. The overview is downscaled to a token-light cap while crops are taken from the native bitmap and upscaled within the cap.",
                 parameters = new
                 {
                     type = "object",
                     properties = new
                     {
                         region = new { type = "string", description = "Legacy screen choice: 'primary' (default) or 'virtual' (all monitors). Ignored when monitor is given." },
-                        monitor = new { type = "string", description = "Which physical monitor: 'primary', '1', '2', … (1 = first/primary monitor). Takes precedence over region." },
+                        monitor = new { type = "string", description = "Which physical monitor: 'primary', '1', '2', … (1 = first/primary monitor; app monitor numbers, not Windows display numbers - see the live Display layout). Takes precedence over region." },
                         view_id = new { type = "string", description = "Optional parent view_id for chained zoom: with crop_*, the crop is normalized 0-1000 over that parent view's bounds instead of the full monitor. Stale/unknown view_ids are rejected. Omit for a normal screenshot." },
                         crop_x = new { type = "number", description = "Optional zoom crop: left edge, normalized 0-1000 over the chosen monitor (omit all crop_* for a full-monitor screenshot)" },
                         crop_y = new { type = "number", description = "Optional zoom crop: top edge, normalized 0-1000 over the chosen monitor" },
@@ -523,7 +531,7 @@ public sealed class ChatClient : IDisposable
                         text = new { type = "string", description = "Text to type" },
                         submit = new { type = "boolean", description = "True to press Enter right after typing, to submit a search box / address bar in the same round" },
                         target = new { type = "string", description = "Typing intent: 'page_field' for a site's visible page search field (requires readable PageField focus immediately before typing and before Enter; AddressBar/Page/Unknown/empty/truncated refuses), 'address_bar' for a deliberate browser web search/URL after Ctrl+L (requires AddressBar focus), 'any' (default, backward compatible) for other apps/fields." },
-                        region = new { type = "string", description = "Monitor to screenshot after typing: 'primary', '1', '2', … (default: your last screenshot's monitor)" }
+                        region = new { type = "string", description = "Monitor to screenshot after typing: 'primary', '1', '2', … (default: your last screenshot's monitor). Use the exact monitor reported when the window opened; numbers follow the live Display layout, not Windows display numbers." }
                     },
                     required = new[] { "text" }
                 }
@@ -695,7 +703,7 @@ public sealed class ChatClient : IDisposable
                     properties = new
                     {
                         window = new { type = "string", description = "Window title (or list number) to move" },
-                        monitor = new { type = "string", description = "Target monitor: 'primary', '1', '2', …" }
+                        monitor = new { type = "string", description = "Target monitor: 'primary', '1', '2', … (app monitor numbers from the live Display layout; these are not Windows Settings display numbers)" }
                     },
                     required = new[] { "window", "monitor" }
                 }
@@ -1252,10 +1260,10 @@ public sealed class ChatClient : IDisposable
             turns, settings, toolHint: false,
             additionalHint: "You have tools available and must call them to act. " +
                 (hasResources ? KnowledgeAnswerPolicy : NoResourcesAnswerPolicy) +
-                " Only claim an action succeeded when a tool result confirms it.",
+                " Only claim an action succeeded when a tool result confirms it. Use the live display layout below before vision/input tasks.",
             resourceContext: resourceContext,
             hasResources: hasResources,
-            environmentContext: null,
+            environmentContext: environmentContext,
             trainingContext: trainingContext);
 
         var resolvedContextTokens = ResolveContextTokens(settings, contextTokens);
@@ -1299,7 +1307,8 @@ public sealed class ChatClient : IDisposable
         [EnumeratorCancellation] CancellationToken cancellationToken,
         string? resourceContext = null,
         Func<ToolCall, CancellationToken, Task<ToolResult>>? readOnlyToolExecutor = null,
-        int? contextTokens = null)
+        int? contextTokens = null,
+        string? environmentContext = null)
     {
         var hasResources = _resources.Documents.Count > 0;
         var resourcesHint = hasResources
@@ -1316,7 +1325,8 @@ public sealed class ChatClient : IDisposable
               "Use web_search whenever the question needs current or uncertain facts, then web_fetch a result URL if needed. " +
               (hasResources ? KnowledgeAnswerPolicy + " " : NoResourcesAnswerPolicy + " ") +
               resourcesHint + pcHint;
-        var messages = BuildMessages(turns, settings, toolHint: false, additionalHint: hint, resourceContext: resourceContext);
+        var messages = BuildMessages(turns, settings, toolHint: false, additionalHint: hint,
+            resourceContext: resourceContext, environmentContext: environmentContext);
 
         var browserTools = BuildBrowserToolDefinitions(settings, hasResources);
 
@@ -1658,13 +1668,15 @@ public sealed class ChatClient : IDisposable
 
                     if (!moved) break;
 
-                    // Start each tool round's narration on a new paragraph, so the live
-                    // updates do not run together into one unreadable block.
+                    // Start each tool round's narration on a new display block, so the live
+                    // updates do not run together into one unreadable block. The model-visible
+                    // round text still gets a blank line; renderers receive the round marker
+                    // so they can alternate shade per update rather than per paragraph.
                     if (!yieldedThisRound && hasStreamedRoundText)
                     {
                         replyChars += 2;
                         roundText.Append("\n\n");
-                        yield return "\n\n";
+                        yield return RoundSeparator;
                     }
 
                     if (collector.PromptTokens is not null) lastPromptTokens = collector.PromptTokens;
@@ -2935,7 +2947,7 @@ public sealed class ChatClient : IDisposable
                            : "") +
                        "For multi-step tasks, call set_plan with the ordered steps BEFORE the first action, execute ONE step at a time, call update_plan after verifying each step, and only claim success after verification. If a step is blocked (login wall, CAPTCHA, ambiguous choice), stop and ask. Only make changes the user explicitly asked for: no unrequested fullscreen, volume/mute, window resize/move/minimize, theme or layout changes. " +
                        "WAIT / CHECK LOOP: after ANY action (open_url, click_at, type_text, key_press, mouse_move, scroll_at, open_application, run_command) or pending state, either call wait (about once per second; it extends by another second while the browser still reports loading; repeated waits are allowed; the task's global inactivity timeout is what stops the request; a timeout is NEVER a reason to act or rush) or CHECK THE TASK RESULT and read it; if a step failed or is unverified, try a DIFFERENT approach. DO NOTHING applies to EVERY action/pending state. " +
-                       "Computer use: screenshot to look, then ONE action (mouse_move/click_at/type_text/key_press/scroll_at). Every mouse_move/click_at/scroll_at MUST pass the view_id returned with the exact screenshot/action image; a newer screenshot/action image makes older view_ids stale and they are rejected, and region alone is not sufficient; coordinates are normalized 0-1000 across the view identified by view_id. changed=false is only a hint and not proof of failure, and title stability is not proof of no navigation. If the task tab STILL reports loading, do not click or press yet - call wait and verify from the fresh screenshot. If the user declines, or a login/CAPTCHA/blocker appears, or you are unsure where to click, stop and ask. " +
+                       "Computer use: read the live Display layout in the PC environment before any vision task - it gives every monitor's app number ('primary'/'1'/'2'...), relative position, orientation, resolution and Windows display number; layouts vary (a home PC may have two landscape monitors, this PC three with a portrait middle), so never assume. open_url/open_application report the exact monitor where the window opened and attach that monitor's screenshot; use that monitor for following screenshots/waits/typing instead of guessing primary. Then screenshot to look, then ONE action (mouse_move/click_at/type_text/key_press/scroll_at). Every mouse_move/click_at/scroll_at MUST pass the view_id returned with the exact screenshot/action image; a newer screenshot/action image makes older view_ids stale and they are rejected, and region alone is not sufficient; coordinates are normalized 0-1000 across the view identified by view_id. changed=false is only a hint and not proof of failure, and title stability is not proof of no navigation. If the task tab STILL reports loading, do not click or press yet - call wait and verify from the fresh screenshot. If the user declines, or a login/CAPTCHA/blocker appears, or you are unsure where to click, stop and ask. " +
                        "Browser tabs and safety: every browser task works in its own tab - never use or navigate a tab the user already had open; the first open_url creates the task tab, later calls reuse it; browser_back and browser_forward navigate within it; use open_url rather than run_command. Closing the assistant's tab: key_press 'ctrl+w' closes ONLY that exact assistant-opened tab, never the user's other tabs or windows; never close browser tabs or windows with run_command PowerShell/UIA scripts (Stop-Process, taskkill, CloseMainWindow, SendKeys, ctrl+w and similar are refused). A click/type/key/scroll outside the task tab, on browser chrome, or on the Local AI Server chat window is refused. Never use the browser address bar for searches or navigation: no key_press 'ctrl+l', no type_text with target=\"address_bar\", and no guessed search/filter URLs. Site searches use type_text target=\"page_field\" with verified readback; never use the browser's bookmarks sidebar, toolbar or manager and never click bookmarks in browser chrome. " +
                        (hasResources
                            ? " For questions about products, devices, manuals or any topic the reference material may cover, ALWAYS check the Resources folder first with search_resources (and read_resource for the full file) before web search or general knowledge, and base your answer on what you find there. " +

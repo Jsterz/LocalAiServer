@@ -455,6 +455,150 @@ internal static class BrowserPageInfo
     }
 
     /// <summary>
+    /// Scores how likely a visible editable control is the page's search/query field.
+    /// Search/query names/ids score highest, followed by controls near the top of the
+    /// window with a usable width. Returns -1 for unusable rectangles.
+    /// </summary>
+    internal static int ScoreSearchFieldCandidate(
+        string? name, string? automationId, string? helpText,
+        int windowTop, int windowHeight, System.Windows.Rect bounds)
+    {
+        if (bounds.IsEmpty || bounds.Width < 40 || bounds.Height < 16) return -1;
+        var label = ((name ?? "") + " " + (automationId ?? "") + " " + (helpText ?? "")).ToLowerInvariant();
+        var score = 0;
+        if (label.Contains("search", StringComparison.Ordinal) ||
+            label.Contains("query", StringComparison.Ordinal) ||
+            label.Contains("keyword", StringComparison.Ordinal) ||
+            label.Contains("filter", StringComparison.Ordinal) ||
+            label.Contains("find", StringComparison.Ordinal))
+        {
+            score += 100;
+        }
+        var relativeTop = bounds.Top - windowTop;
+        if (relativeTop < Math.Min(windowHeight * 0.35, 360)) score += 35;
+        if (relativeTop < Math.Min(windowHeight * 0.20, 220)) score += 10;
+        if (bounds.Width >= 120) score += 15;
+        return score;
+    }
+
+    /// <summary>
+    /// Best-effort focus of the page's visible search field via UI Automation when the
+    /// model asked to type into a site field but no readable page field is focused yet
+    /// (e.g. a click slightly missed on tighter browser chrome). Only edits inside a
+    /// page Document are considered; browser address-bar/toolbar controls are excluded,
+    /// and focus is reported successful only when the focused element re-reads as a
+    /// readable PageField. Never throws; bounded by timeout.
+    /// </summary>
+    internal static async Task<bool> TryFocusLikelyPageFieldAsync(
+        IntPtr hwnd, CancellationToken cancellationToken = default)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        try
+        {
+            return await Task.Run(() => FocusLikelyPageField(hwnd, cancellationToken))
+                .WaitAsync(TimeSpan.FromSeconds(3), cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool FocusLikelyPageField(IntPtr hwnd, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (cancellationToken.IsCancellationRequested) return false;
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root is null) return false;
+
+            var windowRect = root.Current.BoundingRectangle;
+            if (windowRect.IsEmpty || windowRect.Width <= 0 || windowRect.Height <= 0) return false;
+
+            var condition = new OrCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox));
+            AutomationElementCollection elements;
+            try { elements = root.FindAll(TreeScope.Descendants, condition); }
+            catch { return false; }
+
+            AutomationElement? best = null;
+            var bestScore = -1;
+            var bestTop = double.MaxValue;
+            var scanned = 0;
+            foreach (AutomationElement element in elements)
+            {
+                if (cancellationToken.IsCancellationRequested) return false;
+                if (++scanned > 300) break;
+                try
+                {
+                    if (element.Current.IsOffscreen) continue;
+                    if (element.Current.IsPassword) continue;
+                    var controlType = element.Current.ControlType;
+                    if (controlType != ControlType.Edit && controlType != ControlType.ComboBox) continue;
+                    var rect = element.Current.BoundingRectangle;
+                    if (!HasPageDocumentAncestor(element, cancellationToken)) continue;
+                    if (!element.TryGetCurrentPattern(ValuePattern.Pattern, out var raw) || raw is not ValuePattern valuePattern) continue;
+                    if (valuePattern.Current.IsReadOnly) continue;
+
+                    var score = ScoreSearchFieldCandidate(
+                        element.Current.Name, element.Current.AutomationId, element.Current.HelpText,
+                        (int)Math.Round(windowRect.Top), (int)Math.Round(windowRect.Height), rect);
+                    if (score < 45) continue;
+                    if (score > bestScore || (score == bestScore && rect.Top < bestTop))
+                    {
+                        best = element;
+                        bestScore = score;
+                        bestTop = rect.Top;
+                    }
+                }
+                catch
+                {
+                    // Skip stale/unreadable elements and keep looking.
+                }
+            }
+
+            if (best is null) return false;
+            cancellationToken.ThrowIfCancellationRequested();
+            try { best.SetFocus(); }
+            catch { return false; }
+            Thread.Sleep(80);
+            cancellationToken.ThrowIfCancellationRequested();
+            var focused = ReadFocus(hwnd, cancellationToken);
+            return focused is { Kind: BrowserFocusKind.PageField } && focused.Value.Value is not null;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool HasPageDocumentAncestor(AutomationElement element, CancellationToken cancellationToken)
+    {
+        AutomationElement? current = element;
+        for (var depth = 0; current is not null && depth < 30; depth++)
+        {
+            if (cancellationToken.IsCancellationRequested) return false;
+            try
+            {
+                if (current.Current.ControlType == ControlType.Document) return true;
+            }
+            catch { return false; }
+            try { current = TreeWalker.ControlViewWalker.GetParent(current); }
+            catch { return false; }
+        }
+        return false;
+    }
+
+    /// <summary>
     /// Prefers UI Automation ValuePattern.SetValue on the currently focused field, followed
     /// by exact readback. Returns CanSet=false when no editable ValuePattern is available
     /// (the caller then uses the bounded keyboard fallback); ReadOnly=true refuses input.

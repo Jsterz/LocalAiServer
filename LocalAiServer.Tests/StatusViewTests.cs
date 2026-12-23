@@ -118,6 +118,19 @@ public sealed class StatusViewTests
         Assert.Equal("1", (string?)chart.Attribute("Grid.Column"));
     }
 
+    [Fact]
+    public void NetworkChatCard_UsesBriefReadOnlyNote_AndHasNoClientStatusLine()
+    {
+        Assert.Equal(
+            "Network chat has READ-ONLY access to these folders (Engines, Models, Resources, Training) on this PC.",
+            StatusView.NetworkChatAccessNote);
+
+        var doc = XDocument.Load(Path.Combine(FindRepoRoot(), "StatusView.xaml"));
+        XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
+        Assert.DoesNotContain(doc.Descendants(),
+            e => (string?)e.Attribute(xaml + "Name") is "WebStatusDot" or "WebStatusLineText");
+    }
+
     private static string FindRepoRoot()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);

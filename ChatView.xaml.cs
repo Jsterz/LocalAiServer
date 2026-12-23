@@ -533,14 +533,15 @@ public partial class ChatView : UserControl
 
         var richTextBox = FindMessageTextBox(GetMenuPlacementTarget(sender));
         var selected = richTextBox?.Selection.Text;
-        CopyTextToClipboard(string.IsNullOrWhiteSpace(selected) ? message.Text : selected);
+        var fullText = MessageTextConverter.ToPlainText(message.Text);
+        CopyTextToClipboard(string.IsNullOrWhiteSpace(selected) ? fullText : selected);
     }
 
     private void CopyMessageText_Click(object sender, RoutedEventArgs e)
     {
         if (GetMenuPlacementTarget(sender)?.DataContext is ChatMessage message)
         {
-            CopyTextToClipboard(message.Text);
+            CopyTextToClipboard(MessageTextConverter.ToPlainText(message.Text));
         }
     }
 

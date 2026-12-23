@@ -58,43 +58,46 @@ public static class EnvironmentProbe
 
         rows.Add(("Local time", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)));
 
-        // Displays.
+        // Displays: always describe the live layout (count, relative positions, orientation,
+        // and the mapping between app monitor numbers and Windows display numbers) so the
+        // agent can identify the right screen before any vision/input task. Works for any
+        // monitor count/arrangement (including a two-monitor landscape setup).
         try
         {
-            var screens = Screen.AllScreens;
+            var layout = DisplayLayout.DescribeAll();
             var virtualBounds = SystemInformation.VirtualScreen;
             if (display)
             {
-                var segments = new List<string>();
-                for (var i = 0; i < screens.Length; i++)
-                {
-                    var s = screens[i];
-                    var b = s.Bounds;
-                    var name = s.Primary ? "Primary" : i == 1 ? "Secondary" : $"Monitor {i + 1}";
-                    segments.Add($"{name}: {b.Width}x{b.Height} @({b.X},{b.Y})");
-                }
-                if (screens.Length > 1)
-                {
-                    segments.Add($"Virtual: {virtualBounds.Width}x{virtualBounds.Height}");
-                }
-                var count = $"{screens.Length} {(screens.Length == 1 ? "Monitor" : "Monitors")}";
-                rows.Add(("Displays", segments.Count > 0 ? $"{count}\n{string.Join(" | ", segments)}" : count));
+                rows.Add(("Displays", DisplayLayout.FormatStatusResolutions(layout)));
             }
             else
             {
-                rows.Add(("Displays", $"{screens.Length} monitor(s)"));
-                for (var i = 0; i < screens.Length; i++)
+                rows.Add(("Displays", $"{layout.Count} monitor(s)"));
+                if (layout.Count > 0)
                 {
-                    var s = screens[i];
-                    var b = s.Bounds;
-                    var wa = s.WorkingArea;
-                    var primary = s.Primary ? ", primary" : "";
-                    rows.Add(($"Monitor {i + 1}",
-                        $"{b.Width}x{b.Height} at ({b.X},{b.Y}){primary}, working area {wa.Width}x{wa.Height} at ({wa.X},{wa.Y})"));
-                }
-                if (screens.Length > 1)
-                {
-                    rows.Add(("Virtual screen", $"{virtualBounds.Width}x{virtualBounds.Height} at {virtualBounds.X}, {virtualBounds.Y}"));
+                    rows.Add(("Display layout", DisplayLayout.FormatChain(layout)));
+                    foreach (var d in layout)
+                    {
+                        var b = d.Bounds;
+                        var wa = d.WorkingArea;
+                        rows.Add(($"Monitor {d.MonitorNumber}",
+                            $"{b.Width}x{b.Height} {d.Orientation}" +
+                            (d.IsPrimary ? ", PRIMARY" : "") +
+                            (d.WindowsDisplayNumber is { } displayNumber ? $", Windows display {displayNumber}" : "") +
+                            $", {d.Position}; top-left ({b.X},{b.Y}); working area {wa.Width}x{wa.Height} at ({wa.X},{wa.Y})"));
+                    }
+                    if (layout.Count > 1)
+                    {
+                        rows.Add(("Virtual screen", $"{virtualBounds.Width}x{virtualBounds.Height} at {virtualBounds.X}, {virtualBounds.Y}"));
+                    }
+                    var primary = layout.FirstOrDefault(d => d.IsPrimary) ?? layout[0];
+                    rows.Add(("Vision layout rule",
+                        $"The monitor values for screenshot/wait/type_text are \"primary\" (monitor {primary.MonitorNumber}) " +
+                        "or the app monitor numbers listed above (\"1\", \"2\", ...); they are NOT Windows display numbers " +
+                        "(shown separately when available). Before any screenshot/click/type/wait task, use this live layout " +
+                        "to choose the correct screen; do not assume the target is on primary or that a portrait/third monitor exists. " +
+                        "open_url/open_application results name the exact monitor where the window opened and attach that monitor's " +
+                        "screenshot; keep using that monitor unless a fresh window/list result says otherwise."));
                 }
             }
         }

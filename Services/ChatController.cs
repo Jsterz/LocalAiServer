@@ -826,7 +826,7 @@ public sealed class ChatController : INotifyPropertyChanged
     /// <summary>Reads a finished reply aloud (desktop TTS); failures are logged, never shown as chat errors.</summary>
     private void SpeakAssistantText(string text)
     {
-        var spoken = text.Trim();
+        var spoken = MessageTextConverter.ToPlainText(text).Trim();
         if (spoken.Length == 0) return;
         if (spoken.Length > 4000) spoken = spoken[..4000];
         CancelSpeech();
@@ -1033,7 +1033,7 @@ public sealed class ChatController : INotifyPropertyChanged
                 sb.AppendLine($"[image ×{message.Images.Count}]");
             }
 
-            sb.AppendLine(message.Text);
+            sb.AppendLine(MessageTextConverter.ToPlainText(message.Text));
             sb.AppendLine();
         }
 
@@ -1203,7 +1203,7 @@ public sealed class ChatController : INotifyPropertyChanged
             planLines.Add($"{marker} {_planSteps[i]}{note}");
         }
 
-        var lastReply = assistant.Text.Trim();
+        var lastReply = MessageTextConverter.ToPlainText(assistant.Text).Trim();
         if (lastReply.Length == 0) lastReply = "(no reply text)";
         if (lastReply.Length > 400) lastReply = lastReply[..400].TrimEnd() + "…";
 
@@ -1252,7 +1252,7 @@ public sealed class ChatController : INotifyPropertyChanged
         if (cleanGoal.Length == 0) cleanGoal = "(not recorded)";
         if (cleanGoal.Length > MaxTaskGoalChars) cleanGoal = cleanGoal[..MaxTaskGoalChars].TrimEnd() + "…";
 
-        var cleanReply = CollapseWhitespace(reply);
+        var cleanReply = CollapseWhitespace(MessageTextConverter.ToPlainText(reply));
         if (cleanReply.Length == 0) cleanReply = "(no reply text)";
         if (cleanReply.Length > MaxTaskReplyChars) cleanReply = cleanReply[..MaxTaskReplyChars].TrimEnd() + "…";
 
@@ -1279,7 +1279,7 @@ public sealed class ChatController : INotifyPropertyChanged
         if (!_replyUsedTools && !_hasToolBoundary) return text;
         if (_hasToolBoundary && _lastToolBoundary < text.Length)
         {
-            var currentRound = text[_lastToolBoundary..].TrimStart('\r', '\n');
+            var currentRound = text[_lastToolBoundary..].TrimStart('\r', '\n', '\u001E');
             if (currentRound.Length > 0) return currentRound;
         }
 
@@ -1304,7 +1304,7 @@ public sealed class ChatController : INotifyPropertyChanged
 
         if (lastToolBoundary > 0 && lastToolBoundary < text.Length)
         {
-            var finalText = text[lastToolBoundary..].TrimStart('\r', '\n');
+            var finalText = text[lastToolBoundary..].TrimStart('\r', '\n', '\u001E');
             if (finalText.Length > 0) return finalText;
         }
 
@@ -1324,7 +1324,7 @@ public sealed class ChatController : INotifyPropertyChanged
     {
         if (string.IsNullOrWhiteSpace(text)) return "";
         if (maxSentences < 1) maxSentences = 1;
-        var trimmed = text.Trim();
+        var trimmed = MessageTextConverter.ToPlainText(text).Trim();
         if (trimmed.Length == 0) return "";
 
         var starts = new List<int> { 0 };
@@ -2051,7 +2051,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     if (openedApp.Region is not null)
                     {
                         RememberScreenshotRegion(openedApp.Region, openedApp.Result);
-                        _log($"[app] open_application: located window on monitor {openedApp.Region}");
+                        _log($"[app] open_application: located window on {PcTools.DescribeRegion(openedApp.Region)}");
                     }
                     return WithStatus("open_application", openedApp.Result);
                 }
@@ -2083,7 +2083,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     if (openedUrl.Region is not null)
                     {
                         RememberScreenshotRegion(openedUrl.Region, openedUrl.Result);
-                        _log($"[app] open_url: located window on monitor {openedUrl.Region}");
+                        _log($"[app] open_url: located window on {PcTools.DescribeRegion(openedUrl.Region)}");
                     }
                     LogActionOutcome(call, openedUrl.Result);
                     return WithStatusAndPageHistory("open_url", openedUrl.Result);

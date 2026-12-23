@@ -739,6 +739,9 @@ public partial class StatusView : UserControl
     private static string FormatContextBudget(AppSettings settings) =>
         $"{settings.ContextSize:N0} tokens (Temp {settings.Temperature:0.#}, Max {(settings.MaxTokens < 0 ? "auto" : settings.MaxTokens.ToString("N0"))})";
 
+    internal const string NetworkChatAccessNote =
+        "Network chat has READ-ONLY access to these folders (Engines, Models, Resources, Training) on this PC.";
+
     // ---------------------------------------------------------------------
     // Network Chat card
     // ---------------------------------------------------------------------
@@ -749,20 +752,18 @@ public partial class StatusView : UserControl
         var settings = _settingsProvider();
         SetNetworkPill();
 
-        var pcNote = "Note: Network chat clients can READ this PC (read-only) and are limited to the configured Models, Engines, Resources and Training folders (including subfolders); they can never write, edit, delete, download, open, run or click.";
+        var accessNote = NetworkChatAccessNote;
         if (_webChat.IsRunning)
         {
             WebServingText.Text = $"Serving: {_webChat.Url ?? $"port {_webChat.Port}"} (Port {_webChat.Port}, {(settings.WebChatUseHttps ? "HTTPS, trusted local CA" : "HTTP")})";
-            WebNoteText.Text = string.IsNullOrWhiteSpace(_webChat.Url)
-                ? pcNote
-                : $"Network chat clients connect at {_webChat.Url}. {pcNote}";
+            WebNoteText.Text = accessNote;
         }
         else
         {
             WebServingText.Text = settings.WebChatEnabled
                 ? "Enabled in Settings but not listening right now (check the server log)."
                 : "Off (Settings, Network chat, enables it). The page is served only while the app is open.";
-            WebNoteText.Text = pcNote;
+            WebNoteText.Text = accessNote;
         }
 
         FillTile(WebModePanel, "⚙", "Mode", settings.IsRemoteMode ? "Remote API" : "Local Engine");
@@ -804,15 +805,6 @@ public partial class StatusView : UserControl
         });
 
         WebActiveRepliesValue.Text = AppStatusService.WebActiveGenerations.ToString();
-
-        WebStatusDot.Fill = sessions.Count > 0
-            ? ResBrush("SuccessBrush", "#3DD68C")
-            : ResBrush("LabelBrush", "#9E9E9E");
-        WebStatusLineText.Text = sessions.Count == 0
-            ? "No network chat clients connected yet."
-            : sessions.Count == 1
-                ? "1 network chat client seen."
-                : $"{sessions.Count} network chat clients seen.";
 
         var left = new StringBuilder();
         var right = new StringBuilder();

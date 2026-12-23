@@ -250,16 +250,11 @@ public static class WindowTools
         }
     }
 
-    /// <summary>"monitor N" for the display containing the rect's centre (1 = primary, matching screenshot/monitor numbering).</summary>
+    /// <summary>Monitor label for the display containing the rect's centre (1 = primary, matching screenshot/monitor numbering), including layout position and Windows display number.</summary>
     private static string MonitorLabel(Rectangle rect)
     {
-        var center = new Point(rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
-        var screens = Screen.AllScreens;
-        for (var i = 0; i < screens.Length; i++)
-        {
-            if (screens[i].Bounds.Contains(center)) return $"monitor {i + 1}";
-        }
-        return "unknown monitor";
+        var display = DisplayLayout.FindAt(rect);
+        return display is null ? "unknown monitor" : DisplayLayout.Label(display);
     }
 
     public static string MoveWindow(string? window, string? monitor)
@@ -457,7 +452,8 @@ public static class WindowTools
                 return false;
             }
             screen = screens[index - 1];
-            label = $"monitor {index} ({screen.DeviceName})";
+            var described = DisplayLayout.DescribeAll().FirstOrDefault(d => d.MonitorNumber == index);
+            label = described is null ? $"monitor {index} ({screen.DeviceName})" : DisplayLayout.Label(described);
         }
         else if (spec == "secondary")
         {
@@ -720,20 +716,10 @@ public static class WindowTools
     private static LocatedWindow ToLocated(WindowInfo w)
     {
         var placed = w.IsMinimized ? w.RestoreRect : w.Rect;
-        var monitor = MonitorLabel(placed);
-        return new LocatedWindow(w.Handle, w.Title, w.ProcessName, w.Pid, monitor, RegionFromMonitorLabel(monitor));
-    }
-
-    /// <summary>"monitor 2" -> "2" (a region PcTools.GetScreenBounds understands); anything else -> "primary".</summary>
-    private static string RegionFromMonitorLabel(string label)
-    {
-        const string prefix = "monitor ";
-        if (label.StartsWith(prefix, StringComparison.Ordinal) &&
-            int.TryParse(label[prefix.Length..], out var index) && index >= 1)
-        {
-            return index.ToString();
-        }
-        return "primary";
+        var display = DisplayLayout.FindAt(placed);
+        var monitor = display is null ? "unknown monitor" : DisplayLayout.Label(display);
+        var region = display?.MonitorNumber.ToString() ?? "primary";
+        return new LocatedWindow(w.Handle, w.Title, w.ProcessName, w.Pid, monitor, region);
     }
 
     // ---- Win32 --------------------------------------------------------------

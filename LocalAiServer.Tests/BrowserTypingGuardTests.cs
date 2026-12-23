@@ -26,6 +26,27 @@ public sealed class BrowserTypingGuardTests
             backend, frames, hwnd, text, "primary", target, submit: true, CancellationToken.None);
     }
 
+    [Fact]
+    public void SearchFieldCandidateScoring_PrefersSearchLabelAndTopPageField()
+    {
+        var window = new System.Windows.Rect(0, 0, 1920, 1080);
+        var searchRect = new System.Windows.Rect(500, 120, 600, 40);
+        var commentRect = new System.Windows.Rect(1200, 800, 600, 60);
+
+        var namedSearch = BrowserPageInfo.ScoreSearchFieldCandidate(
+            "Search", "", "", (int)window.Top, (int)window.Height, searchRect);
+        var unlabeledTop = BrowserPageInfo.ScoreSearchFieldCandidate(
+            "", "", "", (int)window.Top, (int)window.Height, searchRect);
+        var commentBox = BrowserPageInfo.ScoreSearchFieldCandidate(
+            "", "", "", (int)window.Top, (int)window.Height, commentRect);
+
+        Assert.True(namedSearch > unlabeledTop);
+        Assert.True(unlabeledTop >= 45);
+        Assert.True(namedSearch > commentBox);
+        Assert.Equal(-1, BrowserPageInfo.ScoreSearchFieldCandidate(
+            "Search", "", "", (int)window.Top, (int)window.Height, System.Windows.Rect.Empty));
+    }
+
     [Theory]
     [InlineData("AddressBar")]
     [InlineData("Page")]

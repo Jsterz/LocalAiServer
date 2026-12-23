@@ -146,7 +146,7 @@ public static class MessageInlinesBehavior
 
         var typeface = new Typeface(richTextBox.FontFamily, richTextBox.FontStyle, richTextBox.FontWeight, richTextBox.FontStretch);
         var maxWidth = 0.0;
-        foreach (var line in text.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\t", "    ").Split('\n'))
+        foreach (var line in MessageTextConverter.ToPlainText(text).Replace("\r\n", "\n").Replace('\r', '\n').Replace("\t", "    ").Split('\n'))
         {
             if (line.Length == 0) continue;
             var formatted = new FormattedText(

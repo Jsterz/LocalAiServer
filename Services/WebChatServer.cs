@@ -661,7 +661,8 @@ public sealed class WebChatServer : IDisposable
                                    target, turns, settings, _log, generationCts.Token,
                                    resourceContext: resourceContext,
                                    readOnlyToolExecutor: _readOnlyToolExecutor,
-                                   contextTokens: effectiveContext))
+                                   contextTokens: effectiveContext,
+                                   environmentContext: EnvironmentProbe.Summary()))
                 {
                     if (chunk.Length == 0) continue;
 
@@ -1246,17 +1247,66 @@ public sealed class WebChatServer : IDisposable
         function scrollBottom() { messagesEl.scrollTop = messagesEl.scrollHeight; }
 
         // Assistant text: paragraphs (blank-line separated in the raw text) render on
-        // consecutive lines - no empty lines - alternating white/gray per paragraph so
-        // successive streamed updates stay easy to tell apart. Links stay linkified.
+        // consecutive lines - no empty lines - in alternating white/gray blocks.
+        // Explicit tool-round markers start a new alternating block (each task step
+        // gets its own shade); within one response, a heading and its contents use
+        // opposite shades, list/content paragraphs stay grouped, and standalone
+        // plain paragraphs still alternate one by one. Links stay linkified.
+        const ROUND_SEPARATOR = '\u001e';
+        function plainChatText(text) {
+          return String(text || '').split(ROUND_SEPARATOR).join('\n\n');
+        }
+        function isListParagraph(text) {
+          return String(text).split('\n').some((line) => {
+            const trimmed = line.replace(/^\s+/, '');
+            return /^(?:[-*+•–]|\d+[.)])\s+/.test(trimmed);
+          });
+        }
+        function isHeadingParagraph(text) {
+          const lines = String(text).split('\n');
+          for (let i = lines.length - 1; i >= 0; i--) {
+            const trimmed = lines[i].trim();
+            if (trimmed.length > 0) return trimmed.endsWith(':');
+          }
+          return false;
+        }
+        function assignParagraphColors(paragraphs, startColor) {
+          const colors = [];
+          if (!paragraphs.length) return colors;
+          // A structured response (heading/list contents) keeps one shade for the
+          // lead and one for all remaining related contents, regardless of how many
+          // blank-line paragraphs they span. Plain standalone paragraphs alternate
+          // one by one (e.g. task-step updates).
+          let hasStructuredContent = isHeadingParagraph(paragraphs[0]) || isListParagraph(paragraphs[0]);
+          for (let i = 1; i < paragraphs.length && !hasStructuredContent; i++) {
+            hasStructuredContent = isHeadingParagraph(paragraphs[i]) || isListParagraph(paragraphs[i]);
+          }
+          for (let i = 0; i < paragraphs.length; i++) {
+            if (hasStructuredContent) colors.push(i === 0 ? startColor : 1 - startColor);
+            else colors.push(i % 2 === 0 ? startColor : 1 - startColor);
+          }
+          return colors;
+        }
         function renderParagraphs(el, text) {
           el.textContent = '';
-          const parts = String(text || '').split(/\n\n+/).filter((p) => p.trim().length > 0);
-          parts.forEach((p, i) => {
-            if (i > 0) el.appendChild(document.createElement('br'));
-            const span = document.createElement('span');
-            if (i % 2 === 1) span.className = 'para-alt';
-            linkifyInto(span, p);
-            el.appendChild(span);
+          const rounds = String(text || '').split(ROUND_SEPARATOR);
+          let startColor = 0;
+          let emitted = 0;
+          rounds.forEach((round) => {
+            const parts = round.split(/\n{2,}/)
+              .map((part) => part.replace(/^\n+|\n+$/g, ''))
+              .filter((part) => part.trim().length > 0);
+            if (!parts.length) return;
+            const colors = assignParagraphColors(parts, startColor);
+            parts.forEach((part, i) => {
+              if (emitted > 0) el.appendChild(document.createElement('br'));
+              const span = document.createElement('span');
+              if (colors[i] % 2 === 1) span.className = 'para-alt';
+              linkifyInto(span, part);
+              el.appendChild(span);
+              emitted++;
+            });
+            startColor = 1 - colors[colors.length - 1];
           });
         }
 
@@ -1623,9 +1673,10 @@ public sealed class WebChatServer : IDisposable
             if (!full.trim()) full = '(empty response)';
             clearThinking(bubble);
             renderParagraphs(bubble, full);
-            history.push({ role: 'assistant', content: full });
-            lastReplyText = full;
-            speakText(full);
+            const finalText = plainChatText(full);
+            history.push({ role: 'assistant', content: finalText });
+            lastReplyText = finalText;
+            speakText(finalText);
           } catch (e) {
             clearThinking(bubble);
             if (e && e.name === 'AbortError') {

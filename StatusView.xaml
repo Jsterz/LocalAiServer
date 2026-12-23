@@ -163,10 +163,6 @@
                             </Grid>
                         </Border>
                         <TextBlock x:Name="WebNoteText" FontSize="11.5" Foreground="{DynamicResource MutedBrush}" TextWrapping="Wrap" Margin="0,12,0,0" />
-                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0" VerticalAlignment="Center">
-                            <Ellipse x:Name="WebStatusDot" Width="8" Height="8" Fill="{DynamicResource LabelBrush}" VerticalAlignment="Center" />
-                            <TextBlock x:Name="WebStatusLineText" FontSize="11.5" Foreground="{DynamicResource MutedBrush}" Margin="8,0,0,0" VerticalAlignment="Center" Text="No network chat clients connected yet." />
-                        </StackPanel>
                         <StackPanel x:Name="WebSessionsPanel" Margin="0,10,0,0" />
                     </StackPanel>
                 </Border>

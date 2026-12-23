@@ -1368,18 +1368,28 @@ public static partial class PcTools
         {
             return "virtual (all monitors)";
         }
+
+        var layout = DisplayLayout.DescribeAll();
         if (WindowTools.TryParseMonitorIndex(spec, out var index) && index >= 1)
         {
-            var screens = Screen.AllScreens;
-            var name = index <= screens.Length ? screens[index - 1].DeviceName : "";
+            var display = layout.FirstOrDefault(d => d.MonitorNumber == index);
+            if (display is not null) return DisplayLayout.Label(display);
+            var name = index <= Screen.AllScreens.Length ? Screen.AllScreens[index - 1].DeviceName : "";
             return string.IsNullOrWhiteSpace(name) ? $"monitor {index}" : $"monitor {index} ({name})";
         }
+
         if (string.Equals(spec, "secondary", StringComparison.OrdinalIgnoreCase))
         {
-            return "secondary monitor";
+            var secondary = layout.FirstOrDefault(d => !d.IsPrimary);
+            return secondary is null ? "secondary monitor" : $"secondary monitor - {DisplayLayout.Label(secondary)}";
         }
-        return "primary";
+
+        var primary = layout.FirstOrDefault(d => d.IsPrimary);
+        return primary is null ? "primary" : $"primary ({DisplayLayout.Label(primary)})";
     }
+
+    /// <summary>Human-readable monitor label for logs/messages (includes position/orientation and Windows display number).</summary>
+    public static string DescribeRegion(string? region) => RegionLabel(region);
 
     // ---- Two-tier vision (overview + native zoom) and dynamic image tokens ----
 
@@ -2019,6 +2029,10 @@ public static partial class PcTools
         // typing, ValuePattern.SetValue+exact readback when available, bounded chunked
         // keyboard fallback with one correction, partial SendInput reporting, post-type
         // pre-Enter baseline, and exact-field validation immediately before one Enter.
+        // If the site's visible search field is not focused yet (a click slightly missed
+        // browser chrome), focus the likely page search box inside the task tab first.
+        var autoFocused = target != BrowserTypingTarget.AddressBar &&
+                          await TryAutoFocusPageFieldAsync(targetHandle, cancellationToken);
         var flow = await BrowserTypingFlow.TypeAndMaybeSubmitAsync(
             RealBrowserUiBackend.Instance, ScreenBaselineFrameProvider.Instance,
             targetHandle, text ?? "", region, target, submit, cancellationToken);
@@ -2028,7 +2042,8 @@ public static partial class PcTools
             SubmitBlocked: flow.SubmitBlocked,
             FocusKind: flow.FocusKind.ToString(),
             Dispatched: flow.Dispatched);
-        var resultText = flow.Message + (string.IsNullOrWhiteSpace(flow.RecoveryHint) ? "" : " " + flow.RecoveryHint);
+        var resultText = (autoFocused ? "Auto-focused the page's visible search field via UI Automation. " : "") +
+                         flow.Message + (string.IsNullOrWhiteSpace(flow.RecoveryHint) ? "" : " " + flow.RecoveryHint);
 
         if (flow.Refused)
         {

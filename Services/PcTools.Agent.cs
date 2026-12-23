@@ -2426,6 +2426,26 @@ public static partial class PcTools
         string? text, CancellationToken cancellationToken = default) =>
         await BrowserTextInputConflictAsync(text, BrowserTypingTarget.Any, cancellationToken);
 
+    /// <summary>
+    /// If the task browser tab is foreground and no readable page field is currently
+    /// focused, try UI Automation's visible search/query field inside the page (never
+    /// browser chrome/address bar). Returns true only when it actually changed focus to
+    /// a readable PageField; otherwise the caller's strict refusal stands.
+    /// </summary>
+    private static async Task<bool> TryAutoFocusPageFieldAsync(
+        IntPtr hwnd, CancellationToken cancellationToken)
+    {
+        if (!HasLiveTaskTab() || _taskBrowserHandle == IntPtr.Zero || hwnd != _taskBrowserHandle) return false;
+        if (WindowTools.ForegroundHandle() != hwnd) return false;
+        var focus = await BrowserPageInfo.TryGetFocusAsync(
+            hwnd, TimeSpan.FromMilliseconds(1000), cancellationToken);
+        if (focus is { Kind: BrowserPageInfo.BrowserFocusKind.PageField } && focus.Value.Value is not null)
+        {
+            return false;
+        }
+        return await BrowserPageInfo.TryFocusLikelyPageFieldAsync(hwnd, cancellationToken);
+    }
+
     public static async Task<string?> BrowserTextInputConflictAsync(
         string? text, BrowserTypingTarget target, CancellationToken cancellationToken = default)
     {
@@ -2443,6 +2463,7 @@ public static partial class PcTools
         {
             if (!_taskTabOwned || _taskBrowserHandle == IntPtr.Zero) return null;
             if (WindowTools.ForegroundHandle() != _taskBrowserHandle) return null;
+            await TryAutoFocusPageFieldAsync(_taskBrowserHandle, cancellationToken);
             var anyValidation = await BrowserTypingFlow.ValidateBeforeTypingAsync(
                 RealBrowserUiBackend.Instance, _taskBrowserHandle, text ?? "", target, cancellationToken);
             return anyValidation.Allowed ? null : anyValidation.Error;
@@ -2459,6 +2480,7 @@ public static partial class PcTools
         // the validation immediately before typing enforce the same rule.
         if (WindowTools.ForegroundHandle() != _taskBrowserHandle) return null;
 
+        await TryAutoFocusPageFieldAsync(_taskBrowserHandle, cancellationToken);
         var validation = await BrowserTypingFlow.ValidateBeforeTypingAsync(
             RealBrowserUiBackend.Instance, _taskBrowserHandle, text ?? "", target, cancellationToken);
         return validation.Allowed ? null : validation.Error;
