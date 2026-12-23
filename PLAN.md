@@ -68,8 +68,9 @@
 - Pause for user: yes (deletes code). Hand-test: send a message that produces a reply containing a URL, a bold/heading markdown fragment, and a list; confirm bubble rendering (links clickable, formatting) is identical to before. Check the Visual Studio Output window for binding errors.
   - Done: removed IValueConverter interface + Convert/ConvertBack from MessageTextConverter; BuildInlines kept for MessageInlinesBehavior. Build 0 errors; 667 tests pass; reviewer PASS.
 
-## [ ] Slice 5: Dead code — remove unused ResponsiveCardPanel.Span attached property
+## [ ] Slice 5: Dead code — remove unused ResponsiveCardPanel.Span attached property (NOT PERFORMED — premise incorrect)
 - Owner: frontend
+- Status: stopped before any edit. Evidence correction: `GetSpan` is called internally by `ResolveSpan` (`ResponsiveCardPanel.cs:449`), which `MeasureLayout` (212), `ArrangeOverride` (292) and `MeasureUsedWidth` (317) use to drive cell widths, wrapping and centering. The attached property is never SET from XAML, but it is READ with a live default (1), so it is not dead. Removing it would require rewriting the span layout math (behavior change, out of scope). Kept as-is.
 - Files: `ResponsiveCardPanel.cs` (edit)
 - Requirements:
   - Repeat the standing UI constraints from Context.
@@ -81,6 +82,7 @@
 
 ## Open questions
 
+0. `ResponsiveCardPanel.Span` (Slice 5): the attached property is never set from XAML but is read internally (`ResolveSpan`, default 1) to drive card layout, so it is NOT dead and was not removed. If you want the API gone, that means simplifying the span layout math in `ResponsiveCardPanel` — a layout-behavior change needing your explicit approval.
 1. `ResponsiveCardPanel.Span` (Slice 5) is confirmed unused today. If you kept it deliberately as an API for future XAML, skip the slice.
 2. Optimization candidates that were NOT planned because any fix changes visible behavior — say the word if you want one anyway:
    - `ResourceStore.EnsureLoadedAsync` (`ResourceStore.cs:154–166`, called from `ChatController.SendAsync` on every send) rescans the Resources folder (name enumeration + stat, no content reads) to pick up file changes instantly without a watcher. Caching with a TTL or a `FileSystemWatcher` would delay/alter when edited resources take effect.
