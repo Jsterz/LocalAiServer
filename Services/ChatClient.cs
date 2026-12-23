@@ -1284,12 +1284,12 @@ public sealed class ChatClient : IDisposable
 
     /// <summary>
     /// Network-chat streaming: like <see cref="StreamWithToolsAsync"/>, but read-only. The model
-    /// is offered the web tools and Resources tools, plus - only when
-    /// <see cref="AppSettings.AllowBrowserPcRead"/> is on - the read-only PC tools
-    /// (<see cref="BrowserReadToolNames"/>: file/system reads and screenshots) executed through
-    /// <paramref name="readOnlyToolExecutor"/>. Write/edit/delete/download/open/run/click tools
-    /// are never offered and are refused by the executor, so a LAN device cannot make the model
-    /// change this PC.
+    /// is always offered the web tools, Resources tools, and the read-only PC tools
+    /// (<see cref="BrowserReadToolNames"/>: system info, screenshots, and file listing/search/
+    /// reading) executed through <paramref name="readOnlyToolExecutor"/>. File reads are limited
+    /// there to the configured Models, Engines, Resources and Training folders (and subfolders).
+    /// Write/edit/delete/download/open/run/click tools are never offered and are refused by the
+    /// executor, so a LAN device cannot make the model change this PC.
     /// </summary>
     public async IAsyncEnumerable<string> StreamBrowserChatAsync(
         ChatTarget target,
@@ -1306,10 +1306,12 @@ public sealed class ChatClient : IDisposable
             ? "Always check the Resources reference material first with search_resources before web search or general knowledge. " +
               "The Resources tools read the indexed reference folder on demand. "
             : "No reference material is currently loaded; use web search (when available) and general knowledge. ";
-        var pcHint = settings.AllowBrowserPcRead
-            ? "You can READ this PC through read-only tools (system_info, list_directory/find_files/read_text_file, list_bookmarks, list_history, display_info, list_windows, get_volume, screenshot): take a screenshot to look at the screen before answering questions about what is on it. " +
-              "You cannot write, edit, delete, download, open, run commands or click/type/key-press anything from this chat; if asked to change something, say plainly that network chat is read-only and the user should use desktop chat. "
-            : "You cannot access or see this PC's files, screen or system info from this chat (browser PC reads are off in Settings). ";
+        var pcHint =
+              "You can READ this PC through read-only tools (system_info, list_directory/find_files/read_text_file, list_bookmarks, list_history, display_info, list_windows, get_volume, screenshot): " +
+              "take a screenshot to look at the screen before answering questions about what is on it. " +
+              "File listing, search and reading are limited to the configured Models, Engines, Resources and Training folders (including their subfolders); " +
+              "any path outside those folders is refused, so do not try to read other locations. " +
+              "You cannot write, edit, delete, download, open, run commands or click/type/key-press anything from this chat; if asked to change something, say plainly that network chat is read-only and the user should use desktop chat. ";
         var hint = "You have web search available through the web_search and web_fetch tools. " +
               "Use web_search whenever the question needs current or uncertain facts, then web_fetch a result URL if needed. " +
               (hasResources ? KnowledgeAnswerPolicy + " " : NoResourcesAnswerPolicy + " ") +
@@ -1321,7 +1323,8 @@ public sealed class ChatClient : IDisposable
         // Fallback prompt used only when the full one cannot fit the model's window.
         List<object> BuildCompactMessages() => BuildMessages(
             turns, settings, toolHint: false,
-            additionalHint: "You have web and Resources tools only; network chat is read-only and cannot access this PC's files, screen or commands. " +
+            additionalHint: "You have web, Resources and read-only PC tools; file access is limited to the configured Models, Engines, Resources and Training folders. " +
+                "Network chat is read-only and cannot write, delete, run, open or click anything. " +
                 (hasResources ? KnowledgeAnswerPolicy : NoResourcesAnswerPolicy),
             resourceContext: resourceContext,
             hasResources: hasResources);
@@ -1344,7 +1347,8 @@ public sealed class ChatClient : IDisposable
                                try
                                {
                                    // Read-only PC tools run through the desktop executor
-                                   // (which re-checks the allow-list and the setting).
+                                   // (which re-checks the read-only allow-list and limits
+                                   // file paths to the configured folders).
                                    if (BrowserReadToolNames.Contains(call.Name))
                                    {
                                        if (readOnlyToolExecutor is null)
@@ -2898,14 +2902,15 @@ public sealed class ChatClient : IDisposable
 
     /// <summary>
     /// Tool definitions offered to LAN network chat for the current settings and resource
-    /// snapshot: read-only PC tools only when allowed, Resources tools when documents are
-    /// loaded (independent of AllowBrowserPcRead), and the web tools. Never any
-    /// write/edit/delete/download/open/run/click/type/key/window/volume tool.
+    /// snapshot: the read-only PC tools are always available (the executor limits file
+    /// paths to the configured folders), Resources tools are offered when documents are
+    /// loaded, and the web tools are always offered. Never any write/edit/delete/download/
+    /// open/run/click/type/key/window/volume tool.
     /// </summary>
     internal static object[] BuildBrowserToolDefinitions(AppSettings settings, bool hasResources)
     {
         var browserTools = new List<object>();
-        if (settings.AllowBrowserPcRead) browserTools.AddRange(BrowserReadToolDefinitions);
+        browserTools.AddRange(BrowserReadToolDefinitions);
         if (hasResources) browserTools.AddRange(ResourceToolDefinitions);
         browserTools.AddRange(WebToolDefinitions);
         return browserTools.ToArray();

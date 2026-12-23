@@ -1,54 +1,39 @@
 # Local AI Server
 
 Local AI Server is a Windows desktop chat app for a local AI engine (Basalt or
-llama.cpp) or a remote OpenAI-compatible API. It also lets the model
-use your PC for tasks, with confirmation.
+llama.cpp) or a remote OpenAI-compatible API. It also lets the model use your PC
+for tasks, with confirmation.
 
 **v0.4 is a self-contained Windows x64 executable: no .NET SDK or .NET Desktop
 Runtime is required.** A local engine starts only when you press **Start**.
-****
+
 ## Quick start
 
-Run `LocalAiServer.exe` (v0.4, Windows 10/11 x64) from its own folder; settings
-and default folders live next to it.
+Run `LocalAiServer.exe` from its own folder; settings and default folders live
+next to it.
 
-### Local AI****
-****
-1. Install one engine and add a model:
-   - **Basalt** — NVIDIA RTX 30/40/50 series GPU, CUDA 13, and
-     [uv](https://docs.astral.sh/uv/getting-started/installation/) (current
-     releases ship a `pyproject.toml`; older ones need Python 3.12). The AI panel
-     installer verifies the card/driver and downloads the matching Basalt build
-     plus the CUDA 13 cuBLAS runtime DLLs automatically.
-     Unzip [Basalt](https://github.com/jesdga95/basalt/releases) to `C:\Basalt`
-     or `C:\Development\AiModel`, then put a `.basalt` model in `Models`
-     (e.g. [Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)).
-   - **llama.cpp** — run `winget install ggml.llamacpp` (or unzip a release onto
-     PATH) and put a `.gguf` model in `Models`.
-2. Or install Basalt, llama.cpp or Strata automatically from ☰ menu → **AI**
-   (**Provider** section; the target folder is **Engines**, set in
-   **Settings → General**). Press **Re-check** on the no-engine banner if
-   needed, then pick the engine and model in **AI** (☰ menu). With the
-   **Local engine** AI source, the first installed engine is selected
-   automatically. Press **Download** next to **AI engine** to open the model
-   browser for that engine (Basalt `.basalt` or llama.cpp `.gguf`). It lists compatible
-   models that fit this PC's RAM and VRAM, opens focused on the recommended one, marks
-   already-installed models, and **Download** saves the selected model to **Models**.
-3. Press **Start** (header or tray) to load the model, then chat. Basalt creates
-   its Python `.venv` on first Start (one-time, needs network; `uv sync` for
-   current releases, or Python 3.12 + pip for older archives with
-   `requirements.txt`).
+### Local AI
+
+1. Open ☰ menu → **AI** → **Local Engines** and click **Install** next to
+   **Basalt** (NVIDIA RTX 30/40/50) or **Llama.cpp** (Vulkan/CPU); **Strata**
+   is available too. The app downloads the official release into **Engines**
+   (set in Settings → General) and installs Basalt's CUDA runtime
+   automatically. No manual engine setup, Python, `uv` or `winget` is needed.
+2. Click **Download** next to **AI engine** to open the model browser. It lists
+   models that fit this PC's RAM/VRAM, focuses the recommended one, marks
+   installed models, and saves the selected model into **Models**. Selecting an
+   installed model turns **Download** into **Delete**. You can also drop your
+   own `.basalt` or `.gguf` file into **Models**.
+3. Press **Start** (header or tray) to load the model, then chat.
 
 ### Remote API
 
 1. ☰ menu → **AI** → **AI source** → **Remote API**.
-2. Choose a provider (Anthropic, Baseten, Cerebras, Cloudflare, DeepSeek,
-   Fireworks AI, Gemini, Groq, Mistral AI, Modal, Nvidia, OpenAI, OpenCode,
-   OpenRouter, SiliconFlow, Together AI, Tokenharbor, Z.ai or Custom), then
-   enter the API key and model. Base URL is editable; **Refresh** lists models
-   or type one, and **Test connection** checks the key.
-3. Chat immediately — no engine or Start needed. Status bar shows `Remote API`
-   and `<provider> · <host> · <model>`.
+2. Choose a built-in OpenAI-compatible preset or **Custom**, enter the API key,
+   and pick a model (**Refresh** lists models, **Test connection** checks the
+   key).
+3. Chat immediately — no engine or **Start** needed. The status bar shows
+   `Remote API` and `<provider> · <host> · <model>`.
 
 ## Everyday use
 
@@ -58,15 +43,14 @@ and default folders live next to it.
 - **Attachments** — drag image or text files onto the chat (text is added to the
   draft), or paste an image with Ctrl+V. Click to expand; right-click to copy.
 - **Quick Chat** — <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>&#96;</kbd> (or
-  single-click the tray icon) toggles the popup. It shares the main conversation;
-  Esc or clicking away hides it. Change or clear the hotkey in Settings → Startup & Window.
+  single-click the tray icon) toggles the popup. It shares the main
+  conversation; Esc or clicking away hides it. Change or clear the hotkey in
+  Settings → Startup & Window.
 - **Confirmations** — PC actions (open apps/URLs, run PowerShell,
   read/write/delete/download files, click/type/scroll) ask Allow/Deny.
   Approving the first action covers the rest of that task; audio, fullscreen,
   window and media tools always ask separately. Confirmation bypass in Settings
   is off by default and not recommended.
-- **Downloaded model management** — select a downloaded model in the Download
-  browser and the Download button becomes Delete; confirm to remove its file(s).
 - **Tray** — **Minimize to tray** hides to the tray when minimizing; **Minimize
   on close** minimizes on close instead of exiting (to the tray when Minimize
   to tray is also on). **Always on top** pins the window above others.
@@ -95,35 +79,44 @@ and default folders live next to it.
 
 > [!WARNING]
 > **LAN network chat has no password.** While the app is open, chat is served
-> at `http://<this PC's LAN IP>:8081` (clickable in the status bar). Anyone on
-> your network can chat. **Allow network chat to READ this PC** is **on by
-> default**: browsers can list and read files and take screenshots (read-only;
-> no write, delete, run, click or type tools). Turn it off on untrusted networks.
+> over HTTPS at `https://<this PC's LAN IP>:8081` (clickable in the status bar).
+> Anyone on your network can chat. Network chat **always has read-only PC
+> access**, limited to the folders configured in Settings (**Models**,
+> **Engines**, **Resources** and **Training**, including their subfolders):
+> browser clients can list/search/read files only inside those folders plus
+> system/screen information and screenshots, and can never write, edit, delete,
+> download, open, run, click or type. Keep network chat disabled on untrusted
+> networks.
 
-- **Firewall and loopback** — other devices need Settings → Network Chat →
-  **Allow through Windows Firewall…** (Domain/Private, local subnet, admin
-  prompt). **Allow network chat on this PC only (127.0.0.1; no LAN access)** is
-  off by default; when on, the page is only at `http://127.0.0.1:<port>`, other
-  devices cannot connect, and no Windows Firewall rule is needed (the button is
-  disabled). **Use HTTPS (self-signed)** is optional. Local-mode network chat
-  needs the server running; Remote mode needs no Start.
+- **HTTPS and firewall** — network chat uses HTTPS by default with a persistent
+  local CA (no self-signed browser warning once the CA is trusted). On this PC
+  the CA is trusted automatically in the current user's Root store; on other
+  devices, open `https://<LAN-IP>:<port>/ca.cer` (also linked as **Trust
+  certificate** on the page) and trust it once. The CA key is protected for the
+  current Windows user under `%LOCALAPPDATA%\LocalAiServer\NetworkChat`.
+  **Restore defaults → Everything** resets every app setting and clears every
+  Windows permission the app created: the startup entry, firewall rules and the
+  trusted local CA (including its stored key/certificate, so a fresh CA is
+  generated and you are asked to trust it again on next startup). Other
+  devices also need Settings → Network Chat → **Allow through Windows
+  Firewall…** (Domain/Private, local subnet, admin prompt). Local-mode network
+  chat needs the server running; Remote mode needs no **Start**.
 
 ## Troubleshooting and build
 
-- **No engine found / chat disabled** — install an engine and press
-  **Re-check** (no restart; it only re-detects), or switch **AI source** to
-  **Remote API**. Or install one from ☰ menu → **AI**.
-- **Another device cannot connect** — turn off loopback-only, use a chat port
-  (default `8081`) different from the engine port (`8080` Basalt/llama.cpp), and add the firewall rule above.
-- **Files** — `LocalAiServer.json`, `Models`, `Engines`, `Resources`,
+- **Another device cannot connect** — use a chat port (default `8081`) different
+  from the engine port (`8080` Basalt/llama.cpp), allow the port through Windows
+  Firewall, and trust the local CA on that device from
+  `https://<LAN-IP>:<port>/ca.cer`.
+- **Files** — `LocalAiServer.json`, `Models`, `Engines`, `Resources`, and
   `Training` (with `Skills` and `Reflections` subfolders; deleting it resets
-  learned experience) and `startup-error.log` (startup-crash details) are
-  next to `LocalAiServer.exe`.
+  learned experience) live next to `LocalAiServer.exe`, along with
+  `startup-error.log` (startup-crash details).
 - **Build (developers)** — requires the .NET 10 SDK. A Release build produces
   one compressed, self-contained single-file Windows x64 app at
   `bin\Release\LocalAiServer.exe` (intermediates in `bin\Release\_build`).
   **Clean warning:** Visual Studio **Clean Solution** or `dotnet clean` empties
   the selected `bin\Debug` or `bin\Release` folder — deleting `Models`,
   `Engines`, `Resources`, `LocalAiServer.json`, logs and every other
-  file/subfolder — and
-  leaves only the empty folder. Keep user data outside `bin` or back it up.
+  file/subfolder — and leaves only the empty folder. Keep user data outside
+  `bin` or back it up.

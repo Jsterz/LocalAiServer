@@ -8,7 +8,6 @@ using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
-using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
@@ -69,7 +68,8 @@ public sealed class WebChatServer : IDisposable
     private readonly Func<ToolCall, CancellationToken, Task<ToolResult>>? _readOnlyToolExecutor;
     private readonly Func<int>? _contextTokensProvider;
     private readonly Func<int>? _enginePortProvider;
-    private readonly Func<string?, X509Certificate2> _certificateFactory;
+    private readonly Func<string?, X509Certificate2>? _certificateFactory;
+    private readonly LocalCertificateAuthority? _configuredCertificateAuthority;
     private readonly SemaphoreSlim _generationGate = new(1, 1);
     private readonly HashSet<TcpClient> _clients = [];
     private readonly object _clientsLock = new();
@@ -77,8 +77,9 @@ public sealed class WebChatServer : IDisposable
     private TcpListener? _listener;
     private CancellationTokenSource? _stopCts;
     private X509Certificate2? _certificate;
+    private byte[]? _caCertificateDer;
+    private byte[]? _caCertificatePem;
     private bool _useHttps;
-    private bool _loopbackOnly;
     private bool _disposed;
 
     public WebChatServer(
@@ -90,7 +91,8 @@ public sealed class WebChatServer : IDisposable
         Func<ToolCall, CancellationToken, Task<ToolResult>>? readOnlyToolExecutor = null,
         Func<int>? contextTokensProvider = null,
         Func<int>? enginePortProvider = null,
-        Func<string?, X509Certificate2>? certificateFactory = null)
+        Func<string?, X509Certificate2>? certificateFactory = null,
+        LocalCertificateAuthority? certificateAuthority = null)
     {
         _settingsProvider = settingsProvider;
         _stateProvider = stateProvider;
@@ -101,7 +103,8 @@ public sealed class WebChatServer : IDisposable
         _readOnlyToolExecutor = readOnlyToolExecutor;
         _contextTokensProvider = contextTokensProvider;
         _enginePortProvider = enginePortProvider;
-        _certificateFactory = certificateFactory ?? CreateSelfSignedCertificate;
+        _certificateFactory = certificateFactory;
+        _configuredCertificateAuthority = certificateAuthority;
     }
 
     public bool IsRunning => _listener is not null;
@@ -114,8 +117,8 @@ public sealed class WebChatServer : IDisposable
     public string? Url => LanAddress is null ? null : $"http{(_useHttps ? "s" : "")}://{LanAddress}:{Port}";
 
     /// <summary>
-    /// Starts listening at <paramref name="port"/> on all interfaces, or on 127.0.0.1
-    /// only when Settings turns on loopback-only network chat (no-op when already there).
+    /// Starts listening at <paramref name="port"/> on all interfaces (network chat is
+    /// always LAN-accessible; no-op when already running on the same port and HTTPS mode).
     /// </summary>
     public bool TryStart(int port, out string error)
     {
@@ -128,7 +131,6 @@ public sealed class WebChatServer : IDisposable
 
         var settings = _settingsProvider();
         var useHttps = settings.WebChatUseHttps;
-        var loopbackOnly = settings.WebChatLoopbackOnly;
 
         if (port is < 1 or > 65535)
         {
@@ -150,28 +152,42 @@ public sealed class WebChatServer : IDisposable
             }
         }
 
-        if (IsRunning && Port == port && _useHttps == useHttps && _loopbackOnly == loopbackOnly) return true;
+        if (IsRunning && Port == port && _useHttps == useHttps) return true;
         Stop();
 
         // Atomic start: the listener, HTTPS certificate, and accept loop are all
         // initialized inside one try, so any failure rolls every partial resource
         // back through Stop (which disposes the listener and certificate and clears
-        // the port/LAN/HTTPS/bind-mode state) and a later TryStart on the same port
+        // the port/LAN/HTTPS state) and a later TryStart on the same port
         // starts from a clean slate instead of throwing past the leftovers.
-        var listener = new TcpListener(GetBindAddress(loopbackOnly), port);
+        // Network chat is always reachable on the LAN (no loopback-only mode).
+        var listener = new TcpListener(GetBindAddress(), port);
         try
         {
             _listener = listener;
             listener.Start();
             Port = port;
-            // Loopback-only mode reports the loopback address (this PC only);
-            // otherwise the LAN address other devices can type into a browser.
-            LanAddress = loopbackOnly ? "127.0.0.1" : GetLanAddress();
+            LanAddress = GetLanAddress();
             _useHttps = useHttps;
-            _loopbackOnly = loopbackOnly;
             if (useHttps)
             {
-                _certificate = _certificateFactory(LanAddress);
+                if (_certificateFactory is not null)
+                {
+                    _certificate = _certificateFactory(LanAddress);
+                }
+                else
+                {
+                    var authority = _configuredCertificateAuthority ?? LocalCertificateAuthority.Default;
+                    _certificate = authority.CreateServerCertificate(LanAddress);
+                    _caCertificateDer = authority.AuthorityCertificateDer;
+                    _caCertificatePem = Encoding.ASCII.GetBytes(authority.AuthorityCertificatePem);
+                }
+
+                if (_configuredCertificateAuthority is not null && _caCertificateDer is null)
+                {
+                    _caCertificateDer = _configuredCertificateAuthority.AuthorityCertificateDer;
+                    _caCertificatePem = Encoding.ASCII.GetBytes(_configuredCertificateAuthority.AuthorityCertificatePem);
+                }
             }
 
             _stopCts = new CancellationTokenSource();
@@ -188,8 +204,10 @@ public sealed class WebChatServer : IDisposable
             return false;
         }
 
-        _log($"[app] Network chat{(useHttps ? " (HTTPS, self-signed certificate, browsers warn once)" : "")}: {Url ?? $"http://<this PC IP>:{port}"}, open it in a browser on this network. " +
+        _log($"[app] Network chat{(useHttps ? " (HTTPS, trusted local CA certificate)" : "")}: {Url ?? $"https://<this PC IP>:{port}"}, open it in a browser on this network. " +
+             (useHttps ? $"Other devices can trust the local CA once from {Url ?? $"https://<this PC IP>:{port}"}/ca.cer. " : "") +
              "The page shows the same state messages as desktop chat while the AI server is stopped/starting and connects automatically when it starts. " +
+             "Network chat can read this PC (read-only) only inside the Models, Engines, Resources and Training folders (and settings are not shared). " +
              "If other devices cannot connect, allow this port through Windows Firewall (Settings → Allow through Windows Firewall).");
         return true;
     }
@@ -213,7 +231,8 @@ public sealed class WebChatServer : IDisposable
 
         if (_certificate is not null)
         {
-            // Remove the persisted self-signed cert from the CurrentUser store (see below).
+            // Remove the server certificate from the CurrentUser store; the local CA
+            // itself is persistent and remains trusted across restarts.
             try
             {
                 using var store = new X509Store(StoreName.My, StoreLocation.CurrentUser);
@@ -237,44 +256,8 @@ public sealed class WebChatServer : IDisposable
 
         // Runtime bind state only; the persisted setting is never mutated here.
         _useHttps = false;
-        _loopbackOnly = false;
-    }
-
-    /// <summary>
-    /// Runtime-generated self-signed certificate for this PC's LAN address (plus localhost),
-    /// for SslStream, no URL reservation or admin rights needed. Its key is persisted in the
-    /// CurrentUser store while HTTPS is on (removed in Stop) because Schannel rejects
-    /// ephemeral keys. Browsers warn about it once per device ("not secure" → Advanced → Continue).
-    /// </summary>
-    private static X509Certificate2 CreateSelfSignedCertificate(string? lanAddress)
-    {
-        // Schannel rejects certificates backed by ephemeral keys ("platform does not support
-        // ephemeral keys"), so the generated cert is exported to PFX and re-imported with
-        // PersistKeySet, which stores the private key persistently (removed again in Stop).
-        using var ecdsa = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var subject = string.IsNullOrWhiteSpace(lanAddress) ? "CN=localhost" : $"CN={lanAddress}";
-        var request = new CertificateRequest(subject, ecdsa, HashAlgorithmName.SHA256);
-
-        var san = new SubjectAlternativeNameBuilder();
-        san.AddDnsName("localhost");
-        san.AddIpAddress(IPAddress.Loopback);
-        if (IPAddress.TryParse(lanAddress, out var lanIp)) san.AddIpAddress(lanIp);
-        request.CertificateExtensions.Add(san.Build());
-
-        var ephemeral = request.CreateSelfSigned(
-            DateTimeOffset.UtcNow.AddDays(-1),
-            DateTimeOffset.UtcNow.AddYears(1));
-        try
-        {
-            return X509CertificateLoader.LoadPkcs12(
-                ephemeral.Export(X509ContentType.Pfx),
-                (string?)null,
-                X509KeyStorageFlags.PersistKeySet | X509KeyStorageFlags.UserKeySet);
-        }
-        finally
-        {
-            ephemeral.Dispose();
-        }
+        _caCertificateDer = null;
+        _caCertificatePem = null;
     }
 
     public void Dispose()
@@ -330,12 +313,12 @@ public sealed class WebChatServer : IDisposable
     }
 
     /// <summary>
-    /// Address the network chat listener binds: loopback-only mode listens on
-    /// 127.0.0.1 so only this PC can connect, otherwise all interfaces so LAN
-    /// devices can reach the page.
+    /// Address the network chat listener binds: all interfaces so other LAN
+    /// devices can reach the page (network chat is always LAN-accessible).
     /// </summary>
-    internal static IPAddress GetBindAddress(bool loopbackOnly) =>
-        loopbackOnly ? IPAddress.Loopback : IPAddress.Any;
+    internal static IPAddress GetBindAddress() => IPAddress.Any;
+
+    internal static IPAddress GetBindAddress(bool _) => IPAddress.Any;
 
     // ---------------------------------------------------------------------
     // Accept / request handling
@@ -467,6 +450,30 @@ public sealed class WebChatServer : IDisposable
                 await WriteResponseAsync(stream, 200, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(HtmlPage));
                 break;
 
+            case ("GET", "/ca.cer"):
+            case ("GET", "/local-ca.cer"):
+                if (_caCertificateDer is null)
+                {
+                    await WriteJsonErrorAsync(stream, 404, "No local CA certificate is available.");
+                    break;
+                }
+                await WriteResponseAsync(stream, 200, "application/pkix-cert", _caCertificateDer,
+                    "Content-Disposition: attachment; filename=\"LocalAiServer-LocalCA.cer\"\r\n");
+                break;
+
+            case ("GET", "/ca.crt"):
+            case ("GET", "/ca.pem"):
+            case ("GET", "/local-ca.crt"):
+            case ("GET", "/local-ca.pem"):
+                if (_caCertificatePem is null)
+                {
+                    await WriteJsonErrorAsync(stream, 404, "No local CA certificate is available.");
+                    break;
+                }
+                await WriteResponseAsync(stream, 200, "application/x-x509-ca-cert", _caCertificatePem,
+                    "Content-Disposition: attachment; filename=\"LocalAiServer-LocalCA.crt\"\r\n");
+                break;
+
             case ("GET", "/api/status"):
                 await WriteJsonAsync(stream, 200, StatusPayload());
                 break;
@@ -532,10 +539,12 @@ public sealed class WebChatServer : IDisposable
             model = string.IsNullOrWhiteSpace(target.Model) ? "local" : target.Model,
             onlineMode = true,
             port = Port,
-            loopbackOnly = _loopbackOnly,
+            loopbackOnly = false,
+            https = _useHttps,
+            caCertUrl = _caCertificateDer is null ? null : "/ca.cer",
             clients = AppStatusService.WebSessionCount,
             active = AppStatusService.WebActiveGenerations,
-            pcRead = settings.AllowBrowserPcRead,
+            pcRead = true,
             clearEpoch = AppStatusService.WebClearEpoch
         };
     }
@@ -980,12 +989,14 @@ public sealed class WebChatServer : IDisposable
         _ => "Error"
     };
 
-    private static async Task WriteResponseAsync(Stream stream, int status, string contentType, byte[] body)
+    private static async Task WriteResponseAsync(
+        Stream stream, int status, string contentType, byte[] body, string extraHeaders = "")
     {
         var header =
             $"HTTP/1.1 {status} {ReasonPhrase(status)}\r\n" +
             $"Content-Type: {contentType}\r\n" +
             $"Content-Length: {body.Length}\r\n" +
+            extraHeaders +
             "Cache-Control: no-store\r\n" +
             "X-Content-Type-Options: nosniff\r\n" +
             "Connection: close\r\n\r\n";
@@ -1172,7 +1183,10 @@ public sealed class WebChatServer : IDisposable
             <h1>Local AI Chat</h1>
             <div id="status" class="muted">Connecting…</div>
           </div>
-          <button id="clearBtn" class="ghost" type="button">Clear</button>
+          <div style="display:flex;align-items:center;gap:10px;">
+            <a href="/ca.cer" download="LocalAiServer-LocalCA.cer" title="Download the Local CA certificate; trust it on this device once to remove the browser HTTPS warning" style="color:#d2d2d2;font-size:12px;text-decoration:underline;">Trust certificate</a>
+            <button id="clearBtn" class="ghost" type="button">Clear</button>
+          </div>
         </header>
         <main id="messages">
           <div id="empty" class="empty">Send a message to start chatting.</div>
@@ -1434,7 +1448,7 @@ public sealed class WebChatServer : IDisposable
           } else {
             micBtn.classList.remove('on');
             micBtn.title = !window.isSecureContext
-              ? 'Voice input needs HTTPS, enable Use HTTPS in Settings on the PC'
+              ? 'Voice input needs a trusted HTTPS connection: open /ca.cer and trust the Local CA certificate on this device'
               : !SR
                 ? 'Voice input is not supported in this browser (try Chrome or Edge)'
                 : 'No microphone detected';
@@ -1444,7 +1458,7 @@ public sealed class WebChatServer : IDisposable
             camBtn.title = 'Take a photo with the camera and attach it';
           } else {
             camBtn.title = !window.isSecureContext
-              ? 'Camera needs HTTPS, enable Use HTTPS in Settings on the PC'
+              ? 'Camera needs a trusted HTTPS connection: open /ca.cer and trust the Local CA certificate on this device'
               : (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
                 ? 'Camera is not available in this browser'
                 : 'No camera detected';
@@ -1476,7 +1490,7 @@ public sealed class WebChatServer : IDisposable
             input.value = recogBase + interim;
           };
           recognition.onerror = (ev) => {
-            mediaHint.textContent = 'Voice input stopped (' + (ev.error || 'error') + ').' + (window.isSecureContext ? ' Check the microphone permission.' : ' Microphone access needs HTTPS.');
+            mediaHint.textContent = 'Voice input stopped (' + (ev.error || 'error') + ').' + (window.isSecureContext ? ' Check the microphone permission.' : ' Microphone access needs a trusted HTTPS connection.');
             if (ev.error === 'audio-capture') {
               micAvailable = false;
               micBtn.classList.remove('on');
@@ -1513,7 +1527,7 @@ public sealed class WebChatServer : IDisposable
               camBtn.title = 'No camera detected';
               updateMediaButtonDisabled();
             }
-            mediaHint.textContent = 'Camera unavailable: ' + (e && e.message ? e.message : e) + (window.isSecureContext ? '' : ' (camera needs HTTPS in network chat)');
+            mediaHint.textContent = 'Camera unavailable: ' + (e && e.message ? e.message : e) + (window.isSecureContext ? '' : ' (camera needs a trusted HTTPS connection; trust the Local CA certificate)');
           }
         });
         document.getElementById('camCancel').addEventListener('click', stopCam);

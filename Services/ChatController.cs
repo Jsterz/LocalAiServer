@@ -1838,11 +1838,13 @@ public sealed class ChatController : INotifyPropertyChanged
 
     /// <summary>
     /// Read-only tool execution for LAN network chat: only the PC-read/screen-read tools
-    /// (see <see cref="ChatClient.BrowserReadToolNames"/>) may run, and only when
-    /// Settings allows browser PC reads. Everything else - write/edit/delete/download,
-    /// open/run, click/type/key, window/volume changes - is refused here even if a
-    /// client somehow calls it directly. The shared screenshot-region state is saved
-    /// and restored so a browser screenshot cannot redirect a later desktop click.
+    /// (see <see cref="ChatClient.BrowserReadToolNames"/>) may run. PC read access is
+    /// always on for network chat, but file listing/search/reading is restricted to the
+    /// configured Models, Engines, Resources and Training folders (and their subfolders).
+    /// Everything else - write/edit/delete/download, open/run, click/type/key, window/volume
+    /// changes - is refused here even if a client somehow calls it directly. The shared
+    /// screenshot-region state is saved and restored so a browser screenshot cannot redirect
+    /// a later desktop click.
     /// </summary>
     public async Task<ToolResult> ExecuteBrowserReadToolAsync(ToolCall call, CancellationToken cancellationToken)
     {
@@ -1853,18 +1855,14 @@ public sealed class ChatController : INotifyPropertyChanged
                    "it cannot write, edit, delete, download, open, run or click anything. Use desktop chat for that.";
         }
 
-        if (!_settingsService.Settings.AllowBrowserPcRead)
-        {
-            _log($"[app] {call.Name} (browser) refused: browser PC reads are off in Settings");
-            return $"Error: reading this PC from network chat is turned off in Settings (Network Chat). This chat has web/resources access only.";
-        }
-
         var savedRegion = _lastScreenshotRegion;
         var savedReplyToolFlag = _replyUsedTools;
         try
         {
             _log($"[app] {call.Name} (browser, read-only)");
-            return await ExecuteToolAsync(call, cancellationToken, recordDesktopReplyState: false);
+            var allowedFolders = NetworkChatReadableFolders(_settingsService.Settings);
+            return await ExecuteToolAsync(call, cancellationToken, recordDesktopReplyState: false,
+                allowedFolders: allowedFolders);
         }
         finally
         {
@@ -1873,7 +1871,37 @@ public sealed class ChatController : INotifyPropertyChanged
         }
     }
 
-    internal async Task<ToolResult> ExecuteToolAsync(ToolCall call, CancellationToken cancellationToken, bool recordDesktopReplyState = true)
+    /// <summary>Folders network chat may read (recursively) through the read-only PC file tools.</summary>
+    internal static string[] NetworkChatReadableFolders(AppSettings settings)
+    {
+        static string? Resolve(string? folder)
+        {
+            if (string.IsNullOrWhiteSpace(folder)) return null;
+            try { return SettingsService.ResolveRuntimePath(folder); }
+            catch { return null; }
+        }
+
+        var folders = new List<string>();
+        foreach (var folder in new[]
+                 {
+                     settings.ModelsFolder,
+                     settings.EnginesFolder,
+                     settings.ResourcesFolder,
+                     settings.TrainingFolder
+                 })
+        {
+            var resolved = Resolve(folder);
+            if (resolved is not null) folders.Add(resolved);
+        }
+
+        return PcTools.NormalizeAllowedRoots(folders).ToArray();
+    }
+
+    internal async Task<ToolResult> ExecuteToolAsync(
+        ToolCall call,
+        CancellationToken cancellationToken,
+        bool recordDesktopReplyState = true,
+        IReadOnlyList<string>? allowedFolders = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -1914,20 +1942,26 @@ public sealed class ChatController : INotifyPropertyChanged
                 {
                     var path = GetStringArg(call.Arguments, "path");
                     _log($"[app] list_directory: {path}");
-                    return PcTools.ListDirectory(path);
+                    if (allowedFolders is not null && string.IsNullOrWhiteSpace(path))
+                    {
+                        return WithStatus("list_directory",
+                            "Error: a path is required. Network chat can only read inside: " +
+                            string.Join(", ", allowedFolders));
+                    }
+                    return PcTools.ListDirectory(path, allowedFolders);
                 }
                 case "find_files":
                 {
                     var folder = GetStringArg(call.Arguments, "folder");
                     var pattern = GetStringArg(call.Arguments, "pattern");
                     _log($"[app] find_files: \"{pattern}\" in {folder}");
-                    return PcTools.FindFiles(folder, pattern);
+                    return PcTools.FindFiles(folder, pattern, allowedFolders);
                 }
                 case "read_text_file":
                 {
                     var filePath = GetStringArg(call.Arguments, "path");
                     _log($"[app] read_text_file: {filePath}");
-                    return PcTools.ReadTextFile(filePath);
+                    return PcTools.ReadTextFile(filePath, allowedFolders);
                 }
                 case "list_bookmarks":
                 {

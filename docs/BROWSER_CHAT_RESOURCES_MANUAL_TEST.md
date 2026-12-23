@@ -1,11 +1,10 @@
-# Manual test: LAN network chat read-only access to the Resources folder
+# Manual test: LAN network chat read-only access and HTTPS
 
 Automated coverage for this flow lives in
-`LocalAiServer.Tests/BrowserChatResourceTests.cs` (tool definitions with
-`AllowBrowserPcRead=false`, Resources tools offered only when documents exist,
-read/search through the shared `ResourceStore` snapshot, and refusal of
-mutating tool calls). Run the manual check below to verify the same behavior
-end-to-end through the LAN web API and browser UI.
+`LocalAiServer.Tests/BrowserChatResourceTests.cs`,
+`NetworkChatAccessTests.cs` and `LocalCertificateAuthorityTests.cs`.
+Run the manual check below to verify the behavior end-to-end through the LAN
+web API and browser UI.
 
 ## Setup
 
@@ -17,33 +16,32 @@ end-to-end through the LAN web API and browser UI.
    `field-manual.txt` containing `The zebra launch code is 4721.`
 3. Confirm the Resources folder shows indexed files in Settings (or restart
    LocalAiServer so it is indexed at startup).
-4. Turn **Allow browser PC reads** OFF in Settings to prove Resources access is
-   independent of PC access, and keep **Online mode** OFF so answers cannot
-   come from web search.
-5. Open the chat URL shown in Settings from a browser on another LAN device
-   (for example `http://<LAN-IP>:<port>/`; accept the HTTPS certificate prompt
-   if HTTPS is enabled).
+4. Keep a file outside the configured Models, Engines, Resources and Training
+   folders (for example on the Desktop) to verify that path is refused.
+5. Open the HTTPS chat URL shown in Settings from a browser on another LAN
+   device (for example `https://<LAN-IP>:<port>/`). On another device, first
+   open `https://<LAN-IP>:<port>/ca.cer` and trust the Local CA certificate once
+   (the page also has a **Trust certificate** link).
 
 ## Checks
 
+- [ ] The page loads over HTTPS with no warning after the Local CA is trusted.
 - [ ] Ask a question answerable only from the file, e.g. "What is the zebra
       launch code?" The answer is `4721`, and the server log shows
       `search_resources (browser)` and `read_resource (browser)` calls.
-- [ ] Ask a question not covered by the folder. The answer does not invent a
-      file fact, and Resources are still consulted first.
+- [ ] Ask the chat to list/read a file inside Models, Resources, Training or
+      Engines (including subfolders). The read-only file tool succeeds.
+- [ ] Ask the chat to list/read a file outside those folders (or a `..`
+      traversal path). The tool returns `Access denied` and does not reveal
+      the file.
 - [ ] Ask the chat to write/edit/delete a file, download something, open an
       application or URL, run a command, or click/type on the PC. The model
       refuses (network chat is read-only). If a tool call is somehow attempted,
       the server returns `tool "..." is not available in network chat` and no
       file or desktop state changes.
-- [ ] With `AllowBrowserPcRead` off, requests contain only the Resources (and
-      Online-mode web, if enabled) tool definitions - no `screenshot`,
-      `list_directory`, `read_text_file`, `write_text_file`, `delete_file`,
-      `download_file`, `open_url`, `run_command`, `click_at`, `mouse_move`,
-      `type_text`, `key_press`, etc. (covered by unit test
-      `BrowserChat_OffersResourceTools_WhenPcReadIsOff_AndNoWriteOrActionTools`).
-- [ ] With `AllowBrowserPcRead` on, only the read-only PC tools listed in
-      `ChatClient.BrowserReadToolNames` plus Resources/web tools are offered.
+- [ ] Requests always contain the read-only PC tools listed in
+      `ChatClient.BrowserReadToolNames` plus Resources/web tools when loaded;
+      never any write/edit/delete/download/open/run/click/type/key tool.
 - [ ] Delete or empty the Resources folder and reload/restart. Requests no
       longer offer `search_resources`/`read_resource`; the model says no
       reference material is loaded.
@@ -54,7 +52,6 @@ end-to-end through the LAN web API and browser UI.
 
 The web chat endpoint forwards `resource_context` built from
 `ResourceStore.BuildPromptContextAsync`, and streams through
-`ChatClient.StreamBrowserChatAsync`. With resources present and
-`AllowBrowserPcRead=false`, the request `tools` array contains exactly
-`search_resources` and `read_resource` (plus `web_search`/`web_fetch` only
-when Online mode is on).
+`ChatClient.StreamBrowserChatAsync`. File tools execute through
+`ChatController.ExecuteBrowserReadToolAsync`, which restricts
+`list_directory`/`find_files`/`read_text_file` to the configured folders.

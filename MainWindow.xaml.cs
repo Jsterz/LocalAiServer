@@ -1032,6 +1032,8 @@ public partial class MainWindow : Window
     private void UpdateWebChatServer()
     {
         var settings = _settingsService.Settings;
+        if (settings.WebChatEnabled && settings.WebChatUseHttps) EnsureLocalCaTrustedOnce();
+
         if (settings.WebChatEnabled)
         {
             if (!_webChat.TryStart(settings.WebChatPort, out var error))
@@ -1047,10 +1049,41 @@ public partial class MainWindow : Window
         UpdateWebChatUi();
     }
 
+    private bool _localCaTrustChecked;
+
+    /// <summary>
+    /// Best-effort one-time trust of the local HTTPS CA in this user's Root store so
+    /// browsers on this PC open network chat without a certificate warning. Other
+    /// devices can trust the same CA from the page's /ca.cer link.
+    /// </summary>
+    private void EnsureLocalCaTrustedOnce()
+    {
+        if (_localCaTrustChecked) return;
+        _localCaTrustChecked = true;
+        try
+        {
+            var authority = LocalCertificateAuthority.Default;
+            if (authority.IsTrustedForCurrentUser()) return;
+            if (authority.EnsureTrustedForCurrentUser(out var error))
+            {
+                AppendLog($"[app] Trusted network chat local CA in the current user's certificate store ({authority.AuthorityThumbprint}).");
+            }
+            else
+            {
+                AppendLog("[app] Could not automatically trust the network chat local CA: " + error +
+                          " Open the /ca.cer link from the network chat page to trust it manually.");
+            }
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] Could not install the network chat local CA: " + ex.Message);
+        }
+    }
+
     private void UpdateWebChatUi()
     {
         var settings = _settingsService.Settings;
-        AllowFirewallBtn.IsEnabled = !settings.WebChatLoopbackOnly;
+        AllowFirewallBtn.IsEnabled = true;
 
         var url = _webChat.IsRunning ? _webChat.Url : null;
         if (url is null)
@@ -1059,7 +1092,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        WebChatText.Text = (settings.WebChatLoopbackOnly ? "Local network chat: " : "Network chat: ") + url;
+        WebChatText.Text = "Network chat: " + url;
         WebChatText.Visibility = Visibility.Visible;
     }
 
@@ -1071,12 +1104,6 @@ public partial class MainWindow : Window
     /// </summary>
     private void AllowFirewall_Click(object sender, RoutedEventArgs e)
     {
-        if (_settingsService.Settings.WebChatLoopbackOnly)
-        {
-            AppendLog("[app] Loopback-only network chat is on, so no Windows Firewall rule is needed (only this PC can connect on 127.0.0.1).");
-            return;
-        }
-
         var port = _settingsService.Settings.WebChatPort;
         var command =
             "Get-NetFirewallRule -DisplayName 'LocalAiServer Network Chat' -ErrorAction SilentlyContinue | Remove-NetFirewallRule; " +
@@ -2710,9 +2737,6 @@ public partial class MainWindow : Window
         AlwaysOnTopCheck.IsChecked = settings.AlwaysOnTop;
         BypassConfirmationsCheck.IsChecked = settings.BypassToolConfirmations;
         WebChatEnabledCheck.IsChecked = settings.WebChatEnabled;
-        WebChatLoopbackCheck.IsChecked = settings.WebChatLoopbackOnly;
-        WebChatHttpsCheck.IsChecked = settings.WebChatUseHttps;
-        AllowBrowserPcReadCheck.IsChecked = settings.AllowBrowserPcRead;
         WebChatPortBox.Text = settings.WebChatPort.ToString(CultureInfo.InvariantCulture);
 
         _capturingHotkey = false;
@@ -3426,9 +3450,6 @@ public partial class MainWindow : Window
         settings.AlwaysOnTop = AlwaysOnTopCheck.IsChecked == true;
         settings.BypassToolConfirmations = BypassConfirmationsCheck.IsChecked == true;
         settings.WebChatEnabled = WebChatEnabledCheck.IsChecked == true;
-        settings.WebChatLoopbackOnly = WebChatLoopbackCheck.IsChecked == true;
-        settings.WebChatUseHttps = WebChatHttpsCheck.IsChecked == true;
-        settings.AllowBrowserPcRead = AllowBrowserPcReadCheck.IsChecked == true;
 
         _settingsService.Save();
         StartupManager.Apply(settings.RunAtStartup);
@@ -3758,13 +3779,14 @@ public partial class MainWindow : Window
     private void RestoreDefaults_Click(object sender, RoutedEventArgs e)
     {
         var choice = ConfirmDialog.Ask(this, "Restore defaults",
-                "Reset every setting in this panel to its default?\n\n" +
+                "Reset every setting created by this app to its default?\n\n" +
                 "Approve (Enter) resets settings only: the engine, models folder, the auto-detected port for the engine, context, temperature, max tokens, " +
                 "the AI source (back to Local engine; the remote API key/model are cleared), " +
                 "system prompt, behavior checkboxes, theme and the quick chat hotkey (Ctrl+Shift+`). " +
                 "It does NOT touch Windows permissions (no startup entry or firewall change and no admin prompt).\n\n" +
-                "Everything (mouse only) also clears the permissions Windows has given this app: the Windows startup entry and every " +
-                "Windows Firewall rule for LocalAiServer (an admin prompt will appear for the firewall part). " +
+                "Everything (mouse only) also clears every permission Windows has given this app: the Windows startup entry, every " +
+                "Windows Firewall rule for LocalAiServer (an admin prompt will appear for the firewall part), and the network chat " +
+                "local CA certificate trusted in your certificate store (you will be asked to trust it again on next startup). " +
                 "Tool actions will ask for confirmation again.",
                 showEverything: true);
         if (choice == ConfirmResult.Deny)
@@ -3808,20 +3830,27 @@ public partial class MainWindow : Window
         defaults.Port = EngineCatalog.Get(defaults.EngineKindValue).DefaultPort;
         defaults.SystemPrompt = AppSettings.DefaultSystemPrompt;
 
-        // Hotkey first: if the default combination is unavailable, abort the reset.
+        // Reset everything even if the default hotkey is currently unavailable: the
+        // default is still saved and retried on next startup, and permission cleanup
+        // must never be blocked by a hotkey conflict.
         if (_hotkey is not null &&
             !string.Equals(defaults.QuickChatHotkey, settings.QuickChatHotkey ?? "", StringComparison.OrdinalIgnoreCase) &&
             !_hotkey.TryApply(defaults.QuickChatHotkey, out var hotkeyError))
         {
-            ShowSettingsError(hotkeyError);
-            return;
+            ShowSettingsError(hotkeyError +
+                               "\n\nThe default hotkey was saved, but every other setting and all app permissions will still be reset.");
+            _hotkey.TryApply("", out _);
         }
 
         settings.EngineKind = defaults.EngineKind;
+        settings.BasaltExePath = defaults.BasaltExePath;
+        settings.LlamaExePath = defaults.LlamaExePath;
+        settings.StrataExePath = defaults.StrataExePath;
         settings.ModelsFolder = defaults.ModelsFolder;
         settings.EnginesFolder = defaults.EnginesFolder;
         settings.ResourcesFolder = defaults.ResourcesFolder;
         settings.TrainingFolder = SettingsService.EnsureTrainingFolder(defaults.TrainingFolder);
+        settings.LastModelPath = defaults.LastModelPath;
         settings.Port = defaults.Port;
         settings.ContextSize = defaults.ContextSize;
         settings.Temperature = defaults.Temperature;
@@ -3850,6 +3879,8 @@ public partial class MainWindow : Window
         settings.RemoteModel = defaults.RemoteModel;
         settings.RemoteModelCache = new List<string>(defaults.RemoteModelCache);
         settings.SpeakReplies = defaults.SpeakReplies;
+        settings.VisionMode = defaults.VisionMode;
+        settings.VisionOverviewMaxSide = defaults.VisionOverviewMaxSide;
 
         _currentHotkey = defaults.QuickChatHotkey;
 
@@ -3871,6 +3902,27 @@ public partial class MainWindow : Window
             {
                 AppendLog("[app] Could not remove the Windows Firewall rules: " + ex.Message +
                           " (if you cancelled the admin prompt, remove the 'LocalAiServer Network Chat' / LocalAiServer.exe rules manually in Windows Firewall).");
+            }
+
+            // Also clear the trusted network chat local CA (Root store entry and persisted
+            // key/cert files) so it must be generated and trusted again on next startup.
+            // Keep the one-time trust flag set so this session does not immediately re-add it.
+            _localCaTrustChecked = true;
+            try
+            {
+                if (LocalCertificateAuthority.ClearDefaultForCurrentUser(out var caError))
+                {
+                    AppendLog("[app] Cleared the trusted network chat local CA; it will be asked to be trusted again on next startup.");
+                }
+                else
+                {
+                    AppendLog("[app] Could not completely clear the network chat local CA: " + caError +
+                              " (remove the 'Local AI Server Local CA' certificate manually from the current user's Trusted Root Certification Authorities store).");
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[app] Could not clear the network chat local CA: " + ex.Message);
             }
         }
 

@@ -9,30 +9,18 @@ using Xunit;
 namespace LocalAiServer.Tests;
 
 /// <summary>
-/// Loopback-only network chat (backend). AppSettings.WebChatLoopbackOnly defaults
-/// to false and stays false for JSON saved before the property existed, so the
-/// existing LAN behavior and existing settings files are backwards compatible.
-/// The pure bind-address selection maps the mode to 127.0.0.1 or all interfaces.
-/// A real loopback-only TryStart binds a free ephemeral port, reports
-/// http://127.0.0.1:&lt;port&gt; while holding only the loopback address (a second
-/// loopback address on the same port stays free), and Stop releases everything
-/// without mutating the persisted setting. A bind-mode change while running
-/// restarts the listener instead of hitting the already-running no-op.
-///
-/// HTTPS is off in every case (no certificate is ever created) and no
-/// connection leaves this machine.
+/// Network chat is always LAN-accessible and HTTPS is on by default. The old
+/// loopback-only setting is retained only for JSON compatibility and is ignored
+/// by the listener; it never restricts binding to 127.0.0.1.
 /// </summary>
 public sealed class WebChatLoopbackTests
 {
-    // ---------------------------------------------------------------------
-    // Helpers
-    // ---------------------------------------------------------------------
-
-    /// <summary>Local-mode settings whose engine port never collides with <paramref name="webPorts"/>.</summary>
     private static AppSettings LocalSettings(params int[] webPorts) => new()
     {
         AiSource = "Local",
-        Port = GetFreePortOtherThan(webPorts)
+        Port = GetFreePortOtherThan(webPorts),
+        // Keep these listener tests HTTP/no-certificate; HTTPS default is covered separately.
+        WebChatUseHttps = false
     };
 
     private static WebChatServer CreateServer(AppSettings settings, Action<string>? log = null) =>
@@ -43,10 +31,6 @@ public sealed class WebChatLoopbackTests
             resources: new ResourceStore(),
             log: log ?? (_ => { }));
 
-    /// <summary>
-    /// A port the OS hands out as free right now: bind a probe listener on an
-    /// ephemeral port, read the assigned port back, release it again.
-    /// </summary>
     private static int GetFreePort()
     {
         var probe = new TcpListener(IPAddress.Loopback, 0);
@@ -61,11 +45,6 @@ public sealed class WebChatLoopbackTests
         }
     }
 
-    /// <summary>
-    /// A free port equal to none of <paramref name="excluded"/>. The OS almost
-    /// never hands the just-released port straight back; the loop makes it a
-    /// guarantee instead of a flake.
-    /// </summary>
     private static int GetFreePortOtherThan(params int[] excluded)
     {
         while (true)
@@ -75,111 +54,32 @@ public sealed class WebChatLoopbackTests
         }
     }
 
-    /// <summary>Proves nothing is listening on 127.0.0.1:<paramref name="port"/> anymore: a fresh loopback bind must succeed.</summary>
-    private static void AssertLoopbackPortIsFree(int port)
+    private static void AssertPortIsFree(int port)
     {
-        var probe = new TcpListener(IPAddress.Loopback, port);
+        var probe = new TcpListener(IPAddress.Any, port);
         try
         {
             probe.Start();
         }
         catch (SocketException ex)
         {
-            Assert.Fail($"Loopback port {port} should be free but is still occupied: {ex.Message}.");
+            Assert.Fail($"Port {port} should be free: {ex.Message}");
         }
         finally
         {
-            try { probe.Stop(); } catch { /* never started */ }
+            try { probe.Stop(); } catch { }
         }
     }
 
-    /// <summary>
-    /// Proves the listener on <paramref name="port"/> holds the loopback address
-    /// only: a second loopback address (127.0.0.2) can still bind the same port,
-    /// which is impossible while a listener holds all interfaces.
-    /// </summary>
-    private static void AssertSecondLoopbackAddressIsFree(int port)
-    {
-        var probe = new TcpListener(IPAddress.Parse("127.0.0.2"), port);
-        try
-        {
-            probe.Start();
-        }
-        catch (SocketException ex)
-        {
-            Assert.Fail($"127.0.0.2:{port} should stay free in loopback-only mode but is occupied: {ex.Message}.");
-        }
-        finally
-        {
-            try { probe.Stop(); } catch { /* never started */ }
-        }
-    }
-
-    // ---------------------------------------------------------------------
-    // The setting defaults to false and existing JSON stays LAN
-    // ---------------------------------------------------------------------
-
     [Fact]
-    public void WebChatLoopbackOnly_DefaultsToFalse()
+    public void GetBindAddress_AlwaysBindsAllInterfaces()
     {
-        Assert.False(new AppSettings().WebChatLoopbackOnly);
+        Assert.Equal(IPAddress.Any, WebChatServer.GetBindAddress());
+        Assert.Equal(IPAddress.Any, WebChatServer.GetBindAddress(true));
     }
 
     [Fact]
-    public void WebChatLoopbackOnly_MissingFromExistingJson_LoadsAsFalse()
-    {
-        // A settings file saved before the property existed (no
-        // WebChatLoopbackOnly key) keeps the LAN behavior, exactly like the
-        // load path in SettingsService (case-insensitive System.Text.Json).
-        const string existingJson =
-            """
-            {
-              "WebChatEnabled": true,
-              "WebChatPort": 8081,
-              "WebChatUseHttps": false
-            }
-            """;
-
-        var loaded = JsonSerializer.Deserialize<AppSettings>(
-            existingJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-
-        Assert.NotNull(loaded);
-        Assert.False(loaded.WebChatLoopbackOnly);
-    }
-
-    [Fact]
-    public void WebChatLoopbackOnly_TrueRoundTripsThroughJson()
-    {
-        var settings = new AppSettings { WebChatLoopbackOnly = true };
-
-        var roundTripped = JsonSerializer.Deserialize<AppSettings>(
-            JsonSerializer.Serialize(settings),
-            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-
-        Assert.NotNull(roundTripped);
-        Assert.True(roundTripped.WebChatLoopbackOnly);
-    }
-
-    // ---------------------------------------------------------------------
-    // Pure bind-address selection
-    // ---------------------------------------------------------------------
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void GetBindAddress_MapsModeToLoopbackOrAny(bool loopbackOnly)
-    {
-        Assert.Equal(
-            loopbackOnly ? IPAddress.Loopback : IPAddress.Any,
-            WebChatServer.GetBindAddress(loopbackOnly));
-    }
-
-    // ---------------------------------------------------------------------
-    // A real loopback-only start reports 127.0.0.1 and stops cleanly
-    // ---------------------------------------------------------------------
-
-    [Fact]
-    public void TryStart_LoopbackOnly_ReportsLoopbackUrlAndStopsCleanly()
+    public void WebChatLoopbackOnly_SettingIsIgnored_ListenerStillBindsAllInterfaces()
     {
         var port = GetFreePort();
         var settings = LocalSettings(port);
@@ -189,63 +89,48 @@ public sealed class WebChatLoopbackTests
         Assert.True(server.TryStart(port, out var error));
         Assert.Equal("", error);
         Assert.True(server.IsRunning);
-        Assert.Equal(port, server.Port);
+        Assert.NotEqual("127.0.0.1", server.LanAddress);
 
-        // Loopback mode reports the loopback address instead of the LAN IP;
-        // URL scheme and port formatting are unchanged.
-        Assert.Equal("127.0.0.1", server.LanAddress);
-        Assert.Equal($"http://127.0.0.1:{port}", server.Url);
-
-        // The listener really holds 127.0.0.1 only (not all interfaces).
-        AssertSecondLoopbackAddressIsFree(port);
+        // Something else cannot bind 0.0.0.0:<port>: all interfaces are held.
+        var rival = new TcpListener(IPAddress.Any, port);
+        var held = false;
+        try
+        {
+            rival.Start();
+        }
+        catch (SocketException)
+        {
+            held = true;
+        }
+        finally
+        {
+            try { rival.Stop(); } catch { }
+        }
+        Assert.True(held, "Network chat should bind all interfaces even when the legacy loopback setting is true.");
 
         server.Stop();
-
-        // Stop reset the runtime bind state...
         Assert.False(server.IsRunning);
-        Assert.Equal(0, server.Port);
-        Assert.Null(server.LanAddress);
-        Assert.Null(server.Url);
-
-        // ...without mutating the persisted setting.
-        Assert.True(settings.WebChatLoopbackOnly);
-
-        // The listener was released, not abandoned.
-        AssertLoopbackPortIsFree(port);
+        AssertPortIsFree(port);
     }
 
-    // ---------------------------------------------------------------------
-    // The already-running no-op includes the bind mode
-    // ---------------------------------------------------------------------
-
     [Fact]
-    public void TryStart_BindModeChangeWhileRunning_RestartsInsteadOfNoOp()
+    public void LegacySettingsFile_ParsesWithoutBreaking()
     {
-        var port = GetFreePort();
-        var settings = LocalSettings(port);
-        settings.WebChatLoopbackOnly = true;
-        var logCalls = 0;
-        using var server = CreateServer(settings, log: _ => logCalls++);
+        const string existingJson =
+            """
+            {
+              "WebChatEnabled": true,
+              "WebChatPort": 8081,
+              "WebChatUseHttps": false,
+              "WebChatLoopbackOnly": true
+            }
+            """;
 
-        // Running loopback-only.
-        Assert.True(server.TryStart(port, out _));
-        Assert.Equal(1, logCalls);
+        var loaded = JsonSerializer.Deserialize<AppSettings>(
+            existingJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
 
-        // Same port, same mode: a true no-op, no Stop/rebind.
-        Assert.True(server.TryStart(port, out var sameError));
-        Assert.Equal("", sameError);
-        Assert.True(server.IsRunning);
-        Assert.Equal(port, server.Port);
-        Assert.Equal("127.0.0.1", server.LanAddress);
-        Assert.Equal(1, logCalls);
-
-        // Changing the mode through Settings (same port) must restart the
-        // listener just like an HTTPS or port change.
-        settings.WebChatLoopbackOnly = false;
-        Assert.True(server.TryStart(port, out var error));
-        Assert.Equal("", error);
-        Assert.Equal(2, logCalls); // stopped and rebound
-        Assert.True(server.IsRunning);
-        Assert.Equal(port, server.Port);
+        Assert.NotNull(loaded);
+        Assert.True(loaded.WebChatEnabled);
+        Assert.Equal(8081, loaded.WebChatPort);
     }
 }

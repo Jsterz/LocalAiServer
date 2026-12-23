@@ -138,9 +138,19 @@ public static partial class PcTools
         }
     }
 
-    public static string ListDirectory(string path)
+    public static string ListDirectory(string path) => ListDirectory(path, allowedRoots: null);
+
+    public static string ListDirectory(string path, IReadOnlyList<string>? allowedRoots)
     {
-        path = ResolveFolder(path);
+        if (allowedRoots is not null)
+        {
+            if (!TryResolveRestrictedPath(path, allowedRoots, out path, out var denied)) return denied;
+        }
+        else
+        {
+            path = ResolveFolder(path);
+        }
+
         if (!Directory.Exists(path)) return $"Error: folder not found: {path}";
 
         List<FileSystemInfo> entries;
@@ -172,9 +182,19 @@ public static partial class PcTools
         return header + "\n" + string.Join("\n", lines) + footer;
     }
 
-    public static string FindFiles(string folder, string pattern)
+    public static string FindFiles(string folder, string pattern) => FindFiles(folder, pattern, allowedRoots: null);
+
+    public static string FindFiles(string folder, string pattern, IReadOnlyList<string>? allowedRoots)
     {
-        folder = ResolveFolder(folder);
+        if (allowedRoots is not null)
+        {
+            if (!TryResolveRestrictedPath(folder, allowedRoots, out folder, out var denied)) return denied;
+        }
+        else
+        {
+            folder = ResolveFolder(folder);
+        }
+
         if (!Directory.Exists(folder)) return $"Error: folder not found: {folder}";
         if (string.IsNullOrWhiteSpace(pattern)) pattern = "*";
         pattern = pattern.Trim();
@@ -199,6 +219,7 @@ public static partial class PcTools
                 {
                     if (entry is FileInfo)
                     {
+                        if (allowedRoots is not null && (entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                         if (matcher.IsMatch(entry.Name))
                         {
                             results.Add(Path.Combine(dir, entry.Name));
@@ -208,6 +229,7 @@ public static partial class PcTools
                     else if (entry is DirectoryInfo)
                     {
                         if (SkippedFolders.Contains(entry.Name)) continue;
+                        if (allowedRoots is not null && (entry.Attributes & FileAttributes.ReparsePoint) != 0) continue;
                         pending.Push(Path.Combine(dir, entry.Name));
                     }
                 }
@@ -227,9 +249,19 @@ public static partial class PcTools
         return $"Files matching '{pattern}' under {folder}:\n" + string.Join("\n", results) + footer;
     }
 
-    public static string ReadTextFile(string path)
+    public static string ReadTextFile(string path) => ReadTextFile(path, allowedRoots: null);
+
+    public static string ReadTextFile(string path, IReadOnlyList<string>? allowedRoots)
     {
-        path = ResolvePath(path);
+        if (allowedRoots is not null)
+        {
+            if (!TryResolveRestrictedPath(path, allowedRoots, out path, out var denied)) return denied;
+        }
+        else
+        {
+            path = ResolvePath(path);
+        }
+
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return $"Error: file not found: {path}";
 
         var extension = Path.GetExtension(path);
@@ -2545,6 +2577,135 @@ public static partial class PcTools
     {
         if (string.IsNullOrWhiteSpace(path)) return "";
         return Environment.ExpandEnvironmentVariables(path.Trim().Trim('"'));
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="path"/> and verifies it is inside one of the configured
+    /// read-only folders (including subfolders). Used for LAN network chat PC file tools
+    /// so browser clients cannot read anything outside Models, Engines, Resources and
+    /// Training. Traversal (".."), environment expansion to another location, similarly
+    /// named sibling folders and reparse points/junctions are all rejected.
+    /// </summary>
+    internal static bool TryResolveRestrictedPath(
+        string? path,
+        IReadOnlyList<string> allowedRoots,
+        out string resolvedPath,
+        out string error)
+    {
+        resolvedPath = "";
+        error = "";
+        var roots = NormalizeAllowedRoots(allowedRoots);
+        if (roots.Count == 0)
+        {
+            error = "Error: access denied: no folders are configured for network chat read-only access.";
+            return false;
+        }
+
+        var allowedList = string.Join(", ", roots);
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            error = $"Error: a path is required. Network chat can only read inside: {allowedList}.";
+            return false;
+        }
+
+        string fullPath;
+        try
+        {
+            var expanded = ResolvePath(path);
+            fullPath = Path.GetFullPath(expanded);
+            fullPath = Path.TrimEndingDirectorySeparator(fullPath);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            error = $"Error: invalid path '{path}': {ex.Message}";
+            return false;
+        }
+
+        foreach (var root in roots)
+        {
+            if (!IsPathInsideRoot(fullPath, root)) continue;
+            if (PathTraversesReparsePoint(root, fullPath))
+            {
+                error = $"Error: access denied: '{fullPath}' goes through a symbolic link or junction outside the allowed folders ({allowedList}).";
+                return false;
+            }
+
+            resolvedPath = fullPath;
+            return true;
+        }
+
+        error = $"Error: access denied: '{fullPath}' is outside the folders network chat is allowed to read ({allowedList}).";
+        return false;
+    }
+
+    internal static List<string> NormalizeAllowedRoots(IReadOnlyList<string>? allowedRoots)
+    {
+        var roots = new List<string>();
+        if (allowedRoots is null) return roots;
+        foreach (var candidate in allowedRoots)
+        {
+            if (string.IsNullOrWhiteSpace(candidate)) continue;
+            try
+            {
+                var full = Path.TrimEndingDirectorySeparator(
+                    Path.GetFullPath(Environment.ExpandEnvironmentVariables(candidate.Trim().Trim('"'))));
+                if (full.Length > 0 && !roots.Contains(full, StringComparer.OrdinalIgnoreCase))
+                {
+                    roots.Add(full);
+                }
+            }
+            catch
+            {
+                // Ignore malformed configured folders; other roots still apply.
+            }
+        }
+        return roots;
+    }
+
+    private static bool IsPathInsideRoot(string fullPath, string root)
+    {
+        if (string.Equals(fullPath, root, StringComparison.OrdinalIgnoreCase)) return true;
+        var prefix = root.EndsWith(Path.DirectorySeparatorChar) || root.EndsWith(Path.AltDirectorySeparatorChar)
+            ? root
+            : root + Path.DirectorySeparatorChar;
+        return fullPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool PathTraversesReparsePoint(string root, string fullPath)
+    {
+        if (string.Equals(root, fullPath, StringComparison.OrdinalIgnoreCase)) return false;
+        string relative;
+        try
+        {
+            relative = Path.GetRelativePath(root, fullPath);
+        }
+        catch
+        {
+            return true;
+        }
+
+        if (relative == ".") return false;
+        if (relative.StartsWith("..", StringComparison.Ordinal)) return true;
+
+        var current = root;
+        foreach (var segment in relative.Split(
+                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            try
+            {
+                var attributes = File.GetAttributes(current);
+                if ((attributes & FileAttributes.ReparsePoint) != 0) return true;
+            }
+            catch
+            {
+                // The target may not exist yet; there is no reparse point to follow.
+                return false;
+            }
+        }
+
+        return false;
     }
 
     private static string FormatSize(long bytes)

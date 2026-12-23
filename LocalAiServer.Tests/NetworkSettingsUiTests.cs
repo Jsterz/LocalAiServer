@@ -1,16 +1,18 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Xml.Linq;
+using LocalAiServer.Models;
 using Xunit;
 
 namespace LocalAiServer.Tests;
 
 /// <summary>
-/// Source/XAML contract tests for the Network Chat settings card: the
-/// loopback-only checkbox and named firewall button exist and are wired, the
-/// main window persists and displays loopback mode, and the README documents
-/// loopback-only mode (127.0.0.1 URL, off by default, no firewall rule needed).
+/// Source/XAML contract tests for the Network Chat settings card: the old
+/// loopback-only, self-signed HTTPS and PC-read checkboxes are removed, network
+/// chat HTTPS is on by default via the local CA, the firewall button is always
+/// available, and the README documents the folder-limited read-only access.
 /// </summary>
 public sealed class NetworkSettingsUiTests
 {
@@ -21,77 +23,126 @@ public sealed class NetworkSettingsUiTests
     private static readonly string MainWindowCode = File.ReadAllText(Path.Combine(RepoRoot, "MainWindow.xaml.cs"));
     private static readonly string Readme = File.ReadAllText(Path.Combine(RepoRoot, "README.md"));
 
-    [Fact]
-    public void WebChatLoopbackCheck_ExistsInNetworkCard_AndUsesBehaviorHandlers()
+    [Theory]
+    [InlineData("WebChatLoopbackCheck")]
+    [InlineData("WebChatHttpsCheck")]
+    [InlineData("AllowBrowserPcReadCheck")]
+    public void RemovedNetworkChatCheckboxes_AreNotInMainWindow(string name)
     {
-        var checkBox = RequireNamedElement("WebChatLoopbackCheck");
-
-        Assert.Equal("BehaviorCheck_Changed", (string?)checkBox.Attribute("Checked"));
-        Assert.Equal("BehaviorCheck_Changed", (string?)checkBox.Attribute("Unchecked"));
-
-        var label = string.Join(" ",
-            new[] { (string?)checkBox.Attribute("Content"), (string?)checkBox.Attribute("Text") }
-                .Concat(checkBox.Descendants().Select(element => (string?)element.Attribute("Text"))));
-        Assert.Contains("Allow network chat on this PC only (127.0.0.1; no LAN access)", label);
-
-        var tooltip = (string?)checkBox.Attribute("ToolTip") ?? "";
-        Assert.Contains("Off by default", tooltip, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(MainWindowXaml.Descendants(),
+            element => (string?)element.Attribute(Xaml + "Name") == name);
     }
 
     [Fact]
-    public void WebChatLoopbackCheck_FollowsWebChatEnabledCheck()
+    public void RemovedLabels_AreNotInMainWindow()
     {
-        var enabled = RequireNamedElement("WebChatEnabledCheck");
-        var loopback = RequireNamedElement("WebChatLoopbackCheck");
+        var text = string.Join(" ", MainWindowXaml.Descendants()
+            .Select(element => (string?)element.Attribute("Text"))
+            .Where(value => value is not null));
 
-        var elements = MainWindowXaml.Descendants().ToList();
-        Assert.True(
-            elements.IndexOf(enabled) < elements.IndexOf(loopback),
-            "WebChatLoopbackCheck must appear after WebChatEnabledCheck in MainWindow.xaml.");
+        Assert.DoesNotContain("Allow network chat on this PC only (127.0.0.1; no LAN access)", text);
+        Assert.DoesNotContain("Use HTTPS (self-signed)", text);
+        Assert.DoesNotContain("Allow network chat to access this PC (read-only)", text);
     }
 
     [Fact]
-    public void AllowFirewallBtn_Exists_AndIsWiredToClickHandler()
+    public void AllowFirewallBtn_Exists_AndIsAlwaysEnabled()
     {
         var button = RequireNamedElement("AllowFirewallBtn");
 
         Assert.Equal("AllowFirewall_Click", (string?)button.Attribute("Click"));
         Assert.Contains("Windows Firewall", (string?)button.Attribute("Content") ?? "");
-    }
+        Assert.Contains("AllowFirewallBtn.IsEnabled = true;", MainWindowCode);
 
-    [Fact]
-    public void MainWindow_Code_WiresLoopbackSettingAndUi()
-    {
-        Assert.Contains("AllowFirewallBtn.IsEnabled = !settings.WebChatLoopbackOnly;", MainWindowCode);
-        Assert.Contains("WebChatLoopbackCheck.IsChecked = settings.WebChatLoopbackOnly;", MainWindowCode);
-        Assert.Contains("settings.WebChatLoopbackOnly = WebChatLoopbackCheck.IsChecked == true;", MainWindowCode);
-        Assert.Contains("settings.WebChatLoopbackOnly = defaults.WebChatLoopbackOnly;", MainWindowCode);
-        Assert.Contains("\"Local network chat: \"", MainWindowCode);
-        Assert.Contains("\"Network chat: \"", MainWindowCode);
-
-        // AllowFirewall_Click must bail out before elevation while loopback mode is active.
+        // No loopback-only early return remains in the firewall handler.
         var handlerStart = MainWindowCode.IndexOf("private void AllowFirewall_Click", StringComparison.Ordinal);
         Assert.True(handlerStart >= 0, "AllowFirewall_Click was not found in MainWindow.xaml.cs.");
-        var elevation = MainWindowCode.IndexOf("StartElevatedPowerShell(command)", handlerStart, StringComparison.Ordinal);
-        Assert.True(elevation > handlerStart, "AllowFirewall_Click must still call StartElevatedPowerShell.");
-        var loopbackGuard = MainWindowCode.IndexOf("WebChatLoopbackOnly", handlerStart, StringComparison.Ordinal);
-        Assert.True(
-            loopbackGuard > handlerStart && loopbackGuard < elevation,
-            "AllowFirewall_Click must check loopback mode and return before elevating.");
+        var handlerEnd = MainWindowCode.IndexOf("\n    }", handlerStart, StringComparison.Ordinal);
+        Assert.True(handlerEnd > handlerStart);
+        var handler = MainWindowCode[handlerStart..handlerEnd];
+        Assert.DoesNotContain("WebChatLoopbackOnly", handler);
+        Assert.Contains("StartElevatedPowerShell(command)", handler);
     }
 
     [Fact]
-    public void Readme_DocumentsLoopbackOnlyMode()
+    public void MainWindow_Code_RemovesOldSettingUiBindings()
+    {
+        Assert.DoesNotContain("WebChatLoopbackCheck", MainWindowCode);
+        Assert.DoesNotContain("WebChatHttpsCheck", MainWindowCode);
+        Assert.DoesNotContain("AllowBrowserPcReadCheck", MainWindowCode);
+        Assert.Contains("Network chat: \"", MainWindowCode);
+        Assert.Contains("LocalCertificateAuthority", MainWindowCode);
+    }
+
+    [Fact]
+    public void RestoreDefaultsEverything_ClearsTrustedLocalCa()
+    {
+        var handlerStart = MainWindowCode.IndexOf("private void RestoreDefaults_Click", StringComparison.Ordinal);
+        Assert.True(handlerStart >= 0, "RestoreDefaults_Click was not found in MainWindow.xaml.cs.");
+        var handlerEnd = MainWindowCode.IndexOf("\n    }", handlerStart, StringComparison.Ordinal);
+        Assert.True(handlerEnd > handlerStart);
+        var handler = MainWindowCode[handlerStart..handlerEnd];
+
+        Assert.Contains("ConfirmResult.Everything", handler);
+        Assert.Contains("ClearDefaultForCurrentUser", handler);
+        Assert.Contains("certificate store", handler);
+        var clearStart = handler.IndexOf("if (clearPermissions)", StringComparison.Ordinal);
+        var clearEnd = handler.IndexOf("LoadSettingsIntoPanel();", clearStart, StringComparison.Ordinal);
+        Assert.True(clearStart >= 0 && clearEnd > clearStart);
+        var clearBlock = handler[clearStart..clearEnd];
+        Assert.Contains("StartupManager.Apply", clearBlock);
+        Assert.Contains("RemoveAppFirewallRulesElevated()", clearBlock);
+        Assert.Contains("ClearDefaultForCurrentUser", clearBlock);
+    }
+
+    [Fact]
+    public void RestoreDefaults_ResetsEveryPersistedAppSetting()
+    {
+        var handlerStart = MainWindowCode.IndexOf("private void RestoreDefaults_Click", StringComparison.Ordinal);
+        Assert.True(handlerStart >= 0, "RestoreDefaults_Click was not found in MainWindow.xaml.cs.");
+        var handlerEnd = MainWindowCode.IndexOf("\n    }", handlerStart, StringComparison.Ordinal);
+        Assert.True(handlerEnd > handlerStart);
+        var handler = MainWindowCode[handlerStart..handlerEnd];
+
+        var resetStart = handler.IndexOf("settings.EngineKind = defaults.EngineKind;", StringComparison.Ordinal);
+        var resetEnd = handler.IndexOf("_currentHotkey = defaults.QuickChatHotkey;", resetStart, StringComparison.Ordinal);
+        Assert.True(resetStart >= 0 && resetEnd > resetStart);
+        var resetBlock = handler[resetStart..resetEnd];
+
+        var writableSettings = typeof(AppSettings)
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(property => property.CanWrite && property.SetMethod?.IsPublic == true)
+            .Select(property => property.Name)
+            .ToList();
+        Assert.NotEmpty(writableSettings);
+        foreach (var propertyName in writableSettings)
+        {
+            Assert.Contains($"settings.{propertyName} =", resetBlock);
+        }
+    }
+
+    [Fact]
+    public void AppSettings_HttpsDefaultsOn_AndLegacyTogglesAreIgnored()
+    {
+        var settings = new AppSettings();
+        Assert.True(settings.WebChatUseHttps);
+        Assert.False(settings.WebChatLoopbackOnly);
+        Assert.True(settings.AllowBrowserPcRead);
+    }
+
+    [Fact]
+    public void Readme_DocumentsHttpsLocalCaAndFolderLimitedReadOnlyAccess()
     {
         var normalized = string.Join(" ", Readme.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
-        Assert.Contains("loopback", normalized, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("127.0.0.1", normalized);
-        Assert.Contains("off by default", normalized, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("no Windows Firewall rule is needed", normalized, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains(
-            "Allow network chat on this PC only (127.0.0.1; no LAN access)",
-            normalized);
+        Assert.Contains("HTTPS", normalized, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("local CA", normalized, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Models", normalized);
+        Assert.Contains("Resources", normalized);
+        Assert.Contains("Training", normalized);
+        Assert.Contains("Engines", normalized);
+        Assert.DoesNotContain("Allow network chat on this PC only (127.0.0.1; no LAN access)", normalized);
+        Assert.DoesNotContain("Use HTTPS (self-signed)", normalized);
     }
 
     private static XElement RequireNamedElement(string name)

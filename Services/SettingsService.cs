@@ -174,6 +174,24 @@ public sealed class SettingsService
         }
 
         changed |= NormalizeTrainingFolder(settings);
+        // The old self-signed HTTPS checkbox is gone: network chat is always HTTPS
+        // (local CA) and LAN-accessible, so migrate older saved settings that turned
+        // either option off.
+        if (!settings.WebChatUseHttps)
+        {
+            settings.WebChatUseHttps = true;
+            changed = true;
+        }
+        if (settings.WebChatLoopbackOnly)
+        {
+            settings.WebChatLoopbackOnly = false;
+            changed = true;
+        }
+        if (!settings.AllowBrowserPcRead)
+        {
+            settings.AllowBrowserPcRead = true;
+            changed = true;
+        }
 
         // A models folder that doesn't exist on this machine (the engine/models
         // were moved into the runtime Models folder, or the old folder was

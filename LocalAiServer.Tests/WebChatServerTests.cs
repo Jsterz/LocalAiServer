@@ -47,14 +47,18 @@ public sealed class WebChatServerTests
     private static AppSettings LocalSettings(params int[] webPorts) => new()
     {
         AiSource = "Local",
-        Port = GetFreePortOtherThan(webPorts)
+        Port = GetFreePortOtherThan(webPorts),
+        // Most listener tests run without a certificate; HTTPS default tests inject
+        // their own certificate factory or local CA.
+        WebChatUseHttps = false
     };
 
     private static WebChatServer CreateServer(
         AppSettings settings,
         Func<int>? enginePortProvider = null,
         Func<string?, X509Certificate2>? certificateFactory = null,
-        Action<string>? log = null) =>
+        Action<string>? log = null,
+        LocalCertificateAuthority? certificateAuthority = null) =>
         new(
             settingsProvider: () => settings,
             stateProvider: () => ServerState.Stopped,
@@ -62,7 +66,8 @@ public sealed class WebChatServerTests
             resources: new ResourceStore(),
             log: log ?? (_ => { }),
             enginePortProvider: enginePortProvider,
-            certificateFactory: certificateFactory);
+            certificateFactory: certificateFactory,
+            certificateAuthority: certificateAuthority);
 
     /// <summary>
     /// A port the OS hands out as free right now: bind a probe listener on an
@@ -329,7 +334,8 @@ public sealed class WebChatServerTests
         var settings = new AppSettings
         {
             AiSource = "Local",
-            Port = GetFreePort()
+            Port = GetFreePort(),
+            WebChatUseHttps = false
         };
         var port = GetFreePortOtherThan(settings.Port);
         using var server = CreateServer(

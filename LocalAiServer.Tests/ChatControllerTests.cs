@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -67,8 +68,10 @@ public sealed class ChatControllerTests
     [Fact]
     public async Task BrowserReadTool_DirectoryListing_DoesNotRecordDesktopReplyState()
     {
+        using var models = new TestDirectory();
+        File.WriteAllText(Path.Combine(models.Path, "demo.txt"), "hello");
         var settingsService = new SettingsService();
-        settingsService.Settings.AllowBrowserPcRead = true;
+        settingsService.Settings.ModelsFolder = models.Path;
         using var server = new EngineServerManager();
         var controller = new ChatController(
             settingsService,
@@ -77,11 +80,13 @@ public sealed class ChatControllerTests
             () => "test-model",
             () => null,
             _ => { });
-        var call = new ToolCall("call-1", "list_directory", "{\"path\":\".\"}");
+        var call = new ToolCall("call-1", "list_directory",
+            System.Text.Json.JsonSerializer.Serialize(new { path = models.Path }));
 
         var result = await controller.ExecuteBrowserReadToolAsync(call, CancellationToken.None);
 
         Assert.False(result.Text.StartsWith("Error:", StringComparison.Ordinal), result.Text);
+        Assert.Contains("demo.txt", result.Text);
         Assert.False(controller.HasToolBoundaryForTest);
     }
 

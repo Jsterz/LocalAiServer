@@ -541,30 +541,12 @@
                                     <TextBlock Text="Allow network chat on this network" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
                                 </CheckBox>
 
-                                <CheckBox x:Name="WebChatLoopbackCheck"
-                                          Margin="0,12,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed"
-                                          ToolTip="Off by default. When on, network chat is served only at http://127.0.0.1:&lt;port&gt; on this PC; other devices on the LAN cannot connect and no Windows Firewall rule is needed.">
-                                    <TextBlock Text="Allow network chat on this PC only (127.0.0.1; no LAN access)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
+                                <TextBlock Margin="0,10,0,0"
+                                           Style="{StaticResource FieldLabel}"
+                                           TextWrapping="Wrap"
+                                           Text="Network chat always uses HTTPS with the app's trusted local CA certificate. Browser clients get read-only PC access limited to the Models, Engines, Resources and Training folders (including subfolders); they can never write, edit, delete, download, open, run or click anything. On other devices, open /ca.cer once to trust the local CA." />
 
-                                <CheckBox x:Name="WebChatHttpsCheck"
-                                          Margin="0,12,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Use HTTPS (self-signed)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
-
-                                <CheckBox x:Name="AllowBrowserPcReadCheck"
-                                          Margin="0,12,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed"
-                                          ToolTip="When on, LAN network chat gets the same read-only PC tools as desktop chat (system info, finding/reading files, display/window info, volume read, screenshots). Write, edit, delete, download, open, run and click/type tools stay unavailable over the network chat: read-only. Anyone who can open the network chat page can read files and see screenshots while this is on, so keep it off on untrusted networks.">
-                                    <TextBlock Text="Allow network chat to access this PC (read-only)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
-
-                                <TextBlock Text="Network chat port" Style="{StaticResource FieldLabel}" />
+                                <TextBlock Text="Network chat port" Style="{StaticResource FieldLabel}" Margin="2,12,0,5" />
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />

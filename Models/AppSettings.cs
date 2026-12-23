@@ -307,22 +307,24 @@ public sealed class AppSettings
     /// <summary>Port for the network chat page; kept distinct from the engine port (8080).</summary>
     public int WebChatPort { get; set; } = 8081;
 
-    /// <summary>Serve the browser page over HTTPS with a runtime-generated self-signed certificate (browsers warn once). Off by default.</summary>
-    public bool WebChatUseHttps { get; set; }
+    /// <summary>
+    /// Serve the browser page over HTTPS with a certificate signed by the app's
+    /// persistent local certificate authority (trusted in the current user's Root
+    /// store automatically on this PC, downloadable at /ca.cer for other devices).
+    /// On by default; the old self-signed HTTPS checkbox was removed.
+    /// </summary>
+    public bool WebChatUseHttps { get; set; } = true;
 
     /// <summary>
-    /// Serve the network chat on this PC only (http://127.0.0.1:&lt;see cref="WebChatPort"/&gt;)
-    /// instead of the whole LAN: the listener binds the loopback address, so other devices
-    /// on the network cannot connect. Off by default - existing LAN behavior and previously
-    /// saved settings files are unchanged.
+    /// Retained only so old LocalAiServer.json files still deserialize. Network chat
+    /// is always reachable from the LAN; loopback-only mode was removed from Settings.
     /// </summary>
     public bool WebChatLoopbackOnly { get; set; }
 
     /// <summary>
-    /// Let LAN network chat use the read-only PC tools (system_info, file listing/search/reading,
-    /// display/window info, volume read and screenshots). Write/edit/delete/download/open/run and
-    /// click/type/key tools are never offered to browser clients. On by default; turn off to keep
-    /// network chat to plain chat + web + Resources only.
+    /// Retained only so old LocalAiServer.json files still deserialize. Network chat
+    /// always has read-only PC access, limited to the configured Models, Engines,
+    /// Resources and Training folders (including subfolders).
     /// </summary>
     public bool AllowBrowserPcRead { get; set; } = true;
 

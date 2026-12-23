@@ -15,10 +15,11 @@ using Xunit;
 namespace LocalAiServer.Tests;
 
 /// <summary>
-/// Item 4 contract tests for LAN network chat and the Resources folder:
+/// contract tests for LAN network chat and the Resources folder:
 /// search_resources/read_resource are offered and execute through the shared ResourceStore
-/// snapshot even when AllowBrowserPcRead is off, and no write/edit/delete/download/open/run/
-/// click/type/key tool definition is ever offered to network chat.
+/// snapshot, read-only PC tools are always offered (their file access is folder-limited in
+/// ChatController), and no write/edit/delete/download/open/run/click/type/key tool
+/// definition is ever offered to network chat.
 /// </summary>
 public sealed class BrowserChatResourceTests
 {
@@ -32,13 +33,22 @@ public sealed class BrowserChatResourceTests
     };
 
     [Fact]
-    public void BrowserChat_OffersResourceAndWebTools_WhenPcReadIsOff_AndNoWriteOrActionTools()
+    public void BrowserChat_AlwaysOffersReadOnlyPcAndResourceAndWebTools_EvenWhenLegacyPcReadFlagIsOff()
     {
         var settings = new AppSettings { AllowBrowserPcRead = false };
 
         var names = ChatClient.BrowserToolNamesForTests(settings, hasResources: true);
 
-        Assert.Equal(new[] { "read_resource", "search_resources", "web_fetch", "web_search" }, names.OrderBy(n => n));
+        Assert.Contains("search_resources", names);
+        Assert.Contains("read_resource", names);
+        Assert.Contains("web_search", names);
+        Assert.Contains("web_fetch", names);
+        Assert.Contains("screenshot", names);
+        Assert.Contains("list_directory", names);
+        Assert.Contains("find_files", names);
+        Assert.Contains("read_text_file", names);
+        Assert.All(names, name => Assert.Contains(name, ChatClient.BrowserReadToolNames
+            .Append("search_resources").Append("read_resource").Append("web_search").Append("web_fetch")));
         Assert.All(ForbiddenBrowserChatTools, forbidden =>
             Assert.DoesNotContain(forbidden, names));
     }
@@ -64,13 +74,23 @@ public sealed class BrowserChatResourceTests
     }
 
     [Fact]
-    public void BrowserChat_WithoutResources_OffersOnlyWebTools()
+    public void BrowserChat_WithoutResources_StillOffersReadOnlyPcAndWebTools()
     {
         var settings = new AppSettings { AllowBrowserPcRead = false };
 
         var names = ChatClient.BrowserToolNamesForTests(settings, hasResources: false);
 
-        Assert.Equal(new[] { "web_fetch", "web_search" }, names.OrderBy(n => n));
+        Assert.Contains("web_search", names);
+        Assert.Contains("web_fetch", names);
+        Assert.Contains("screenshot", names);
+        Assert.Contains("list_directory", names);
+        Assert.Contains("read_text_file", names);
+        Assert.DoesNotContain("search_resources", names);
+        Assert.DoesNotContain("read_resource", names);
+        Assert.All(names, name => Assert.Contains(name, ChatClient.BrowserReadToolNames
+            .Append("web_search").Append("web_fetch")));
+        Assert.All(ForbiddenBrowserChatTools, forbidden =>
+            Assert.DoesNotContain(forbidden, names));
     }
 
     [Fact]
@@ -118,7 +138,8 @@ public sealed class BrowserChatResourceTests
                 .ToArray();
             Assert.Contains("search_resources", names);
             Assert.Contains("read_resource", names);
-            Assert.DoesNotContain("screenshot", names);
+            Assert.Contains("screenshot", names);
+            Assert.DoesNotContain("write_text_file", names);
             Assert.All(ForbiddenBrowserChatTools, forbidden =>
                 Assert.DoesNotContain(forbidden, names));
         }

@@ -749,12 +749,10 @@ public partial class StatusView : UserControl
         var settings = _settingsProvider();
         SetNetworkPill();
 
-        var pcNote = settings.AllowBrowserPcRead
-            ? "Note: Network chat clients can READ this PC (files/system info/screenshots) but never write, edit, delete, download, open, run or click (read-only)."
-            : "Note: Network chat PC reads are off in Settings; network chat clients get chat + web + resources only, no PC access.";
+        var pcNote = "Note: Network chat clients can READ this PC (read-only) and are limited to the configured Models, Engines, Resources and Training folders (including subfolders); they can never write, edit, delete, download, open, run or click.";
         if (_webChat.IsRunning)
         {
-            WebServingText.Text = $"Serving: {_webChat.Url ?? $"port {_webChat.Port}"} (Port {_webChat.Port}, {(settings.WebChatUseHttps ? "HTTPS" : "HTTP")})";
+            WebServingText.Text = $"Serving: {_webChat.Url ?? $"port {_webChat.Port}"} (Port {_webChat.Port}, {(settings.WebChatUseHttps ? "HTTPS, trusted local CA" : "HTTP")})";
             WebNoteText.Text = string.IsNullOrWhiteSpace(_webChat.Url)
                 ? pcNote
                 : $"Network chat clients connect at {_webChat.Url}. {pcNote}";
@@ -820,7 +818,7 @@ public partial class StatusView : UserControl
         var right = new StringBuilder();
         if (_webChat.IsRunning)
         {
-            left.AppendLine($"Serving: {_webChat.Url ?? $"port {_webChat.Port}"} (port {_webChat.Port}, {(settings.WebChatUseHttps ? "HTTPS, self-signed" : "HTTP")})");
+            left.AppendLine($"Serving: {_webChat.Url ?? $"port {_webChat.Port}"} (port {_webChat.Port}, {(settings.WebChatUseHttps ? "HTTPS, trusted local CA" : "HTTP")})");
             left.AppendLine($"Mode: {(settings.IsRemoteMode ? "remote API" : "local engine")}");
             right.AppendLine("Online mode (web search): on");
         }
