@@ -178,6 +178,9 @@ public partial class App
 
     protected override void OnExit(ExitEventArgs e)
     {
+        // Agent sandbox: stop every process the AI started (apps, browsers, opened
+        // files, games, command shells) before the app exits.
+        try { AgentProcessTracker.KillAll(); } catch { /* best effort on exit */ }
         Tray?.Dispose();
         _server?.Dispose();
         _singleInstanceMutex?.Dispose();

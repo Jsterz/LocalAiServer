@@ -115,10 +115,95 @@ public sealed class ModelDownloadServiceTests
 
         Assert.All(compatible, model => Assert.True(model.SizeGb <= budget, $"{model.Name} exceeds the budget."));
         var names = compatible.Select(m => m.Name).ToList();
-        Assert.Contains("Qwen3.8 27B (NVFP4)", names);
+        Assert.Contains("Gemma 4 26B-A4B (NVFP4 F8)", names);
+        Assert.Contains("Inkling 2 Mini (NVFP4)", names);
+        // Dense packs cannot spill weights to system RAM; they need enough VRAM.
+        Assert.DoesNotContain("Qwen3.8 27B (NVFP4)", names);
+        Assert.DoesNotContain("Muse Glimmer 1.5 30B (NVFP4)", names);
+        Assert.DoesNotContain("Gemma 4 31B (NVFP4 F8)", names);
         Assert.DoesNotContain("Qwen4 35B-A3B (NVFP4)", names);
         Assert.DoesNotContain("Qwen4 35B-A3B (MXFP8)", names);
+
+        // A workstation's VRAM fits the larger dense packs too.
+        var workstation = ModelCatalog.GetCompatibleModels(EngineKind.Basalt, 128, 64).Select(m => m.Name).ToList();
+        Assert.Contains("Qwen3.8 27B (NVFP4)", workstation);
+        Assert.Contains("Muse Glimmer 1.5 30B (NVFP4)", workstation);
+        Assert.Contains("Gemma 4 31B (NVFP4 F8)", workstation);
+    }
+
+    [Fact]
+    public void CompatibleModels_Basalt_DenseMuseNotOfferedOn16GbCard_AndLaunchIsBlocked()
+    {
+        // 32 GB RAM + 16 GB VRAM: MoE packs can spill experts to RAM, so the
+        // 32 GB Qwen4 reference model fits (and wins), while dense packs that
+        // exceed the card's VRAM (Muse 18 GB, Gemma 4 31B 24.3 GB) do not.
+        var compatible = ModelCatalog.GetCompatibleModels(EngineKind.Basalt, 32, 16);
+        var names = compatible.Select(m => m.Name).ToList();
+
+        Assert.Contains("Gemma 4 12B (F8)", names);
+        Assert.Contains("Gemma 4 26B-A4B (NVFP4 F8)", names);
+        Assert.Contains("Inkling 2 Mini (NVFP4)", names);
+        Assert.Contains("Muse Glimmer 1.5 30B (STQ 2.50bpw)", names);
+        Assert.Contains("Qwen4 35B-A3B (NVFP4)", names);
+        Assert.DoesNotContain("Muse Glimmer 1.5 30B (NVFP4)", names);
+        Assert.DoesNotContain("Gemma 4 31B (NVFP4 F8)", names);
+        Assert.DoesNotContain("Qwen3.8 27B (NVFP4)", names);
         Assert.DoesNotContain("Qwen3.6 35B-A3B (NVFP4)", names);
+        Assert.DoesNotContain("Mistral 5 Nano (MXFP4)", names);
+
+        var stq = ModelCatalog.FindCatalogModel(
+            EngineKind.Basalt, @"C:\Models\Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt");
+        Assert.NotNull(stq);
+        Assert.Equal("STQ 2.50bpw", stq!.Quant);
+        Assert.Equal(13305826627, stq.SizeBytes);
+        Assert.False(stq.CanOffloadToRam);
+        Assert.Contains("florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt", stq.Files[0].Url);
+        Assert.Null(ModelCatalog.LaunchBlockedReason(
+            EngineKind.Basalt, @"C:\Models\Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt", vramGb: 16));
+
+        var rec = ModelCatalog.Recommend(EngineKind.Basalt, 32, 16);
+        Assert.NotNull(rec);
+        Assert.Equal("Qwen4 35B-A3B (NVFP4)", rec!.Model.Name);
+        Assert.True(rec.FitsComfortably);
+
+        var muse = ModelCatalog.FindCatalogModel(EngineKind.Basalt, @"C:\Models\Muse-Glimmer-1.5-30B-NVFP4.basalt");
+        Assert.NotNull(muse);
+        Assert.False(muse!.CanOffloadToRam);
+        Assert.True(muse.RequiresVram);
+
+        // The dense model is explained instead of launching an engine that exits.
+        var blocked = ModelCatalog.LaunchBlockedReason(
+            EngineKind.Basalt, @"C:\Models\Muse-Glimmer-1.5-30B-NVFP4.basalt", vramGb: 16);
+        Assert.NotNull(blocked);
+        Assert.Contains("dense", blocked!, StringComparison.OrdinalIgnoreCase);
+
+        // Qwen4 is an MoE pack that works on this PC; never block it on size alone.
+        Assert.Null(ModelCatalog.LaunchBlockedReason(
+            EngineKind.Basalt, @"C:\Models\Qwen4-35B-A3B-NVFP4.basalt", vramGb: 16));
+        // A dense pack that does fit the card is allowed.
+        Assert.Null(ModelCatalog.LaunchBlockedReason(
+            EngineKind.Basalt, @"C:\Models\Gemma-4-12B-it-F8.basalt", vramGb: 16));
+    }
+
+    [Fact]
+    public void BuildDownloadList_RecommendedModelAlreadyInstalled_HasBothRecommendedAndInstalledFlags()
+    {
+        using var dir = new TestDirectory();
+        var name = "Qwen4-35B-A3B-NVFP4.basalt";
+        var path = Path.Combine(dir.Path, name);
+        File.WriteAllBytes(path, new byte[128]);
+
+        var items = ModelCatalog.BuildDownloadList(
+            EngineKind.Basalt, 32, 16, dir.Path,
+            fileLengthProvider: key => key == name && File.Exists(path)
+                ? ModelCatalog.FindCatalogFileSize(EngineKind.Basalt, name)
+                : new FileInfo(path).Length);
+
+        var row = Assert.Single(items, item => item.Model.Name == "Qwen4 35B-A3B (NVFP4)");
+        Assert.True(row.IsRecommended);
+        Assert.True(row.IsInstalled);
+        Assert.False(row.IsInstalledOnly);
+        Assert.Single(items, item => item.IsRecommended);
     }
 
     [Fact]
@@ -483,6 +568,38 @@ public sealed class ModelDownloadServiceTests
     // ---------------------------------------------------------------------
     // Download list (compatible catalog + installed models, no duplicates)
     // ---------------------------------------------------------------------
+
+    [Fact]
+    public void BuildDownloadList_HidesInstalledIncompatibleCatalogModel_AndShowsCompatibleCompressedModel()
+    {
+        using var dir = new TestDirectory();
+        var oldMuse = "Muse-Glimmer-1.5-30B-NVFP4.basalt";
+        var stqMuse = "Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt";
+        var oldMusePath = Path.Combine(dir.Path, oldMuse);
+        File.WriteAllBytes(oldMusePath, new byte[128]);
+
+        var items = ModelCatalog.BuildDownloadList(
+            EngineKind.Basalt, 32, 16, dir.Path,
+            fileLengthProvider: name => name == oldMuse && File.Exists(oldMusePath)
+                ? ModelCatalog.FindCatalogFileSize(EngineKind.Basalt, oldMuse)
+                : 128);
+
+        // The uncompressed Muse NVFP4 pack exceeds this card's VRAM and must not
+        // appear in the download list even when its file is already in Models.
+        Assert.DoesNotContain(items, item =>
+            item.Model.Name == "Muse Glimmer 1.5 30B (NVFP4)" ||
+            Path.GetFileName(item.Model.Name) == oldMuse);
+
+        // The compressed STQ pack fits 16 GB VRAM and is offered for download.
+        var stq = Assert.Single(items, item => item.Model.Name == "Muse Glimmer 1.5 30B (STQ 2.50bpw)");
+        Assert.False(stq.IsInstalled);
+        Assert.Equal(stqMuse, Path.GetFileName(stq.Model.Files[0].FileName));
+
+        // Every catalog row in the list fits this hardware and exactly one is recommended.
+        Assert.All(items.Where(i => !i.Model.Id.StartsWith("installed:", StringComparison.Ordinal)),
+            item => Assert.True(ModelCatalog.FitsMemory(item.Model, 32, 16)));
+        Assert.Single(items, item => item.IsRecommended);
+    }
 
     [Fact]
     public void BuildDownloadList_MarksRecommendedAndInstalled_WithoutDuplicates()

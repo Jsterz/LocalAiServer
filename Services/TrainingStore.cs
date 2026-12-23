@@ -171,6 +171,29 @@ public sealed class TrainingStore
         "just", "some", "any", "use", "using", "task"
     };
 
+    // Request words too generic to identify a task on their own. Matching only these
+    // (for example "play", "my", "playlist") must not inject a skill learned for a
+    // different subject (anime vs disney); at least one distinctive word must match.
+    private static readonly HashSet<string> GenericRequestWords = new(StringComparer.Ordinal)
+    {
+        "play", "open", "start", "run", "show", "watch", "listen", "find", "search", "look",
+        "get", "set", "make", "create", "add", "remove", "delete", "turn", "go", "click",
+        "type", "press", "select", "choose", "browse", "visit", "load", "download", "install",
+        "launch", "using", "list", "check", "tell", "ask", "give", "send", "save", "close",
+        "stop", "my", "me", "please", "can", "could", "would", "should", "want", "need",
+        "like", "let", "from", "with", "for", "on", "in", "at", "to", "of", "the", "a", "an",
+        "and", "or", "then", "this", "that", "it", "its", "new", "latest", "current", "today",
+        "now", "again", "one", "some", "any", "all", "playlist", "video", "song", "songs",
+        "music", "file", "files", "folder", "page", "site", "website", "tab", "window", "app",
+        "screen", "browser"
+    };
+
+    private static bool IsDistinctiveRequestToken(string token) =>
+        token.Length >= 3 && !GenericRequestWords.Contains(token);
+
+    private static bool HasDistinctiveRequestToken(string? text) =>
+        Tokenize(text).Any(IsDistinctiveRequestToken);
+
     private sealed record Loaded<T>(T Record, string Path);
 
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -686,12 +709,19 @@ public sealed class TrainingStore
         var metaTokens = new HashSet<string>(Tokenize(metaText));
         var phrase = combined.ToLowerInvariant();
 
+        // A skill matches only when the request shares at least one distinctive word
+        // (not just generic verbs like play/open/my/playlist). Without this, "play my
+        // disney playlist" matched the anime-playlist skill through play/my/playlist and
+        // injected the wrong recipe. Phrase containment is likewise gated so a generic
+        // prefix cannot match a longer stored example/title.
+        var hasDistinctiveQuery = HasDistinctiveRequestToken(combined);
         var phraseStrong = false;
         var intentLower = (skill.IntentKey ?? "").ToLowerInvariant();
-        if (intentLower.Length >= 4 && phrase.Contains(intentLower, StringComparison.Ordinal)) phraseStrong = true;
+        if (hasDistinctiveQuery && intentLower.Length >= 4 && phrase.Contains(intentLower, StringComparison.Ordinal)) phraseStrong = true;
         var titleLower = (skill.Title ?? "").ToLowerInvariant();
-        if (!phraseStrong && titleLower.Length >= 4 && (phrase.Contains(titleLower, StringComparison.Ordinal) ||
-                                                        (phrase.Length >= 6 && titleLower.Contains(phrase, StringComparison.Ordinal))))
+        if (!phraseStrong && hasDistinctiveQuery && titleLower.Length >= 4 &&
+            (phrase.Contains(titleLower, StringComparison.Ordinal) ||
+             (phrase.Length >= 6 && titleLower.Contains(phrase, StringComparison.Ordinal))))
         {
             phraseStrong = true;
         }
@@ -699,8 +729,9 @@ public sealed class TrainingStore
         if (!phraseStrong)
         {
             var patternLower = (skill.IntentPattern ?? "").ToLowerInvariant();
-            if (patternLower.Length >= 4 && (phrase.Contains(patternLower, StringComparison.Ordinal) ||
-                                             (phrase.Length >= 4 && patternLower.Contains(phrase, StringComparison.Ordinal))))
+            if (hasDistinctiveQuery && patternLower.Length >= 4 &&
+                (phrase.Contains(patternLower, StringComparison.Ordinal) ||
+                 (phrase.Length >= 4 && patternLower.Contains(phrase, StringComparison.Ordinal))))
             {
                 phraseStrong = true;
             }
@@ -711,8 +742,9 @@ public sealed class TrainingStore
             foreach (var example in skill.ExampleRequests ?? new List<string>())
             {
                 var lower = (example ?? "").ToLowerInvariant().Trim();
-                if (lower.Length >= 4 && (phrase.Contains(lower, StringComparison.Ordinal) ||
-                                          (phrase.Length >= 4 && lower.Contains(phrase, StringComparison.Ordinal))))
+                if (hasDistinctiveQuery && lower.Length >= 4 &&
+                    (phrase.Contains(lower, StringComparison.Ordinal) ||
+                     (phrase.Length >= 4 && lower.Contains(phrase, StringComparison.Ordinal))))
                 {
                     phraseStrong = true;
                     break;
@@ -721,6 +753,7 @@ public sealed class TrainingStore
         }
 
         var matched = 0;
+        var distinctiveMatched = 0;
         var score = 0;
         var matchedTokenInMeta = false;
         foreach (var token in queryTokens)
@@ -730,6 +763,7 @@ public sealed class TrainingStore
             if (inMetaTokens || contains)
             {
                 matched++;
+                if (IsDistinctiveRequestToken(token)) distinctiveMatched++;
                 score += token.Length >= 5 ? 3 : 2;
                 if (inMetaTokens) score += 2;
                 if (inMetaTokens && token.Length >= 4) matchedTokenInMeta = true;
@@ -738,8 +772,9 @@ public sealed class TrainingStore
 
         score += matched * matched;
         if (phraseStrong) score += 20;
-        var strong = phraseStrong || matched >= 2 ||
-                     (matched == 1 && queryTokens.Count == 1 && matchedTokenInMeta);
+        var strong = phraseStrong ||
+                     (matched >= 2 && distinctiveMatched >= 1) ||
+                     (matched == 1 && queryTokens.Count == 1 && matchedTokenInMeta && distinctiveMatched >= 1);
         return (score, strong);
     }
 
@@ -750,13 +785,15 @@ public sealed class TrainingStore
         var metaTokens = new HashSet<string>(Tokenize(metaText));
         var phrase = combined.ToLowerInvariant();
 
+        var hasDistinctiveQuery = HasDistinctiveRequestToken(combined);
         var phraseStrong = false;
         var intentLower = (reflection.IntentKey ?? "").ToLowerInvariant();
-        if (intentLower.Length >= 4 && phrase.Contains(intentLower, StringComparison.Ordinal)) phraseStrong = true;
+        if (hasDistinctiveQuery && intentLower.Length >= 4 && phrase.Contains(intentLower, StringComparison.Ordinal)) phraseStrong = true;
         var lessonLower = (reflection.Lesson ?? "").ToLowerInvariant();
-        if (!phraseStrong && lessonLower.Length >= 6 && phrase.Contains(lessonLower, StringComparison.Ordinal)) phraseStrong = true;
+        if (!phraseStrong && hasDistinctiveQuery && lessonLower.Length >= 6 && phrase.Contains(lessonLower, StringComparison.Ordinal)) phraseStrong = true;
 
         var matched = 0;
+        var distinctiveMatched = 0;
         var score = 0;
         var matchedTokenInMeta = false;
         foreach (var token in queryTokens)
@@ -766,6 +803,7 @@ public sealed class TrainingStore
             if (inMetaTokens || contains)
             {
                 matched++;
+                if (IsDistinctiveRequestToken(token)) distinctiveMatched++;
                 score += token.Length >= 5 ? 3 : 2;
                 if (inMetaTokens) score += 2;
                 if (inMetaTokens && token.Length >= 4) matchedTokenInMeta = true;
@@ -774,8 +812,9 @@ public sealed class TrainingStore
 
         score += matched * matched;
         if (phraseStrong) score += 20;
-        var strong = phraseStrong || matched >= 2 ||
-                     (matched == 1 && queryTokens.Count == 1 && matchedTokenInMeta);
+        var strong = phraseStrong ||
+                     (matched >= 2 && distinctiveMatched >= 1) ||
+                     (matched == 1 && queryTokens.Count == 1 && matchedTokenInMeta && distinctiveMatched >= 1);
         return (score, strong);
     }
 

@@ -336,14 +336,9 @@
                 </Grid>
 
                 <ScrollViewer x:Name="SettingsScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalContentAlignment="Top" PreviewMouseWheel="PageScrollViewer_PreviewMouseWheel">
-                    <local:ResponsiveCardPanel Margin="0,0,10,0"
-                                               MinColumnWidth="380"
-                                               MaxColumnWidth="560"
-                                               MaxColumns="4"
-                                               BalanceRows="True"
-                                               ColumnGap="14">
+                    <local:ResponsiveCardPanel Style="{StaticResource CardPanelLayout}">
                         <!-- ===== Startup & Window ===== -->
-                        <Border local:ResponsiveCardPanel.Order="0" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border local:ResponsiveCardPanel.Order="0" Style="{StaticResource AppCard}">
                             <StackPanel>
                                 <TextBlock Text="STARTUP &amp; WINDOW" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
@@ -405,9 +400,43 @@
                         </Border>
 
                         <!-- ===== General (formerly System Operation) ===== -->
-                        <Border local:ResponsiveCardPanel.Order="1" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border local:ResponsiveCardPanel.Order="1" Style="{StaticResource AppCard}">
                             <StackPanel>
                                 <TextBlock Text="GENERAL" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
+
+                                <CheckBox x:Name="BypassConfirmationsCheck"
+                                          Margin="0,0,0,0"
+                                          Checked="BehaviorCheck_Changed"
+                                          Unchecked="BehaviorCheck_Changed">
+                                    <TextBlock Text="Run task actions without asking for permission (not recommended)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                        <TextBlock Text="Agent inactivity timeout (seconds)" Style="{StaticResource FieldLabel}" />
+                                        <TextBox x:Name="AgentTimeLimitBox"
+                                                 TextChanged="NumericSetting_TextChanged"
+                                                 LostFocus="NumericSetting_LostFocus"
+                                                 ToolTip="How long a tool-using (agent) task in desktop chat may go without progress before it is stopped, so tasks cannot loop or stall forever. Progress means a plan step changing status (set_plan/update_plan: in-progress, done, failed, blocked) or an action tool succeeding (open/click/type/run/write…); each resets the countdown shown above the chat composer. Read-only checks (screenshots, listing, reading) do not reset it. 0 = no limit; when set, minimum is 5 seconds. The clock runs while approval dialogs are open, but a step you already approved still finishes." />
+                                    </StackPanel>
+                                </Grid>
+
+                                <TextBlock Text="System prompt" Style="{StaticResource FieldLabel}" />
+                                <TextBox x:Name="SystemPromptBox"
+                                         Style="{StaticResource MultilineTextBox}"
+                                         LostFocus="SystemPromptBox_LostFocus"
+                                         MinHeight="70" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- ===== Directory ===== -->
+                        <Border local:ResponsiveCardPanel.Order="2" Style="{StaticResource AppCard}">
+                            <StackPanel>
+                                <TextBlock Text="DIRECTORY" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
                                 <TextBlock Text="AI engine folder" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
                                 <Grid>
@@ -499,38 +528,11 @@
                                                Margin="12,0,0,0"
                                                Text="0 skills, 0 reflections" />
                                 </Grid>
-
-                                <CheckBox x:Name="BypassConfirmationsCheck"
-                                          Margin="0,14,0,0"
-                                          Checked="BehaviorCheck_Changed"
-                                          Unchecked="BehaviorCheck_Changed">
-                                    <TextBlock Text="Run task actions without asking for permission (not recommended)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
-                                </CheckBox>
-
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-
-                                    <StackPanel Grid.Column="0" Margin="0,0,10,0">
-                                        <TextBlock Text="Agent inactivity timeout (seconds)" Style="{StaticResource FieldLabel}" />
-                                        <TextBox x:Name="AgentTimeLimitBox"
-                                                 TextChanged="NumericSetting_TextChanged"
-                                                 LostFocus="NumericSetting_LostFocus"
-                                                 ToolTip="How long a tool-using (agent) task in desktop chat may go without progress before it is stopped, so tasks cannot loop or stall forever. Progress means a plan step changing status (set_plan/update_plan: in-progress, done, failed, blocked) or an action tool succeeding (open/click/type/run/write…); each resets the countdown shown above the chat composer. Read-only checks (screenshots, listing, reading) do not reset it. 0 = no limit; when set, minimum is 5 seconds. The clock runs while approval dialogs are open, but a step you already approved still finishes." />
-                                    </StackPanel>
-                                </Grid>
-
-                                <TextBlock Text="System prompt" Style="{StaticResource FieldLabel}" />
-                                <TextBox x:Name="SystemPromptBox"
-                                         Style="{StaticResource MultilineTextBox}"
-                                         LostFocus="SystemPromptBox_LostFocus"
-                                         MinHeight="70" />
                             </StackPanel>
                         </Border>
 
                         <!-- ===== Network Chat ===== -->
-                        <Border local:ResponsiveCardPanel.Order="2" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border local:ResponsiveCardPanel.Order="3" Style="{StaticResource AppCard}">
                             <StackPanel>
                                 <TextBlock Text="NETWORK CHAT" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
@@ -625,24 +627,14 @@
                 </Grid>
 
                 <ScrollViewer x:Name="AiScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalContentAlignment="Top" PreviewMouseWheel="PageScrollViewer_PreviewMouseWheel">
-                    <local:ResponsiveCardPanel Margin="0,0,10,0"
-                                               MinColumnWidth="380"
-                                               MaxColumnWidth="560"
-                                               MaxColumns="4"
-                                               BalanceRows="True"
-                                               ColumnGap="14">
+                    <local:ResponsiveCardPanel Style="{StaticResource CardPanelLayout}">
                         <!-- ===== Provider ===== -->
-                        <Border local:ResponsiveCardPanel.Order="0" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border local:ResponsiveCardPanel.Order="0" Style="{StaticResource AppCard}">
                             <StackPanel>
                                 <TextBlock Text="PROVIDER" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
                                 <StackPanel x:Name="EngineInstallCard">
-                                    <TextBlock Text="LOCAL ENGINES" Style="{StaticResource FieldLabel}" FontWeight="SemiBold" Margin="0,0,0,4" />
-                                    <TextBlock Text="Install an engine into the AI engine folder set in Settings → General. The app downloads the official release and installs it there."
-                                               FontSize="11.5"
-                                               Foreground="{DynamicResource LabelBrush}"
-                                               TextWrapping="Wrap"
-                                               Margin="0,0,0,12" />
+                                    <TextBlock Text="LOCAL ENGINES" Style="{StaticResource FieldLabel}" FontWeight="SemiBold" Margin="0,0,0,12" />
 
                                     <Grid Margin="0,0,0,12">
                                         <Grid.ColumnDefinitions>
@@ -732,23 +724,9 @@
 
                                 <StackPanel x:Name="RemotePanel">
                                     <TextBlock Text="Provider" Style="{StaticResource FieldLabel}" />
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <ComboBox x:Name="RemoteProviderCombo"
-                                                  Grid.Column="0"
-                                                  SelectionChanged="RemoteProviderCombo_SelectionChanged"
-                                                  ToolTip="OpenAI-compatible provider preset. Choosing one fills in its base URL." />
-                                        <Button x:Name="AutoContextBtn" Grid.Column="1"
-                                                Content="Auto"
-                                                Style="{StaticResource BaseButton}"
-                                                MinWidth="96"
-                                                Margin="8,0,0,0"
-                                                Click="AutoContext_Click"
-                                                ToolTip="Calculate the best max context and max tokens for this PC's RAM and VRAM." />
-                                    </Grid>
+                                    <ComboBox x:Name="RemoteProviderCombo"
+                                              SelectionChanged="RemoteProviderCombo_SelectionChanged"
+                                              ToolTip="OpenAI-compatible provider preset. Choosing one fills in its base URL." />
 
                                     <TextBlock Text="API base URL" Style="{StaticResource FieldLabel}" />
                                     <TextBox x:Name="RemoteBaseUrlBox"
@@ -807,7 +785,7 @@
                         </Border>
 
                         <!-- ===== Models & Connection ===== -->
-                        <Border local:ResponsiveCardPanel.Order="1" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <Border local:ResponsiveCardPanel.Order="1" Style="{StaticResource AppCard}">
                             <StackPanel>
                                 <TextBlock Text="MODELS &amp; CONNECTION" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
@@ -865,7 +843,10 @@
                                                   SelectionChanged="ModelCombo_SelectionChanged">
                                             <ComboBox.ItemTemplate>
                                                 <DataTemplate>
-                                                    <TextBlock Text="{Binding Display}" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="{Binding Display}"
+                                                               TextTrimming="CharacterEllipsis"
+                                                               TextWrapping="NoWrap"
+                                                               ToolTip="{Binding Display}" />
                                                 </DataTemplate>
                                             </ComboBox.ItemTemplate>
                                         </ComboBox>
@@ -920,55 +901,15 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- ===== Generation & Context ===== -->
-                        <Border local:ResponsiveCardPanel.Order="2" Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                        <!-- ===== Generation ===== -->
+                        <Border local:ResponsiveCardPanel.Order="2" Style="{StaticResource AppCard}">
                             <StackPanel>
-                                <TextBlock Text="GENERATION &amp; CONTEXT" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
+                                <TextBlock Text="GENERATION" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
 
-                                <Grid Margin="0,0,0,0">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="*" />
-                                    </Grid.ColumnDefinitions>
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                        <RowDefinition Height="Auto" />
-                                    </Grid.RowDefinitions>
-
-                                    <TextBlock x:Name="ContextLabel" Text="Max context" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="0" Margin="2,0,10,5" />
-                                    <TextBlock x:Name="MaxTokensLabel" Text="Max tokens" Style="{StaticResource FieldLabel}" Grid.Row="0" Grid.Column="1" Margin="2,0,0,5" />
-
-                                    <ComboBox x:Name="ContextCombo" Grid.Row="1" Grid.Column="0" Margin="0,0,10,0"
-                                              SelectionChanged="ContextCombo_SelectionChanged"
-                                              ToolTip="Applied when the server starts: stop the server to change it." />
-                                    <ComboBox x:Name="MaxTokensCombo" Grid.Row="1" Grid.Column="1" Margin="0"
-                                              SelectionChanged="MaxTokensCombo_SelectionChanged" />
-                                    <TextBlock x:Name="ContextRecommendationText" Grid.Row="2" Grid.Column="0"
-                                               FontSize="10.5" TextWrapping="Wrap"
-                                               Foreground="{DynamicResource MutedBrush}"
-                                               Margin="2,6,10,0" Text="Checking PC…" />
-                                    <TextBlock x:Name="MaxTokensRecommendationText" Grid.Row="2" Grid.Column="1"
-                                               FontSize="10.5" TextWrapping="Wrap"
-                                               Foreground="{DynamicResource MutedBrush}"
-                                               Margin="2,6,0,0" Text="Checking PC…" />
-                                </Grid>
-
-                                <TextBlock x:Name="TempLabel" Text="Temperature (0 - 2)" Style="{StaticResource FieldLabel}" Margin="2,12,0,5" />
+                                <TextBlock x:Name="TempLabel" Text="Temperature (0 - 2)" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
                                 <TextBox x:Name="TempBox"
                                          TextChanged="NumericSetting_TextChanged"
                                          LostFocus="NumericSetting_LostFocus" />
-
-                                <StackPanel x:Name="KvFormatPanel" Margin="0,12,0,0">
-                                    <TextBlock Text="KV cache format (Basalt)" Style="{StaticResource FieldLabel}" Margin="2,0,0,5" />
-                                    <ComboBox x:Name="KvFormatCombo"
-                                              SelectionChanged="KvFormatCombo_SelectionChanged"
-                                              ToolTip="Applied when the server starts. int8 is the default; nvfp4 uses about 40% less KV memory, leaving more GPU memory for experts at long context." />
-                                    <TextBlock FontSize="10.5" TextWrapping="Wrap"
-                                               Foreground="{DynamicResource MutedBrush}"
-                                               Margin="2,6,0,0"
-                                               Text="int8 = default; nvfp4 = smaller KV cache, more experts stay on the GPU at long context." />
-                                </StackPanel>
                             </StackPanel>
                         </Border>
 
@@ -1029,13 +970,8 @@
                 </Grid>
 
                 <ScrollViewer x:Name="AboutScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PreviewMouseWheel="PageScrollViewer_PreviewMouseWheel">
-                    <local:ResponsiveCardPanel Margin="0,0,10,0"
-                                               MinColumnWidth="380"
-                                               MaxColumnWidth="560"
-                                               MaxColumns="4"
-                                               BalanceRows="True"
-                                               ColumnGap="14">
-                        <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="14,12" Margin="0,0,0,14">
+                    <local:ResponsiveCardPanel Style="{StaticResource CardPanelLayout}">
+                        <Border Style="{StaticResource AppCard}">
                             <StackPanel>
                                 <Grid>
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -1064,34 +1000,35 @@
                             </StackPanel>
                         </Border>
 
-                        <Border x:Name="HealthCheckCard"
-                                Background="{DynamicResource CardSurfaceBrush}"
-                                BorderBrush="{DynamicResource BorderBrush}"
-                                BorderThickness="1"
-                                CornerRadius="10"
-                                Padding="14,12"
-                                Margin="0,0,0,14">
+                        <Border x:Name="MaintenanceCard"
+                                Style="{StaticResource AppCard}">
                             <StackPanel>
-                                <TextBlock Text="HEALTH CHECK" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
-                                <TextBlock Text="Check that the model download links are still available. Engine downloads are fetched live from GitHub, so they stay current."
+                                <TextBlock Text="MAINTENANCE" Style="{StaticResource SectionLabel}" Margin="0,0,0,12" />
+                                <TextBlock Text="Check installed AI engines for newer releases. Engine versions are fetched live from GitHub."
                                            FontSize="11.5"
                                            Foreground="{DynamicResource LabelBrush}"
                                            TextWrapping="Wrap"
                                            Margin="0,0,0,12" />
-                                <Button x:Name="HealthCheckButton"
-                                        Content="Health check"
-                                        Style="{StaticResource AccentButton}"
-                                        HorizontalAlignment="Left"
-                                        Padding="16,7"
-                                        FontWeight="SemiBold"
-                                        MinWidth="130"
-                                        Click="HealthCheck_Click"
-                                        ToolTip="Check that the model download links are still available." />
-                                <TextBlock x:Name="HealthCheckStatusText"
-                                           FontSize="11.5"
-                                           Foreground="{DynamicResource LabelBrush}"
-                                           TextWrapping="Wrap"
-                                           Margin="0,12,0,0" />
+                                <StackPanel Orientation="Horizontal">
+                                    <Button x:Name="CheckUpdatesButton"
+                                            Content="Check for updates"
+                                            Style="{StaticResource AccentButton}"
+                                            Padding="16,7"
+                                            FontWeight="SemiBold"
+                                            MinWidth="150"
+                                            Click="CheckUpdates_Click"
+                                            ToolTip="Check the installed Basalt, llama.cpp and Strata engines for newer releases, and check the model download links." />
+                                    <CheckBox x:Name="AutoCheckUpdatesCheck"
+                                              Margin="14,0,0,0"
+                                              VerticalAlignment="Center"
+                                              Checked="BehaviorCheck_Changed"
+                                              Unchecked="BehaviorCheck_Changed"
+                                              ToolTip="Automatically download and install newer engine releases when the app starts, without asking.">
+                                        <TextBlock Text="Auto update on start-up"
+                                                   Foreground="{DynamicResource LabelBrush}"
+                                                   TextWrapping="Wrap" />
+                                    </CheckBox>
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 

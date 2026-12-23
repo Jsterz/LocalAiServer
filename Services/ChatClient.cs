@@ -152,6 +152,19 @@ public sealed class ChatClient : IDisposable
     // long task cannot exhaust the whole reply's budget in its first stops.
     private const int MaxPlanNudges = 3;
 
+    // Loop circuit-breaker for guarded/refused calls (see StreamRoundsAsync): a reply
+    // where this many actions fail or are refused in a row with no progress gets a
+    // warning, and this many stops the task early instead of burning the whole
+    // inactivity timeout repeating blocked calls.
+    private const int StallWarningThreshold = 3;
+    private const int StallStopThreshold = 5;
+
+    // Maximum fraction of a small/medium context window the serialized tool schemas
+    // may occupy before their prose descriptions are shortened. On a 16k window the
+    // full desktop schemas alone were ~8.6k tokens (~52%), leaving almost no room for
+    // a screenshot, thinking and the answer.
+    private const double ToolSchemaBudgetFraction = 0.35;
+
     // Fraction of the context a request's prompt may use before old tool output is
     // compacted. Keeps roughly a third of the window available for the answer.
     private const double CompactionThreshold = 0.65;
@@ -192,11 +205,20 @@ public sealed class ChatClient : IDisposable
     /// </summary>
     public static readonly IReadOnlySet<string> BrowserReadToolNames = new HashSet<string>(StringComparer.Ordinal)
     {
-        "system_info", "list_directory", "find_files", "read_text_file", "list_bookmarks", "list_history",
+        "system_info", "list_directory", "find_files", "read_text_file", "get_file_info",
+        "search_text_files", "list_processes", "list_bookmarks", "list_history",
         "display_info", "list_windows", "get_volume", "screenshot"
     };
 
     private readonly HttpClient _http;
+
+    /// <summary>
+    /// True when the most recent streamed reply was stopped by the loop circuit-breaker
+    /// (repeated/refused tool calls with no progress) rather than finishing normally.
+    /// ChatController reads this after the stream ends so the task is classified as
+    /// failed and keeps its compact continuation summary.
+    /// </summary>
+    internal bool LastReplyStalled { get; private set; }
 
     private static readonly object[] PcToolDefinitions =
     [
@@ -300,6 +322,61 @@ public sealed class ChatClient : IDisposable
             type = "function",
             function = new
             {
+                name = "get_file_info",
+                description = "Get metadata for one file or folder on the user's PC: full path, size, created/modified/accessed timestamps, attributes and read-only state. READ-ONLY.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { path = new { type = "string", description = "Full path of the file or folder" } },
+                    required = new[] { "path" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "search_text_files",
+                description = "Search the text contents of files under a folder on the user's PC and return matching file:line snippets. Use this to find code, logs, notes or configuration by content before reading whole files; results are bounded. READ-ONLY.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        folder = new { type = "string", description = "Folder to search recursively" },
+                        query = new { type = "string", description = "Text to find in file contents" },
+                        pattern = new { type = "string", description = "Optional file name wildcard, e.g. *.cs or *.log (default *)" },
+                        max_results = new { type = "integer", description = "Maximum matching lines to return (default 50, max 200)" },
+                        case_sensitive = new { type = "boolean", description = "True for a case-sensitive search (default false)" }
+                    },
+                    required = new[] { "folder", "query" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "list_processes",
+                description = "List running processes on the user's PC with PID, process name, memory use and main window title when present, ordered by memory use. Optionally filter by process name (e.g. 'chrome'). READ-ONLY.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        name = new { type = "string", description = "Optional process name filter (case-insensitive)" },
+                        limit = new { type = "integer", description = "Maximum processes to list (default 50, max 200)" }
+                    }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
                 name = "write_text_file",
                 description = "Create a new text file or completely overwrite an existing one with the given content. The user is asked to confirm before anything is written.",
                 parameters = new
@@ -331,6 +408,80 @@ public sealed class ChatClient : IDisposable
                         new_text = new { type = "string", description = "The text to replace it with" }
                     },
                     required = new[] { "path", "old_text", "new_text" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "create_directory",
+                description = "Create a folder (including parent folders) on the user's PC. The user is asked to confirm before creating it.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { path = new { type = "string", description = "Full path of the folder to create" } },
+                    required = new[] { "path" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "copy_file",
+                description = "Copy a file to a new location on the user's PC. Fails if the destination exists unless overwrite is true. The user is asked to confirm first.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        source = new { type = "string", description = "Full path of the existing source file" },
+                        destination = new { type = "string", description = "Full path of the copy to create" },
+                        overwrite = new { type = "boolean", description = "True to replace an existing destination file (default false)" }
+                    },
+                    required = new[] { "source", "destination" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "move_file",
+                description = "Move or rename a file on the user's PC. Fails if the destination exists unless overwrite is true. The user is asked to confirm first.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        source = new { type = "string", description = "Full path of the existing source file" },
+                        destination = new { type = "string", description = "New full path (folder and file name)" },
+                        overwrite = new { type = "boolean", description = "True to replace an existing destination file (default false)" }
+                    },
+                    required = new[] { "source", "destination" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "append_text_file",
+                description = "Append text to the end of a file on the user's PC, creating the file and parent folders if needed. The user is asked to confirm before appending.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        path = new { type = "string", description = "Full path of the file" },
+                        content = new { type = "string", description = "Text to append" }
+                    },
+                    required = new[] { "path", "content" }
                 }
             }
         },
@@ -404,6 +555,21 @@ public sealed class ChatClient : IDisposable
                         browser = new { type = "string", description = "Which browser: 'default' (default), 'chrome', 'edge' or 'firefox'" }
                     },
                     required = new[] { "url" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "open_file",
+                description = "Open a local file or folder on the user's PC with its default Windows application (for example a document in its editor or a folder in File Explorer). The user is asked to confirm before opening.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new { path = new { type = "string", description = "Full path of the file or folder to open" } },
+                    required = new[] { "path" }
                 }
             }
         },
@@ -828,8 +994,118 @@ public sealed class ChatClient : IDisposable
 
     private static string? ToolNameOf(object tool)
     {
-        var function = tool.GetType().GetProperty("function")?.GetValue(tool);
-        return function?.GetType().GetProperty("name")?.GetValue(function) as string;
+        if (tool is IDictionary dictionary &&
+            dictionary["function"] is IDictionary function &&
+            function["name"] is string dictionaryName)
+        {
+            return dictionaryName;
+        }
+
+        var fn = tool.GetType().GetProperty("function")?.GetValue(tool);
+        return fn?.GetType().GetProperty("name")?.GetValue(fn) as string;
+    }
+
+    /// <summary>
+    /// Core tools kept first when even minimal compacted schemas cannot all fit (very
+    /// small context windows): resource/web lookup, browser open and visual check.
+    /// </summary>
+    private static readonly string[] SmallWindowPriorityTools =
+    [
+        "search_resources", "read_resource", "web_search", "web_fetch",
+        "open_url", "screenshot"
+    ];
+
+    /// <summary>
+    /// Builds a complete but token-light copy of every tool definition: all tool
+    /// names, parameter schemas, required lists and types stay intact, while long
+    /// prose descriptions are shortened (or omitted in <paramref name="minimal"/>).
+    /// This lets a small-context model still receive the whole agent toolset instead
+    /// of losing tools like open_url just because its schema is large.
+    /// </summary>
+    private static object[] CompactToolDefinitions(object[] tools, bool minimal)
+    {
+        var compact = new object[tools.Length];
+        for (var i = 0; i < tools.Length; i++)
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(JsonSerializer.Serialize(tools[i]));
+                compact[i] = CompactToolElement(document.RootElement, minimal) ?? tools[i];
+            }
+            catch
+            {
+                compact[i] = tools[i];
+            }
+        }
+
+        return compact;
+    }
+
+    private static object? CompactToolElement(JsonElement element, bool minimal)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+            {
+                var result = new Dictionary<string, object?>(StringComparer.Ordinal);
+                var isFunctionObject =
+                    element.TryGetProperty("name", out _) &&
+                    element.TryGetProperty("parameters", out _);
+
+                foreach (var property in element.EnumerateObject())
+                {
+                    if (property.NameEquals("description"))
+                    {
+                        var text = property.Value.ValueKind == JsonValueKind.String
+                            ? property.Value.GetString() ?? ""
+                            : "";
+                        var limit = minimal
+                            ? (isFunctionObject ? 110 : 0)
+                            : (isFunctionObject ? 220 : 70);
+                        if (limit <= 0) continue;
+                        var shortened = ShortenToolDescription(text, limit);
+                        if (shortened.Length > 0) result["description"] = shortened;
+                        continue;
+                    }
+
+                    result[property.Name] = CompactToolElement(property.Value, minimal);
+                }
+
+                return result;
+            }
+            case JsonValueKind.Array:
+            {
+                var items = new List<object?>();
+                foreach (var item in element.EnumerateArray())
+                {
+                    items.Add(CompactToolElement(item, minimal));
+                }
+                return items;
+            }
+            case JsonValueKind.String:
+                return element.GetString();
+            case JsonValueKind.Number:
+                if (element.TryGetInt64(out var integer)) return integer;
+                if (element.TryGetDouble(out var number)) return number;
+                return element.GetRawText();
+            case JsonValueKind.True:
+                return true;
+            case JsonValueKind.False:
+                return false;
+            case JsonValueKind.Null:
+                return null;
+            default:
+                return element.GetRawText();
+        }
+    }
+
+    private static string ShortenToolDescription(string text, int limit)
+    {
+        var normalized = Regex.Replace(text ?? "", @"\s+", " ").Trim();
+        if (normalized.Length <= limit) return normalized;
+        var cut = normalized.LastIndexOf(' ', limit);
+        if (cut < limit / 2) cut = limit;
+        return normalized[..cut].TrimEnd(' ', ',', ';', ':', '.').TrimEnd() + "…";
     }
 
     private static readonly HashSet<string> ToolSelectionStopWords = new(StringComparer.OrdinalIgnoreCase)
@@ -921,18 +1197,40 @@ public sealed class ChatClient : IDisposable
             budget = Math.Max(0, contextTokens - promptTokens - ContextSafetyMargin - MinOutputTokens);
         }
 
-        if (EstimatePromptTokens(tools) <= budget) return tools;
+        if (EstimatePromptTokens(tools) <= budget)
+        {
+            // Even when every full schema technically fits, a small/medium window must
+            // keep room for a screenshot, thinking and the answer. Keep the full prose
+            // on large windows; shorten descriptions (keeping every tool, name and
+            // parameter schema) when the schemas would eat too much of the window.
+            var schemaCap = (long)(contextTokens * ToolSchemaBudgetFraction);
+            if (EstimatePromptTokens(tools) <= schemaCap) return tools;
+            var shortTools = CompactToolDefinitions(tools, minimal: false);
+            if (EstimatePromptTokens(shortTools) <= schemaCap) return shortTools;
+            var minimalTools = CompactToolDefinitions(tools, minimal: true);
+            if (EstimatePromptTokens(minimalTools) <= schemaCap) return minimalTools;
+            return tools;
+        }
 
-        var priorityNames = new[] { "search_resources", "read_resource", "web_search", "web_fetch" };
+        // Still keep the complete toolset on small windows: shorten the prose
+        // descriptions first (all tools, same names and parameter schemas). Only if
+        // even the minimal schemas exceed the window do we fall back to ranking.
+        var compact = CompactToolDefinitions(tools, minimal: false);
+        if (EstimatePromptTokens(compact) <= budget) return compact;
+
+        var minimal = CompactToolDefinitions(tools, minimal: true);
+        if (EstimatePromptTokens(minimal) <= budget) return minimal;
+
+        var priorityNames = SmallWindowPriorityTools;
         var selected = new List<object>();
         long used = 0;
 
-        // Resources first, then web search/fetch: the answer policy needs these even on a
-        // small window. If the window is impossibly small still keep the first one so the
-        // model is never left with no way to look anything up.
+        // Resources/web/browser-open/vision first. If the window is impossibly small
+        // still keep the first priority tool so the model is never left with no tools.
         foreach (var preferred in priorityNames)
         {
-            var tool = tools.FirstOrDefault(t =>
+            if (used > budget && selected.Count > 0) break;
+            var tool = minimal.FirstOrDefault(t =>
                 string.Equals(ToolNameOf(t), preferred, StringComparison.OrdinalIgnoreCase));
             if (tool is null) continue;
             var cost = EstimatePromptTokens(tool);
@@ -943,20 +1241,21 @@ public sealed class ChatClient : IDisposable
             }
         }
 
-        // Fill any remaining room with the PC tools most relevant to this request.
-        var terms = ToolSelectionTerms(userQuery ?? "");
-        if (terms.Count > 0)
+        // Fill any remaining room (within the small-window cap) with the other tools
+        // most relevant to this request.
+        if (selected.Count < priorityNames.Length)
         {
-            var candidates = tools
+            var terms = ToolSelectionTerms(userQuery ?? "");
+            var candidates = minimal
                 .Where(t => !priorityNames.Contains(ToolNameOf(t) ?? "", StringComparer.OrdinalIgnoreCase))
                 .Select((tool, index) => (Tool: tool, Index: index, Score: ScoreToolForQuery(tool, terms)))
-                .Where(candidate => candidate.Score > 0)
                 .OrderByDescending(candidate => candidate.Score)
                 .ThenBy(candidate => candidate.Index)
                 .ToList();
 
             foreach (var candidate in candidates)
             {
+                if (selected.Count >= priorityNames.Length) break;
                 var cost = EstimatePromptTokens(candidate.Tool);
                 if (used + cost > budget) continue;
                 selected.Add(candidate.Tool);
@@ -1316,7 +1615,7 @@ public sealed class ChatClient : IDisposable
               "The Resources tools read the indexed reference folder on demand. "
             : "No reference material is currently loaded; use web search (when available) and general knowledge. ";
         var pcHint =
-              "You can READ this PC through read-only tools (system_info, list_directory/find_files/read_text_file, list_bookmarks, list_history, display_info, list_windows, get_volume, screenshot): " +
+              "You can READ this PC through read-only tools (system_info, list_directory/find_files/search_text_files/read_text_file/get_file_info, list_processes, list_bookmarks, list_history, display_info, list_windows, get_volume, screenshot): " +
               "take a screenshot to look at the screen before answering questions about what is on it. " +
               "File listing, search and reading are limited to the configured Models, Engines, Resources and Training folders (including their subfolders); " +
               "any path outside those folders is refused, so do not try to read other locations. " +
@@ -1440,6 +1739,7 @@ public sealed class ChatClient : IDisposable
         // Only the latest screenshot stays in the conversation: each new one
         // replaces the previous image message instead of accumulating them.
         object? lastScreenshotMessage = null;
+        LastReplyStalled = false;
 
         // Status-tab metrics for this reply (recorded in the finally below).
         var metricsStopwatch = System.Diagnostics.Stopwatch.StartNew();
@@ -1453,6 +1753,14 @@ public sealed class ChatClient : IDisposable
         var recordError = false;
         var toolsFallbackUsed = false;
         var callCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        // Loop circuit-breaker state: consecutive failed/refused tool calls since the
+        // last progress, consecutive identical observation calls (e.g. list_windows
+        // repeated forever), and the stop flag.
+        var consecutiveFailures = 0;
+        string? lastObservationKey = null;
+        var consecutiveObservationRepeats = 0;
+        var stalled = false;
 
         // Prompt budget for this reply. The engine rejects (never truncates) a request
         // whose prompt + max_tokens exceed its context, so every round caps max_tokens
@@ -1907,6 +2215,24 @@ public sealed class ChatClient : IDisposable
                 });
             }
 
+            // Records a guard-blocked call as a failed/no-progress attempt and escalates a
+            // run of them into a stall warning, then a stop (returns true when stalled).
+            bool NoteBlockedCall(ToolCall call, string message, bool isPlan = false)
+            {
+                consecutiveFailures++;
+                var text = message;
+                if (consecutiveFailures >= StallWarningThreshold)
+                {
+                    text += "\n[app] STALL WARNING: " + consecutiveFailures +
+                            " tool calls in a row failed or were refused with no progress. Do not repeat this call: " +
+                            "take a fresh screenshot, read the refusal, try a different approach, or mark the current " +
+                            "step blocked with update_plan and explain what is blocking you.";
+                }
+                AddToolReply(call, text, isPlan);
+                if (consecutiveFailures >= StallStopThreshold) stalled = true;
+                return stalled;
+            }
+
             var roundImages = new List<string>();
             // Small windows need a smaller tool-result cap so one Read/Search result cannot
             // crowd out the prompt and the answer; large windows keep the full 12k cap.
@@ -1923,11 +2249,47 @@ public sealed class ChatClient : IDisposable
                     break;
                 }
 
-                // Loop guard: the same tool with identical arguments 3+ DISPATCHED attempts in
-                // one reply means the model is stuck. Refused/denied actions (browser chrome,
-                // stale view, confirmation denial, validation refusal) are not dispatched and
-                // do not consume this retry budget, so the model can fix focus and retry.
-                var signature = call.Name + "\n" + (call.Arguments ?? "").Trim();
+                // Loop guard: the same operation repeated with identical arguments 3+ times
+                // in one reply means the model is stuck. Refused/denied actions (browser
+                // chrome, stale view, confirmation denial, validation refusal) are not
+                // dispatched and do not consume this retry budget, so the model can fix focus
+                // and retry. list_bookmarks/list_history ignore the paging limit so merely
+                // changing `limit` cannot disguise a repeated lookup.
+                var signature = RepeatCallSignature(call);
+
+                // Consecutive identical observation calls (list_windows, list_bookmarks,
+                // screenshot, ...) are exempt from the whole-reply duplicate guard because
+                // observations legitimately repeat after different actions. But the SAME
+                // observation back-to-back with nothing in between returns the same result
+                // forever (a real task repeated list_windows 7 times); block the 3rd in a row.
+                if (IsConsecutiveObservationGuarded(call.Name))
+                {
+                    if (string.Equals(signature, lastObservationKey, StringComparison.Ordinal))
+                    {
+                        consecutiveObservationRepeats++;
+                    }
+                    else
+                    {
+                        lastObservationKey = signature;
+                        consecutiveObservationRepeats = 1;
+                    }
+
+                    if (consecutiveObservationRepeats >= 3)
+                    {
+                        var blockedRepeat =
+                            $"Error: \"{call.Name}\" with the same arguments was just called {consecutiveObservationRepeats} times in a row and returned the same information each time. " +
+                            "Stop repeating it: use the result you already have, take a different action, or explain to the user what is blocking you.";
+                        if (NoteBlockedCall(call, blockedRepeat)) break;
+                        continue;
+                    }
+                }
+                else
+                {
+                    // Any other call (including wait) breaks a run of identical observations.
+                    lastObservationKey = null;
+                    consecutiveObservationRepeats = 0;
+                }
+
                 var priorSignatureCount = callCounts.TryGetValue(signature, out var seen) ? seen : 0;
                 // Read-only observation tools are exempt: screenshot/display/list/get calls
                 // legitimately repeat with identical arguments after every action step.
@@ -1936,7 +2298,7 @@ public sealed class ChatClient : IDisposable
                     var blocked = new ToolResult(
                         $"Error: duplicate identical tool call \"{call.Name}\" with the same arguments was already dispatched {priorSignatureCount} times in this reply. " +
                         "Stop repeating it: change approach (take a fresh screenshot / re-read the result), or explain to the user what is blocking you.");
-                    AddToolReply(call, blocked.Text, isPlan: false);
+                    if (NoteBlockedCall(call, blocked.Text)) break;
                     continue;
                 }
 
@@ -1950,12 +2312,14 @@ public sealed class ChatClient : IDisposable
                     var requestedHost = NormalizeUrlHost(GetStringArg(call.Arguments ?? "", "url"));
                     if (requestedHost.Length > 0 && !SameSite(requestedHost, lastOpenHost))
                     {
-                        AddToolReply(call,
+                        if (NoteBlockedCall(call,
                             $"Error: not opening {requestedHost} yet. The previous action on {lastOpenHost} was not verified " +
                             "(the result said the screen did not change, the page was still loading, or the address bar did not match). " +
                             "First verify it: take a screenshot or wait for the settled page, then either mark the step failed with " +
-                            "update_plan or continue on that site. Blindly hopping to another site hides the failure.",
-                            isPlan: false);
+                            "update_plan or continue on that site. Blindly hopping to another site hides the failure."))
+                        {
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -1971,12 +2335,14 @@ public sealed class ChatClient : IDisposable
                     {
                         var stepNumber = Math.Round(GetNumberArg(call.Arguments ?? "", "step", -1));
                         var stepLabel = stepNumber < 1 ? "this step" : $"step {stepNumber:0}";
-                        AddToolReply(call,
+                        if (NoteBlockedCall(call,
                             $"Error: {stepLabel} cannot be marked done yet. The previous navigation action was not verified " +
                             "(the search/page did not visibly change, or the page was still loading). Take a screenshot or wait for " +
                             "the settled page and read the result, or mark the step failed/blocked with update_plan. " +
-                            "Do not move on while the page is unverified.",
-                            isPlan: false);
+                            "Do not move on while the page is unverified."))
+                        {
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -1987,11 +2353,13 @@ public sealed class ChatClient : IDisposable
                 // navigation until it observes the screen again or asks the user.
                 if (MayNavigate(call) && lastActionUnverified && consecutiveUnverifiedNavigation >= 2)
                 {
-                    AddToolReply(call,
+                    if (NoteBlockedCall(call,
                         $"Error: {consecutiveUnverifiedNavigation} consecutive navigation attempts were not verified. " +
                         "Stop retrying: take a fresh screenshot or wait for the page to settle, try a different approach, or ask the user. " +
-                        "(Mark the step failed or blocked if the site cannot be reached.)",
-                        isPlan: false);
+                        "(Mark the step failed or blocked if the site cannot be reached.)"))
+                    {
+                        break;
+                    }
                     continue;
                 }
 
@@ -2020,7 +2388,7 @@ public sealed class ChatClient : IDisposable
                         var blockedNear = new ToolResult(
                             $"Error: near-duplicate click_at at (nearly) the same position ({clickX:0},{clickY:0}) was already dispatched {priorNear} times in this reply. " +
                             "Stop repeating it: take a fresh screenshot (zoom in with crop_* if the target is small), re-plan, or explain to the user what is blocking you.");
-                        AddToolReply(call, blockedNear.Text, isPlan: false);
+                        if (NoteBlockedCall(call, blockedNear.Text)) break;
                         continue;
                     }
                     if (priorNear == 1)
@@ -2060,11 +2428,31 @@ public sealed class ChatClient : IDisposable
                 }
 
                 // Progress for the no-progress deadline: a plan step advancing
-                // (set_plan / status-changing update_plan) or a successful
-                // action/wait tool resets the countdown shown in chat.
-                if (toolSucceeded && IsProgressCall(call, result, planStatuses))
+                // (set_plan / status-changing update_plan) or a successful verified action
+                // resets the countdown shown in chat and the loop failure streak.
+                var madeProgress = toolSucceeded && IsProgressCall(call, result, planStatuses);
+                if (madeProgress)
                 {
                     agentDeadline?.ReportProgress();
+                    consecutiveFailures = 0;
+                }
+                else if (!toolSucceeded || IsErrorText(result.Text) || result.SubmitBlocked == true)
+                {
+                    // A refused/failed action makes no progress: after a short run the model
+                    // gets a stall warning; a longer run stops the task early instead of
+                    // repeating blocked calls until the inactivity timeout.
+                    consecutiveFailures++;
+                    if (consecutiveFailures >= StallWarningThreshold)
+                    {
+                        result = result with
+                        {
+                            Text = result.Text + "\n[app] STALL WARNING: " + consecutiveFailures +
+                                   " tool calls in a row failed or were refused with no progress. Do not repeat this call: " +
+                                   "take a fresh screenshot, read the refusal, try a different approach, or mark the current " +
+                                   "step blocked with update_plan and explain what is blocking you."
+                        };
+                    }
+                    if (consecutiveFailures >= StallStopThreshold) stalled = true;
                 }
 
                 if (toolSucceeded && nearClickHint is not null && !IsErrorText(result.Text))
@@ -2171,7 +2559,11 @@ public sealed class ChatClient : IDisposable
                 {
                     clickAttempts.Clear();
                 }
+
+                if (stalled) break;
             }
+
+            if (stalled) break;
 
             if (roundImages.Count > 0)
             {
@@ -2198,6 +2590,12 @@ public sealed class ChatClient : IDisposable
             }
 
             if (timedOut) break;
+        }
+
+        if (stalled)
+        {
+            LastReplyStalled = true;
+            yield return $"\n[app] Agent stopped: {StallStopThreshold} actions in a row failed or were refused with no progress (stuck in a loop), so the task was stopped instead of repeating them. The last error above says what was refused; retry with a different approach (or type \"continue\" to resume from the kept summary).\n";
         }
 
         if (timedOut)
@@ -2270,8 +2668,9 @@ public sealed class ChatClient : IDisposable
                 planStatuses[stepNumber] = status;
                 return true;
             }
-            case "write_text_file" or "edit_text_file" or "delete_file" or "download_file" or
-                 "open_application" or "run_command" or
+            case "write_text_file" or "edit_text_file" or "append_text_file" or "create_directory" or
+                 "copy_file" or "move_file" or "delete_file" or "download_file" or
+                 "open_file" or "open_application" or "run_command" or
                  "activate_window" or "move_window" or "set_window_state" or
                  "set_volume" or "set_mute" or "media_control":
                 return true;
@@ -2319,8 +2718,9 @@ public sealed class ChatClient : IDisposable
     private static bool IsActionTool(string name) => name is
         "open_url" or "mouse_move" or "click_at" or "type_text" or "key_press" or
         "browser_back" or "browser_forward" or "scroll_at" or "video_fullscreen" or
-        "write_text_file" or "edit_text_file" or "delete_file" or "download_file" or
-        "open_application" or "run_command" or "activate_window" or "move_window" or
+        "write_text_file" or "edit_text_file" or "append_text_file" or "create_directory" or
+        "copy_file" or "move_file" or "delete_file" or "download_file" or
+        "open_file" or "open_application" or "run_command" or "activate_window" or "move_window" or
         "set_window_state" or "set_volume" or "set_mute" or "media_control";
 
     /// <summary>
@@ -2553,9 +2953,35 @@ public sealed class ChatClient : IDisposable
     {
         "screenshot" or "display_info" or "list_windows" or "get_volume" or
         "system_info" or "list_directory" or "find_files" or "read_text_file" or
+        "get_file_info" or "search_text_files" or "list_processes" or
         "search_resources" or "read_resource" or "wait" => true,
         _ => false
     };
+
+    /// <summary>
+    /// Observation tools that are exempt from the whole-reply duplicate guard but must
+    /// not be repeatable back-to-back with identical arguments: the same call twice in a
+    /// row returns the same information and is a loop. wait is excluded because the
+    /// prompt explicitly allows repeated waiting while a page loads.
+    /// </summary>
+    internal static bool IsConsecutiveObservationGuarded(string? toolName) =>
+        IsDuplicateGuardExempt(toolName) && toolName != "wait";
+
+    /// <summary>
+    /// Signature for the duplicate/loop guards. Bookmark/history lookups ignore the
+    /// requested paging limit and media flag so merely changing `limit` / media_only
+    /// cannot disguise a repeated same lookup; every other tool uses its exact arguments.
+    /// </summary>
+    internal static string RepeatCallSignature(ToolCall call)
+    {
+        if (call.Name is "list_bookmarks" or "list_history")
+        {
+            var query = GetStringArg(call.Arguments ?? "", "query").Trim().ToLowerInvariant();
+            return call.Name + "\n" + query;
+        }
+
+        return call.Name + "\n" + (call.Arguments ?? "").Trim();
+    }
 
     private static bool IsToolUnsupportedError(string? message)
     {
@@ -2912,6 +3338,10 @@ public sealed class ChatClient : IDisposable
     /// <summary>Serialized tool definitions for prompt/contract tests.</summary>
     internal static string ToolContractsJsonForTests() => JsonSerializer.Serialize(PcToolDefinitions);
 
+    /// <summary>Full desktop agent tool list (PC, Resources and web tools) for tests.</summary>
+    internal static object[] AllToolDefinitionsForTests() =>
+        PcToolDefinitions.Concat(ResourceToolDefinitions).Concat(WebToolDefinitions).ToArray();
+
     /// <summary>
     /// Tool definitions offered to LAN network chat for the current settings and resource
     /// snapshot: the read-only PC tools are always available (the executor limits file
@@ -2939,7 +3369,7 @@ public sealed class ChatClient : IDisposable
     /// <summary>System tool hint (also used by prompt contract tests).</summary>
     internal static string BuildToolHint(AppSettings settings, bool hasResources)
     {
-        return "You have tools available for reading/writing files on this PC, running PowerShell commands, opening apps/URLs, web search and page fetching. " +
+        return "You have tools available for reading/writing/copying/moving/appending/deleting files on this PC, searching file contents, checking file metadata, listing processes, running PowerShell commands, opening apps/URLs/files, web search and page fetching. " +
                        "When the user asks you to create, edit, delete, download, open or run anything, call the appropriate tool; never claim an action was performed without a tool result; verify from fresh observations before claiming success. " +
                        "The first write/edit/delete/download/open/run/click/type operation of a reply asks the user to confirm; if approved, the rest of that reply's operations run without asking again until the reply finishes or the agent inactivity timeout stops it. If declined, explain what you wanted to do and ask when blocked. " +
                        (settings.BypassToolConfirmations

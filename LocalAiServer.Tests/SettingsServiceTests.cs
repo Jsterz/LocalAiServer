@@ -111,13 +111,13 @@ public sealed class SettingsServiceTests
 
     [Theory]
     [InlineData("int8", "int8", false)]
-    [InlineData("nvfp4", "nvfp4", false)]
-    [InlineData("NVFP4", "nvfp4", true)]
-    [InlineData(" nvfp4 ", "nvfp4", true)]
+    [InlineData("nvfp4", "int8", true)]
+    [InlineData("NVFP4", "int8", true)]
+    [InlineData(" nvfp4 ", "int8", true)]
     [InlineData("bad", "int8", true)]
     [InlineData("", "int8", true)]
     [InlineData(null, "int8", true)]
-    public void Normalize_BasaltKvFormat_AllowsInt8AndNvfp4Only(string? input, string expected, bool expectChanged)
+    public void Normalize_BasaltKvFormat_AlwaysUsesInt8(string? input, string expected, bool expectChanged)
     {
         var settings = ValidSettings();
         settings.BasaltKvFormat = input!;

@@ -51,16 +51,11 @@
 
         <local:ResponsiveCardPanel x:Name="StatusCardsPanel"
                                    Grid.Row="1"
-                                   Margin="0,0,10,0"
-                                   MinColumnWidth="440"
-                                   MaxColumnWidth="560"
-                                   MaxColumns="4"
-                                   BalanceRows="True"
-                                   ColumnGap="14">
+                                   Style="{StaticResource CardPanelLayout}">
 
 
                 <!-- ===== App Status ===== -->
-                <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="18,16" Margin="0,0,0,14">
+                <Border Style="{StaticResource AppCard}">
                     <StackPanel>
                         <Grid Margin="0,0,0,4">
                             <TextBlock Text="App Status" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
@@ -90,7 +85,7 @@
                 </Border>
 
                 <!-- ===== Engine / Remote API ===== -->
-                <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="18,16" Margin="0,0,0,14">
+                <Border Style="{StaticResource AppCard}">
                     <StackPanel>
                         <Grid Margin="0,0,0,4">
                             <TextBlock Text="Engine / Remote API" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
@@ -113,7 +108,7 @@
                 </Border>
 
                 <!-- ===== Network Chat ===== -->
-                <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="18,16" Margin="0,0,0,14">
+                <Border Style="{StaticResource AppCard}">
                     <StackPanel>
                         <Grid Margin="0,0,0,4">
                             <TextBlock Text="Network Chat" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
@@ -168,7 +163,7 @@
                 </Border>
 
                 <!-- ===== PC Environment ===== -->
-                <Border Background="{DynamicResource CardSurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="18,16" Margin="0,0,0,14">
+                <Border Style="{StaticResource AppCard}">
                     <StackPanel>
                         <Grid Margin="0,0,0,2">
                             <TextBlock Text="PC Environment" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />

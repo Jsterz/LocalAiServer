@@ -61,6 +61,10 @@ next to it.
   server log beneath them (**Expand** with Esc to close, **Copy**, **Export**
   defaulting to `LocalAiServer-system.log` on the Desktop) plus **Copy
   Diagnostics** and **Pop out** (with **Always on top**).
+- **Agent toolset** — the model can call 47 tools for planning, files/content
+  search, PowerShell, apps/URLs, browser control, windows, screen, audio/media,
+  web search, Resources and Training memory; see
+  [docs/AGENT_TOOLSET.md](docs/AGENT_TOOLSET.md).
 - **Resources** — put reference documents in `Resources`; the model checks them
   first when answering.
 

@@ -33,7 +33,10 @@ public static partial class PcTools
     private static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".txt", ".md", ".json", ".cs", ".log", ".xml", ".yaml", ".yml", ".csv", ".ini",
-        ".ps1", ".py", ".xaml", ".html", ".htm", ".toml", ".bat", ".cmd"
+        ".ps1", ".py", ".xaml", ".html", ".htm", ".toml", ".bat", ".cmd",
+        ".js", ".jsx", ".ts", ".tsx", ".css", ".scss", ".java", ".c", ".h", ".cpp",
+        ".hpp", ".go", ".rs", ".rb", ".php", ".sh", ".sql", ".sln", ".slnx", ".csproj",
+        ".props", ".targets", ".config", ".conf", ".env", ".gitignore", ".dockerfile"
     };
 
     /// <summary>Full hardware/OS report. Uses CIM via PowerShell; falls back to basic native info.</summary>
@@ -293,6 +296,293 @@ public static partial class PcTools
         return $"Content of {path}:\n\n{text}";
     }
 
+    /// <summary>Metadata for one file or folder (size, timestamps, attributes). Read-only.</summary>
+    public static string GetFileInfo(string path) => GetFileInfo(path, allowedRoots: null);
+
+    public static string GetFileInfo(string path, IReadOnlyList<string>? allowedRoots)
+    {
+        if (allowedRoots is not null)
+        {
+            if (!TryResolveRestrictedPath(path, allowedRoots, out path, out var denied)) return denied;
+        }
+        else
+        {
+            path = ResolvePath(path);
+        }
+
+        if (string.IsNullOrWhiteSpace(path)) return "Error: empty path.";
+        try
+        {
+            if (File.Exists(path))
+            {
+                var info = new FileInfo(path);
+                var attributes = info.Attributes;
+                var readOnlyFlag = (attributes & FileAttributes.ReadOnly) != 0 ? "yes" : "no";
+                return $"File: {info.FullName}\n" +
+                       $"Size: {info.Length} bytes ({FormatSize(info.Length)})\n" +
+                       $"Created: {info.CreationTime:yyyy-MM-dd HH:mm:ss}\n" +
+                       $"Modified: {info.LastWriteTime:yyyy-MM-dd HH:mm:ss}\n" +
+                       $"Accessed: {info.LastAccessTime:yyyy-MM-dd HH:mm:ss}\n" +
+                       $"Attributes: {attributes}\n" +
+                       $"Read-only: {readOnlyFlag}";
+            }
+
+            if (Directory.Exists(path))
+            {
+                var info = new DirectoryInfo(path);
+                return $"Folder: {info.FullName}\n" +
+                       $"Created: {info.CreationTime:yyyy-MM-dd HH:mm:ss}\n" +
+                       $"Modified: {info.LastWriteTime:yyyy-MM-dd HH:mm:ss}\n" +
+                       $"Attributes: {info.Attributes}";
+            }
+
+            return $"Error: path not found: {path}";
+        }
+        catch (Exception ex)
+        {
+            return $"Error: could not inspect {path}: {ex.Message}";
+        }
+    }
+
+    /// <summary>
+    /// Case-insensitive (by default) text content search under a folder, returning
+    /// matching file:line snippets. Read-only and bounded in folders, files and results.
+    /// </summary>
+    public static string SearchTextFiles(
+        string folder, string query, string? pattern = null, int maxResults = 50, bool caseSensitive = false,
+        IReadOnlyList<string>? allowedRoots = null)
+    {
+        if (allowedRoots is not null)
+        {
+            if (!TryResolveRestrictedPath(folder, allowedRoots, out folder, out var denied)) return denied;
+        }
+        else
+        {
+            folder = ResolveFolder(folder);
+        }
+
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return $"Error: folder not found: {folder}";
+        if (string.IsNullOrWhiteSpace(query)) return "Error: query is empty.";
+
+        pattern = string.IsNullOrWhiteSpace(pattern) ? "*" : pattern.Trim();
+        maxResults = Math.Clamp(maxResults <= 0 ? 50 : maxResults, 1, 200);
+        var matcher = new Regex(
+            "^" + Regex.Escape(pattern).Replace("\\*", ".*").Replace("\\?", ".") + "$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        var comparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+
+        var hits = new List<string>();
+        var filesScanned = 0;
+        var pending = new Stack<string>();
+        pending.Push(folder);
+        var visited = 0;
+
+        while (pending.Count > 0 && hits.Count < maxResults && visited < MaxFindFolders)
+        {
+            var dir = pending.Pop();
+            visited++;
+            try
+            {
+                foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos())
+                {
+                    if (hits.Count >= maxResults) break;
+                    if (entry is DirectoryInfo dirInfo)
+                    {
+                        if (SkippedFolders.Contains(dirInfo.Name)) continue;
+                        if ((dirInfo.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        pending.Push(dirInfo.FullName);
+                        continue;
+                    }
+
+                    if (entry is not FileInfo file) continue;
+                    if ((file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if (!matcher.IsMatch(file.Name)) continue;
+                    if (!TextExtensions.Contains(file.Extension)) continue;
+                    if (file.Length <= 0 || file.Length > 2_000_000) continue;
+
+                    filesScanned++;
+                    string[] lines;
+                    try
+                    {
+                        lines = File.ReadAllLines(file.FullName, Encoding.UTF8);
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    for (var i = 0; i < lines.Length && hits.Count < maxResults; i++)
+                    {
+                        var line = lines[i];
+                        if (line.IndexOf(query, comparison) < 0) continue;
+                        var snippet = line.Trim();
+                        if (snippet.Length > 240) snippet = snippet[..240] + "…";
+                        hits.Add($"{file.FullName}:{i + 1}: {snippet}");
+                    }
+                }
+            }
+            catch
+            {
+                continue;
+            }
+        }
+
+        if (hits.Count == 0)
+        {
+            return $"No text matches for '{query}' in {filesScanned} file(s) matching '{pattern}' under {folder}.";
+        }
+
+        var footer = hits.Count >= maxResults ? $"\n…[showing first {maxResults} matches]" : "";
+        return $"Matches for '{query}' under {folder} ({hits.Count} shown, {filesScanned} file(s) scanned):\n" +
+               string.Join("\n", hits) + footer;
+    }
+
+    /// <summary>Lists running processes with PID, name, memory and optional main window title.</summary>
+    public static string ListProcesses(string? name = null, int limit = 50)
+    {
+        var filter = (name ?? "").Trim();
+        if (filter.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) filter = filter[..^4];
+        limit = Math.Clamp(limit <= 0 ? 50 : limit, 1, 200);
+
+        var rows = new List<(string Name, int Pid, long WorkingSet, string Title)>();
+        try
+        {
+            foreach (var process in Process.GetProcesses())
+            {
+                try
+                {
+                    var processName = process.ProcessName;
+                    if (filter.Length > 0 && !processName.Contains(filter, StringComparison.OrdinalIgnoreCase)) continue;
+                    var title = "";
+                    try { title = process.MainWindowTitle ?? ""; } catch { /* no window */ }
+                    rows.Add((processName, process.Id, process.WorkingSet64, title));
+                }
+                catch
+                {
+                    // Access can be denied for elevated or exiting processes.
+                }
+                finally
+                {
+                    process.Dispose();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            return $"Error: could not list processes: {ex.Message}";
+        }
+
+        var selected = rows.OrderByDescending(r => r.WorkingSet).ThenBy(r => r.Name, StringComparer.OrdinalIgnoreCase).Take(limit).ToList();
+        if (selected.Count == 0)
+        {
+            return filter.Length == 0
+                ? "No running processes were readable."
+                : $"No running processes match '{filter}'.";
+        }
+
+        var lines = selected.Select(r =>
+            $"{r.Name} (pid {r.Pid}, {FormatSize(r.WorkingSet)})" +
+            (string.IsNullOrWhiteSpace(r.Title) ? "" : $" — {r.Title}"));
+        return $"Running processes ({selected.Count} shown{(filter.Length > 0 ? $", filter '{filter}'" : "")}):\n" +
+               string.Join("\n", lines);
+    }
+
+    public static string CreateDirectory(string path)
+    {
+        path = ResolvePath(path);
+        if (string.IsNullOrWhiteSpace(path)) return "Error: empty path.";
+        try
+        {
+            var existed = Directory.Exists(path);
+            Directory.CreateDirectory(path);
+            return existed ? $"Folder already exists: {Path.GetFullPath(path)}" : $"Created folder {Path.GetFullPath(path)}.";
+        }
+        catch (Exception ex)
+        {
+            return $"Error creating folder {path}: {ex.Message}";
+        }
+    }
+
+    public static string CopyFile(string source, string destination, bool overwrite = false)
+    {
+        source = ResolvePath(source);
+        destination = ResolvePath(destination);
+        if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(destination))
+            return "Error: source and destination are required.";
+        if (!File.Exists(source)) return $"Error: source file not found: {source}";
+        if (File.Exists(destination) && !overwrite)
+            return $"Error: destination already exists: {destination} (pass overwrite=true to replace it).";
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(destination));
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+            File.Copy(source, destination, overwrite);
+            return $"Copied {source} to {destination}.";
+        }
+        catch (Exception ex)
+        {
+            return $"Error copying {source} to {destination}: {ex.Message}";
+        }
+    }
+
+    public static string MoveFile(string source, string destination, bool overwrite = false)
+    {
+        source = ResolvePath(source);
+        destination = ResolvePath(destination);
+        if (string.IsNullOrWhiteSpace(source) || string.IsNullOrWhiteSpace(destination))
+            return "Error: source and destination are required.";
+        if (!File.Exists(source)) return $"Error: source file not found: {source}";
+        if (File.Exists(destination) && !overwrite)
+            return $"Error: destination already exists: {destination} (pass overwrite=true to replace it).";
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(destination));
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+            File.Move(source, destination, overwrite);
+            return $"Moved {source} to {destination}.";
+        }
+        catch (Exception ex)
+        {
+            return $"Error moving {source} to {destination}: {ex.Message}";
+        }
+    }
+
+    public static string AppendTextFile(string path, string content)
+    {
+        path = ResolvePath(path);
+        if (string.IsNullOrWhiteSpace(path)) return "Error: empty path.";
+        try
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+            File.AppendAllText(path, content ?? "", Encoding.UTF8);
+            return $"Appended {content?.Length ?? 0} character(s) to {path}.";
+        }
+        catch (Exception ex)
+        {
+            return $"Error appending to {path}: {ex.Message}";
+        }
+    }
+
+    /// <summary>Opens a local file or folder with the Windows default handler.</summary>
+    public static string OpenFile(string path)
+    {
+        path = ResolvePath(path);
+        if (string.IsNullOrWhiteSpace(path)) return "Error: empty path.";
+        if (!File.Exists(path) && !Directory.Exists(path)) return $"Error: path not found: {path}";
+        try
+        {
+            var before = AgentProcessTracker.SnapshotProcessIds();
+            using var process = Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
+            AgentProcessTracker.TrackStarted(process, before, "open_file");
+            return $"Opened {path} with the default application.";
+        }
+        catch (Exception ex)
+        {
+            return $"Error opening {path}: {ex.Message}";
+        }
+    }
+
     public static string WriteTextFile(string path, string content)
     {
         path = ResolvePath(path);
@@ -463,7 +753,9 @@ public static partial class PcTools
                 UseShellExecute = true
             };
 
+            var before = AgentProcessTracker.SnapshotProcessIds();
             using var process = Process.Start(startInfo);
+            AgentProcessTracker.TrackStarted(process, before, "open_application");
             int? pid = null;
             string? hint = null;
             if (process is not null)
@@ -493,7 +785,9 @@ public static partial class PcTools
 
         try
         {
+            var before = AgentProcessTracker.SnapshotProcessIds();
             var process = Process.Start(new ProcessStartInfo { FileName = uri.ToString(), UseShellExecute = true });
+            AgentProcessTracker.TrackStarted(process, before, "open_url");
             int? pid = null;
             string? hint = null;
             if (process is not null)
@@ -528,7 +822,9 @@ public static partial class PcTools
         };
 
         using var process = new Process { StartInfo = startInfo };
+        var beforeLaunch = AgentProcessTracker.SnapshotProcessIds();
         process.Start();
+        AgentProcessTracker.TrackStarted(process, beforeLaunch, "run_command");
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(120));

@@ -93,11 +93,24 @@ public static class EngineCatalog
             args.Add("--max-context");
             args.Add(settings.ContextSize.ToString());
             args.Add("--kv");
-            args.Add(string.Equals(settings.BasaltKvFormat, AppSettings.BasaltKvNvfp4, StringComparison.OrdinalIgnoreCase)
-                ? AppSettings.BasaltKvNvfp4
-                : AppSettings.BasaltKvInt8);
+            // int8 is Basalt's default and the recommended format for both MoE packs
+            // and dense STQ packs such as Muse Glimmer 1.5 (preserves quality; the
+            // automatic budget handles VRAM instead of relying on a manual KV choice).
+            args.Add(AppSettings.BasaltKvInt8);
             args.Add("--vision");
             args.Add("dynamic");
+
+            // Dense packs that nearly fill VRAM (e.g. Muse Glimmer 1.5 STQ 2.50 on a
+            // 16 GB card) run without the DFlash 2 drafter: --spec 0 frees its 1.74 GiB
+            // so max-context/KV fits. MoE packs and roomy cards keep drafting enabled.
+            var catalogModel = ModelCatalog.FindCatalogModel(EngineKind.Basalt, modelPath);
+            if (catalogModel is not null &&
+                EngineLaunchTuning.ShouldDisableBasaltDrafter(
+                    catalogModel, PcHardware.DetectAvailability(), PcHardware.Detect()))
+            {
+                args.Add("--spec");
+                args.Add("0");
+            }
 
             // Let the engine shorten max_tokens to the room left instead of rejecting a
             // request whose prompt + output would exceed --max-context. The app also sizes
@@ -144,6 +157,61 @@ public static class EngineCatalog
         HealthPath = "/health",
         IsReady = (status, _) => status == 200
     };
+
+    private static readonly EngineDescriptor StrataDescriptor = new()
+    {
+        Kind = EngineKind.Strata,
+        DisplayName = "Strata",
+        ModelExtension = "gguf",
+        DefaultPort = 8080,
+        FindExecutable = settings =>
+            ValidPath(settings.StrataExePath) ?? StrataLocator.FindStrata(settings.EnginesFolder, settings.StrataExePath),
+        BuildStartInfo = (exePath, settings, modelPath) =>
+            BuildStrataStartInfo(exePath, settings, modelPath),
+        HealthPath = "/health",
+        IsReady = (status, _) => status == 200
+    };
+
+    /// <summary>
+    /// Strata serves a local GGUF through its launch command; the terminal launcher is a
+    /// .cmd batch file on Windows, so it is started through cmd.exe with the model path.
+    /// </summary>
+    private static ProcessStartInfo BuildStrataStartInfo(string exePath, AppSettings settings, string modelPath)
+    {
+        var exeDir = Path.GetDirectoryName(exePath) ?? "";
+        var startInfo = new ProcessStartInfo
+        {
+            WorkingDirectory = string.IsNullOrWhiteSpace(exeDir) ? Environment.CurrentDirectory : exeDir
+        };
+
+        if (exePath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+            exePath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase))
+        {
+            startInfo.FileName = "cmd.exe";
+            startInfo.ArgumentList.Add("/d");
+            startInfo.ArgumentList.Add("/c");
+            startInfo.ArgumentList.Add(exePath);
+        }
+        else
+        {
+            startInfo.FileName = exePath;
+        }
+
+        var args = startInfo.ArgumentList;
+        args.Add("launch");
+        args.Add("--model-path");
+        args.Add(modelPath);
+        args.Add("--context");
+        args.Add(settings.ContextSize.ToString());
+        args.Add("--port");
+        args.Add(settings.Port.ToString());
+        args.Add("--access");
+        args.Add("local");
+        args.Add("--restart");
+        args.Add("--yes");
+        args.Add("--no-tui");
+        return startInfo;
+    }
 
     /// <summary>
     /// Builds llama.cpp's launch arguments from this PC's hardware profile: safe
@@ -213,6 +281,7 @@ public static class EngineCatalog
     public static EngineDescriptor Get(EngineKind kind) => kind switch
     {
         EngineKind.LlamaCpp => LlamaCppDescriptor,
+        EngineKind.Strata => StrataDescriptor,
         _ => BasaltDescriptor
     };
 
@@ -250,6 +319,7 @@ public static class EngineCatalog
 
         Consider(EngineKind.Basalt, settings.BasaltExePath, p => settings.BasaltExePath = p);
         Consider(EngineKind.LlamaCpp, settings.LlamaExePath, p => settings.LlamaExePath = p);
+        Consider(EngineKind.Strata, settings.StrataExePath, p => settings.StrataExePath = p);
 
         return found;
     }
@@ -263,7 +333,7 @@ public static class EngineCatalog
     {
         var available = new HashSet<EngineKind>(detected);
         var choices = new List<EngineKind>();
-        foreach (var kind in new[] { EngineKind.Basalt, EngineKind.LlamaCpp })
+        foreach (var kind in new[] { EngineKind.Basalt, EngineKind.LlamaCpp, EngineKind.Strata })
         {
             if (available.Contains(kind)) choices.Add(kind);
         }
@@ -291,6 +361,7 @@ public static class EngineCatalog
         if (choices.Count == 0) return null;
         if (hardware.CanRunBasalt && choices.Contains(EngineKind.Basalt)) return EngineKind.Basalt;
         if (choices.Contains(EngineKind.LlamaCpp)) return EngineKind.LlamaCpp;
+        if (choices.Contains(EngineKind.Strata)) return EngineKind.Strata;
         if (choices.Contains(EngineKind.Basalt)) return EngineKind.Basalt;
         return choices[0];
     }

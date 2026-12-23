@@ -9,22 +9,23 @@ using LocalAiServer.Services;
 namespace LocalAiServer;
 
 /// <summary>
-/// Pop-out of the Status tab: a second <see cref="StatusView"/>
-/// (same live cards and server log as the docked panel) in its own window.
-/// Opened from the Status panel's Pop out button; closing hides it (Esc too),
-/// and only <see cref="ForceClose"/> really closes it on app exit. Always-on-top
-/// follows the app-wide Setting in Settings → Startup &amp; Window.
+/// Pop-out of the Status tab. It hosts the SAME <see cref="StatusView"/> instance that
+/// the docked menu tab uses, moving it between the main window panel and this window,
+/// so the docked Status page and the pop-out are always exactly identical (one layout,
+/// one live refresh, one server log, one set of cards).
 /// </summary>
 public sealed class StatusWindow : Window
 {
-    private readonly StatusView _statusView;
+    private readonly Grid _viewHost = new();
+    private StatusView? _statusView;
     private bool _forceClose;
     private bool _forceClosed;
 
-    public StatusWindow(StatusView statusView)
-    {
-        _statusView = statusView;
+    /// <summary>Raised after the shared StatusView is removed from this window so the main window can dock it again.</summary>
+    public event Action? ViewReleased;
 
+    public StatusWindow()
+    {
         Title = "Local AI Server - Status";
         Width = 1020;
         Height = 780;
@@ -45,7 +46,7 @@ public sealed class StatusWindow : Window
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-        // Header: title, always-on-top toggle, close.
+        // Header: title and close.
         var header = new Grid { Margin = new Thickness(0, 0, 0, 10) };
         var title = new TextBlock
         {
@@ -76,9 +77,8 @@ public sealed class StatusWindow : Window
         Grid.SetRow(header, 0);
         root.Children.Add(header);
 
-        // Live status cards + server log (the shared StatusView owns both).
-        Grid.SetRow(_statusView, 1);
-        root.Children.Add(_statusView);
+        Grid.SetRow(_viewHost, 1);
+        root.Children.Add(_viewHost);
 
         Content = root;
 
@@ -99,19 +99,57 @@ public sealed class StatusWindow : Window
         };
     }
 
-    /// <summary>Shows (or reactivates) the pop-out and starts its live refresh.</summary>
-    public void ShowStatus()
+    public StatusWindow(StatusView statusView) : this()
     {
+        ShowStatus(statusView);
+    }
+
+    /// <summary>
+    /// Shows (or reactivates) the pop-out with the shared StatusView. The caller detaches
+    /// the view from the docked StatusPanel first (Border.Child cannot have two parents).
+    /// </summary>
+    public void ShowStatus(StatusView view)
+    {
+        if (!ReferenceEquals(_statusView, view))
+        {
+            // Safety: detach from any previous parent before hosting in this window.
+            switch (view.Parent)
+            {
+                case Decorator decorator when ReferenceEquals(decorator.Child, view):
+                    decorator.Child = null;
+                    break;
+                case Panel panel when panel.Children.Contains(view):
+                    panel.Children.Remove(view);
+                    break;
+            }
+
+            if (_statusView is not null) _viewHost.Children.Remove(_statusView);
+            _statusView = view;
+            view.ShowHeader = false;
+            _viewHost.Children.Add(view);
+        }
+
         if (!IsVisible) Show();
         _statusView.SetActive(true);
         Activate();
     }
 
-    /// <summary>Hides the pop-out and stops its refresh timer.</summary>
+    /// <summary>Stops the refresh, hides the pop-out and releases the StatusView back to the main window.</summary>
     public void HideStatus()
     {
-        _statusView.SetActive(false);
+        _statusView?.SetActive(false);
         if (IsVisible) Hide();
+        ReleaseView();
+    }
+
+    private void ReleaseView()
+    {
+        if (_statusView is null) return;
+        var view = _statusView;
+        _statusView = null;
+        _viewHost.Children.Remove(view);
+        view.ShowHeader = true;
+        ViewReleased?.Invoke();
     }
 
     /// <summary>Really closes the window (app exit), bypassing hide-on-close. Safe to call more than once.</summary>
@@ -120,7 +158,8 @@ public sealed class StatusWindow : Window
         if (_forceClosed) return;
         _forceClosed = true;
         _forceClose = true;
-        _statusView.SetActive(false);
+        _statusView?.SetActive(false);
+        ReleaseView();
         Close();
     }
 

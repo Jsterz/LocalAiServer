@@ -508,21 +508,18 @@ public sealed class SettingsService
     }
 
     /// <summary>
-    /// Canonicalizes the Basalt KV-cache format: "nvfp4" is kept, anything else
-    /// (missing, blank or unknown) falls back to "int8". Returns true iff it changed.
+    /// The manual KV-cache format choice was removed: Basalt always runs int8, which
+    /// its docs recommend for both MoE packs and dense STQ packs (quality-preserving).
+    /// Older saved "nvfp4" values migrate back to "int8". Returns true iff changed.
     /// </summary>
     internal static bool NormalizeBasaltKvFormat(AppSettings settings)
     {
-        var normalized = string.Equals(settings.BasaltKvFormat?.Trim(), AppSettings.BasaltKvNvfp4,
-            StringComparison.OrdinalIgnoreCase)
-            ? AppSettings.BasaltKvNvfp4
-            : AppSettings.BasaltKvInt8;
-        if (string.Equals(settings.BasaltKvFormat, normalized, StringComparison.Ordinal))
+        if (string.Equals(settings.BasaltKvFormat, AppSettings.BasaltKvInt8, StringComparison.Ordinal))
         {
             return false;
         }
 
-        settings.BasaltKvFormat = normalized;
+        settings.BasaltKvFormat = AppSettings.BasaltKvInt8;
         return true;
     }
 
@@ -576,6 +573,28 @@ public sealed class SettingsService
     {
         if (value == -1) return AppSettings.SelectableMaxTokensOptions[^1];
         return SnapToOption(value, AppSettings.SelectableMaxTokensOptions);
+    }
+
+    internal static int SnapDownToSelectableMaxTokensOption(int value)
+    {
+        var option = AppSettings.SelectableMaxTokensOptions[0];
+        foreach (var candidate in AppSettings.SelectableMaxTokensOptions)
+        {
+            if (candidate > value) break;
+            option = candidate;
+        }
+        return option;
+    }
+
+    internal static int SnapDownToSelectableContextOption(int value)
+    {
+        var option = AppSettings.SelectableContextOptions[0];
+        foreach (var candidate in AppSettings.SelectableContextOptions)
+        {
+            if (candidate > value) break;
+            option = candidate;
+        }
+        return option;
     }
 
     private static int SnapToOption(int value, int[] options)

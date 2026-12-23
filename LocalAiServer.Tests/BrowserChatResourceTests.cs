@@ -25,8 +25,9 @@ public sealed class BrowserChatResourceTests
 {
     private static readonly string[] ForbiddenBrowserChatTools =
     {
-        "write_text_file", "edit_text_file", "delete_file", "download_file",
-        "open_application", "run_command", "open_url", "activate_window", "move_window",
+        "write_text_file", "edit_text_file", "append_text_file", "create_directory",
+        "copy_file", "move_file", "delete_file", "download_file",
+        "open_file", "open_application", "run_command", "open_url", "activate_window", "move_window",
         "set_window_state", "set_volume", "set_mute", "media_control", "video_fullscreen",
         "click_at", "mouse_move", "type_text", "key_press", "scroll_at",
         "browser_back", "browser_forward", "wait"

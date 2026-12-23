@@ -99,11 +99,35 @@ public sealed class EngineInstallService
         _http = http;
     }
 
-    public async Task<string> InstallAsync(
+    public Task<string> InstallAsync(
         InstallableEngine engine,
         string installRoot,
         IProgress<string>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        InstallCoreAsync(engine, installRoot, progress, ct, replaceExisting: false, installedExePath: null);
+
+    /// <summary>
+    /// Updates an already-installed engine in place: the new release is downloaded and
+    /// extracted while the current install stays untouched, then swapped in. The caller
+    /// should stop a running engine before calling. When <paramref name="installedExePath"/>
+    /// points inside the Engines folder, its folder is removed after the new install
+    /// succeeds (covers release-named folders such as basalt-v0.9.0-windows-x64).
+    /// </summary>
+    public Task<string> UpdateAsync(
+        InstallableEngine engine,
+        string installRoot,
+        string? installedExePath = null,
+        IProgress<string>? progress = null,
+        CancellationToken ct = default) =>
+        InstallCoreAsync(engine, installRoot, progress, ct, replaceExisting: true, installedExePath);
+
+    private async Task<string> InstallCoreAsync(
+        InstallableEngine engine,
+        string installRoot,
+        IProgress<string>? progress,
+        CancellationToken ct,
+        bool replaceExisting,
+        string? installedExePath)
     {
         if (string.IsNullOrWhiteSpace(installRoot))
         {
@@ -112,15 +136,39 @@ public sealed class EngineInstallService
 
         var root = Path.GetFullPath(installRoot);
         Directory.CreateDirectory(root);
-        CleanupBrokenEngineFiles(engine, root);
 
-        return engine switch
+        string? supersededFolder = null;
+        if (!replaceExisting)
         {
-            InstallableEngine.Basalt => await InstallBasaltAsync(root, progress, ct).ConfigureAwait(false),
-            InstallableEngine.LlamaCpp => await InstallLlamaCppAsync(root, progress, ct).ConfigureAwait(false),
-            InstallableEngine.Strata => await InstallStrataAsync(root, progress, ct).ConfigureAwait(false),
+            CleanupBrokenEngineFiles(engine, root);
+        }
+        else if (!string.IsNullOrWhiteSpace(installedExePath) &&
+                 TryGetManagedFolder(root, installedExePath, out var managedFolder))
+        {
+            var target = Path.Combine(root, EngineInstallCatalog.TargetFolderName(engine));
+            if (!string.Equals(
+                    Path.TrimEndingDirectorySeparator(managedFolder),
+                    Path.TrimEndingDirectorySeparator(target),
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                supersededFolder = managedFolder;
+            }
+        }
+
+        var installedPath = engine switch
+        {
+            InstallableEngine.Basalt => await InstallBasaltAsync(root, progress, ct, replaceExisting).ConfigureAwait(false),
+            InstallableEngine.LlamaCpp => await InstallLlamaCppAsync(root, progress, ct, replaceExisting).ConfigureAwait(false),
+            InstallableEngine.Strata => await InstallStrataAsync(root, progress, ct, replaceExisting).ConfigureAwait(false),
             _ => throw new ArgumentOutOfRangeException(nameof(engine))
         };
+
+        if (supersededFolder is not null && Directory.Exists(supersededFolder))
+        {
+            TryDeleteDirectory(supersededFolder);
+        }
+
+        return installedPath;
     }
 
     /// <summary>
@@ -468,7 +516,8 @@ public sealed class EngineInstallService
     private async Task<string> InstallBasaltAsync(
         string installRoot,
         IProgress<string>? progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool replaceExisting)
     {
         var hardware = PcHardware.Detect();
         progress?.Report("Checking NVIDIA GPU compatibility for Basalt...");
@@ -498,26 +547,28 @@ public sealed class EngineInstallService
 
         var cudaVersion = BasaltCudaVersionFor(metadata, asset);
         progress?.Report($"Downloading Basalt for {hardware.GpuName} (CUDA {cudaVersion})...");
-        var target = await DownloadZipAndInstallAsync(
-            asset.BrowserDownloadUrl,
-            installRoot,
-            EngineInstallCatalog.TargetFolderName(InstallableEngine.Basalt),
-            "Basalt",
-            progress,
-            ct).ConfigureAwait(false);
-
+        string? staging = null;
         try
         {
-            await EnsureBasaltCudaLibrariesAsync(target, cudaVersion, progress, ct).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Do not leave a half-complete Basalt install that fails at Start.
-            TryDeleteDirectory(target);
-            throw;
-        }
+            var (stagingDir, payload) = await DownloadAndExtractAsync(
+                asset.BrowserDownloadUrl, installRoot, "Basalt", progress, ct).ConfigureAwait(false);
+            staging = stagingDir;
 
-        return target;
+            // Stage the CUDA runtime next to the extracted basalt.exe BEFORE swapping the
+            // target, so a failed update leaves the existing working install intact.
+            await EnsureBasaltCudaLibrariesAsync(payload, cudaVersion, progress, ct).ConfigureAwait(false);
+
+            progress?.Report("Installing Basalt...");
+            var target = Path.Combine(
+                installRoot, EngineInstallCatalog.TargetFolderName(InstallableEngine.Basalt));
+            ReplaceTargetWithPayload(payload, target, replaceExisting);
+            progress?.Report("Basalt installed.");
+            return target;
+        }
+        finally
+        {
+            if (staging is not null) TryDeleteDirectory(staging);
+        }
     }
 
     private async Task<BasaltReleaseMetadata?> LoadBasaltMetadataAsync(
@@ -674,7 +725,8 @@ public sealed class EngineInstallService
     private async Task<string> InstallLlamaCppAsync(
         string installRoot,
         IProgress<string>? progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool replaceExisting)
     {
         progress?.Report("Finding the latest Llama.cpp release...");
         var releases = await GetJsonAsync<List<GitHubRelease>>(
@@ -688,13 +740,23 @@ public sealed class EngineInstallService
 
         var (release, asset) = match.Value;
         progress?.Report($"Installing Llama.cpp {release.TagName}...");
-        return await DownloadZipAndInstallAsync(
-            asset.BrowserDownloadUrl,
-            installRoot,
-            EngineInstallCatalog.TargetFolderName(InstallableEngine.LlamaCpp),
-            "Llama.cpp",
-            progress,
-            ct).ConfigureAwait(false);
+        string? staging = null;
+        try
+        {
+            var (stagingDir, payload) = await DownloadAndExtractAsync(
+                asset.BrowserDownloadUrl, installRoot, "Llama.cpp", progress, ct).ConfigureAwait(false);
+            staging = stagingDir;
+
+            var target = Path.Combine(
+                installRoot, EngineInstallCatalog.TargetFolderName(InstallableEngine.LlamaCpp));
+            ReplaceTargetWithPayload(payload, target, replaceExisting);
+            progress?.Report("Llama.cpp installed.");
+            return target;
+        }
+        finally
+        {
+            if (staging is not null) TryDeleteDirectory(staging);
+        }
     }
 
     /// <summary>
@@ -728,20 +790,15 @@ public sealed class EngineInstallService
         return null;
     }
 
-    private async Task<string> DownloadZipAndInstallAsync(
+    private async Task<(string Staging, string Payload)> DownloadAndExtractAsync(
         string url,
         string installRoot,
-        string targetFolderName,
         string label,
         IProgress<string>? progress,
         CancellationToken ct)
     {
-        var target = Path.Combine(installRoot, targetFolderName);
-        EnsureTargetCanBeCreated(target);
-
         var staging = Path.Combine(installRoot, ".install-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(staging);
-
         try
         {
             var archive = Path.Combine(staging, "engine.zip");
@@ -754,42 +811,115 @@ public sealed class EngineInstallService
             ct.ThrowIfCancellationRequested();
 
             var payload = FindPayloadRoot(extracted);
-            progress?.Report($"Installing {label}...");
+            return (staging, payload);
+        }
+        catch
+        {
+            TryDeleteDirectory(staging);
+            throw;
+        }
+    }
 
-            if (Directory.Exists(target))
+    /// <summary>
+    /// Moves an extracted/staged payload into <paramref name="target"/>. With
+    /// <paramref name="replaceExisting"/> the old target is renamed to a temporary backup
+    /// first and restored if the move fails, so a failed update never destroys the
+    /// working engine.
+    /// </summary>
+    internal static void ReplaceTargetWithPayload(string payload, string target, bool replaceExisting)
+    {
+        var parent = Path.GetDirectoryName(Path.GetFullPath(target)) ?? "";
+        Directory.CreateDirectory(parent);
+
+        string? backup = null;
+        if (Directory.Exists(target))
+        {
+            if (!replaceExisting)
             {
-                if (Directory.EnumerateFileSystemEntries(target).Any())
+                if (HasAnyFile(target))
                 {
                     throw new IOException($"\"{target}\" already exists and is not empty. Choose another Engines folder.");
                 }
 
                 DeleteDirectoryTree(target);
             }
-
-            Directory.Move(payload, target);
-            progress?.Report($"{label} installed.");
-            return target;
+            else
+            {
+                backup = Path.Combine(parent, ".install-backup-" + Guid.NewGuid().ToString("N"));
+                Directory.Move(target, backup);
+            }
         }
-        finally
+        else if (File.Exists(target))
         {
-            TryDeleteDirectory(staging);
+            if (!replaceExisting)
+            {
+                throw new IOException($"\"{target}\" already exists and is not empty. Choose another Engines folder.");
+            }
+
+            backup = Path.Combine(parent, ".install-backup-" + Guid.NewGuid().ToString("N"));
+            File.Move(target, backup);
+        }
+
+        try
+        {
+            Directory.Move(payload, target);
+        }
+        catch
+        {
+            if (backup is not null)
+            {
+                try
+                {
+                    if (Directory.Exists(backup) && !Directory.Exists(target))
+                        Directory.Move(backup, target);
+                    else if (File.Exists(backup) && !File.Exists(target))
+                        File.Move(backup, target);
+                }
+                catch
+                {
+                    // Best effort restore; the original move exception is reported.
+                }
+            }
+
+            throw;
+        }
+
+        if (backup is not null)
+        {
+            try
+            {
+                if (Directory.Exists(backup)) DeleteDirectoryTree(backup);
+                else if (File.Exists(backup)) File.Delete(backup);
+            }
+            catch
+            {
+                // A leftover backup is cleaned by the next install's staging cleanup.
+            }
         }
     }
 
     private async Task<string> InstallStrataAsync(
         string installRoot,
         IProgress<string>? progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool replaceExisting)
     {
         var target = Path.Combine(installRoot, EngineInstallCatalog.TargetFolderName(InstallableEngine.Strata));
-        EnsureTargetCanBeCreated(target);
-        Directory.CreateDirectory(target);
-
         var staging = Path.Combine(installRoot, ".install-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(staging);
 
+        // The Strata installer writes absolute paths into its data directory (venv /
+        // launcher), so it must run against the final target path. Move an existing
+        // install aside first and put it back if the update fails.
+        string? backup = null;
         try
         {
+            if (replaceExisting && Directory.Exists(target))
+            {
+                backup = Path.Combine(installRoot, ".install-backup-" + Guid.NewGuid().ToString("N"));
+                Directory.Move(target, backup);
+            }
+
             var script = Path.Combine(staging, "install.ps1");
             progress?.Report("Downloading the Strata installer...");
             var bytes = await _http.GetByteArrayAsync(
@@ -840,13 +970,23 @@ public sealed class EngineInstallService
                     (string.IsNullOrWhiteSpace(detail) ? "." : ": " + LastLines(detail, 4)));
             }
 
+            if (backup is not null)
+            {
+                try { TryDeleteDirectory(backup); } catch { /* best effort */ }
+            }
+
             progress?.Report("Strata installed.");
             return target;
         }
         catch
         {
             // Fresh target: remove everything a failed/cancelled install created.
+            // Update: restore the previous install untouched.
             TryDeleteDirectory(target);
+            if (backup is not null && Directory.Exists(backup))
+            {
+                try { Directory.Move(backup, target); } catch { /* best effort restore */ }
+            }
             throw;
         }
         finally

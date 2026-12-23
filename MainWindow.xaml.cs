@@ -27,18 +27,21 @@ public partial class MainWindow : Window
 {
     private const int MaxLogLength = 200_000;
     private const int MaxPendingLogLines = 10_000;
+    private const int MaxPendingLogChars = 200_000;
+    private const int MaxLogLineChars = 4_000;
 
     private readonly SettingsService _settingsService;
     private readonly EngineServerManager _server;
     private readonly EngineInstallService _engineInstaller = new();
     private readonly ModelDownloadService _modelDownloader = new();
-    private readonly DownloadHealthService _healthService = new();
+    private readonly EngineUpdateService _engineUpdateService = new();
+    private readonly DownloadLinkOverrideStore _downloadLinkOverrides = DownloadLinkOverrideStore.Load();
+    private readonly DownloadHealthService _healthService;
     private readonly ResourceStore _resources = new();
     private readonly ChatController _chatController;
     private readonly WebChatServer _webChat;
     private readonly QuickChatWindow _quickChat;
     private readonly StatusView _statusView;
-    private StatusView? _statusPopupView;
     private StatusWindow? _statusWindow;
     private GlobalHotkeyService? _hotkey;
 
@@ -54,6 +57,7 @@ public partial class MainWindow : Window
     private readonly List<string> _pendingLog = [];
     private readonly DispatcherTimer _logTimer;
     private string _logText = "";
+    private int _pendingLogChars;
     private int _logBigChars;
 
     private string _currentHotkey = HotkeyGesture.DefaultGesture;
@@ -68,7 +72,10 @@ public partial class MainWindow : Window
     private bool _busyEngineUninstalling;
     private CancellationTokenSource? _engineInstallCts;
     private bool _engineInstallStopping;
-    private bool _healthCheckInProgress;
+    private bool _engineUpdateInProgress;
+    private EngineLaunchTuning.ContextFitError? _pendingContextFitError;
+    private int _contextRetryCount;
+    private bool _clampContextOnNextStart;
 
     /// <summary>True when at least one local AI engine (Basalt / llama.cpp) is detected on this PC.</summary>
     public bool HasEngineInstalled { get; private set; }
@@ -76,9 +83,8 @@ public partial class MainWindow : Window
     private bool _pcSpecsLoaded;
     private bool _pcSpecsLoading;
 
-    /// <summary>Last PC specs read for About; also drives the context/token recommendations in Settings.</summary>
+    /// <summary>Last PC specs read for About.</summary>
     private List<(string Label, string Value)>? _cachedSpecs;
-    private bool _recLoadKicked;
 
     /// <summary>Current content-panel width; computed by <see cref="UpdatePanelWidths"/>.</summary>
     private double _sidePanelWidth = 560;
@@ -164,6 +170,11 @@ public partial class MainWindow : Window
         _server = server;
         Topmost = settingsService.Settings.AlwaysOnTop;
 
+        // Apply any persisted download-link repairs to the model catalog before the
+        // download window or health check reads it.
+        ModelCatalog.UseLinkOverrides(_downloadLinkOverrides);
+        _healthService = new DownloadHealthService(_downloadLinkOverrides);
+
         // The network chat server calls this from background threads, so it must
         // marshal the ModelCombo access to the UI thread (see GetModelNameForChat).
         Func<string> modelNameForChat = GetModelNameForChat;
@@ -230,17 +241,20 @@ public partial class MainWindow : Window
 
         _server.StateChanged += (_, state) => Dispatcher.BeginInvoke(new Action(() =>
         {
+            if (state == ServerState.Failed) TryAutoRetryLowerContext();
             UpdateServerUi();
             UpdateWebChatServer();
 
             // Index the Resources reference material (metadata only) whenever the server starts.
             if (state == ServerState.Running)
             {
+                _contextRetryCount = 0;
+                _pendingContextFitError = null;
                 _ = Task.Run(() => _resources.ReloadAsync(_settingsService.Settings.ResourcesFolder, AppendLog));
             }
 
         }));
-        _server.LogReceived += (_, line) => AppendLog(line);
+        _server.LogReceived += (_, line) => OnServerLog(line);
 
         SizeChanged += (_, _) => UpdatePanelWidths();
 
@@ -265,6 +279,12 @@ public partial class MainWindow : Window
         // Show(): an exception there left a window the app never showed. Run them here
         // instead, behind the visible window, and let RefreshModelsAsync log failures.
         await RefreshModelsAsync();
+        if (_settingsService.Settings.AutoCheckUpdatesOnStartup)
+        {
+            // "Auto update on start-up": run the same update + link health check as the
+            // button, but install available updates without prompting.
+            _ = CheckForUpdatesAsync(autoUpdate: true);
+        }
         try
         {
             UpdateWebChatServer();
@@ -574,9 +594,7 @@ public partial class MainWindow : Window
         UpdateMenuButtonState();
         UpdateMenuTabStates();
         UpdateServerUi();
-        UpdateRecommendationLabels();
         _statusView?.Refresh();
-        _statusPopupView?.Refresh();
     }
 
     private void MenuSettings_Click(object sender, RoutedEventArgs e)
@@ -766,6 +784,14 @@ public partial class MainWindow : Window
 
         if (_server.State is ServerState.Running or ServerState.Starting) return;
 
+        var clampContextOnly = _clampContextOnNextStart;
+        _clampContextOnNextStart = false;
+        if (!clampContextOnly)
+        {
+            _contextRetryCount = 0;
+            _pendingContextFitError = null;
+        }
+
         if (!HasEngineInstalled)
         {
             AppendLog("[app] No local AI engine is installed on this PC, so the server cannot start. Install an engine from the AI panel in the ☰ menu.");
@@ -786,7 +812,21 @@ public partial class MainWindow : Window
             return;
         }
 
-        AutoTuneLocalLaunch(settings);
+        AutoTuneLocalLaunch(settings, model.Path, clampContextOnly);
+
+        var modelBlocked = ModelCatalog.LaunchBlockedReason(
+            descriptor.Kind, model.Path, PcHardware.Detect().VramGb);
+        if (modelBlocked is not null)
+        {
+            AppendLog("[app] " + modelBlocked);
+            if (!silent)
+            {
+                MessageBox.Show(this, modelBlocked, $"{descriptor.DisplayName} cannot load this model",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            UpdateServerUi();
+            return;
+        }
 
         var engineExe = descriptor.FindExecutable(settings);
 
@@ -821,6 +861,9 @@ public partial class MainWindow : Window
                     case EngineKind.LlamaCpp:
                         settings.LlamaExePath = _server.ResolvedExePath;
                         break;
+                    case EngineKind.Strata:
+                        settings.StrataExePath = _server.ResolvedExePath;
+                        break;
                 }
             }
             _settingsService.Save();
@@ -841,32 +884,103 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Applies the recommended launch-time context/output settings for this PC's
-    /// RAM/VRAM before Start, so every engine (Basalt or llama.cpp) launches with the
-    /// recommended setup. The tuned values are saved and reflected in the Settings
-    /// controls so chat budgeting matches the engine's actual context.
+    /// Recomputes the automatic Max context / Max tokens budget from the current free
+    /// VRAM/RAM and the selected model (dense Basalt models also may turn the drafter
+    /// off). Runs when the model changes and right before Start. With
+    /// <paramref name="clampOnly"/> (automatic context fallback retry) it only lowers an
+    /// already-fitted value and never raises the just-lowered one.
     /// </summary>
-    private void AutoTuneLocalLaunch(AppSettings settings)
+    private bool AutoTuneLocalLaunch(AppSettings settings, string? modelPath, bool clampOnly = false)
     {
         var hardware = PcHardware.Detect();
-        if (!hardware.IsKnown) return;
+        if (!hardware.IsKnown) return false;
 
-        if (!EngineLaunchTuning.ApplyRecommendedLaunchSettings(settings, hardware)) return;
+        var catalogModel = string.IsNullOrWhiteSpace(modelPath)
+            ? null
+            : ModelCatalog.FindCatalogModel(settings.EngineKindValue, modelPath);
+        var availability = PcHardware.DetectAvailability();
+        var budget = EngineLaunchTuning.ComputeAutoBudget(hardware, availability, catalogModel);
 
+        var context = clampOnly ? Math.Min(settings.ContextSize, budget.ContextSize) : budget.ContextSize;
+        var tokens = clampOnly ? Math.Min(settings.MaxTokens, budget.MaxTokens) : budget.MaxTokens;
+        var changed = settings.ContextSize != context || settings.MaxTokens != tokens;
+        settings.ContextSize = context;
+        settings.MaxTokens = tokens;
+        if (changed) _settingsService.Save();
+
+        AppendLog($"[app] Auto launch budget: max context {context:N0}, max tokens {tokens:N0} " +
+                  $"({budget.Basis}; free {availability.FreeVramGb:0.#} GB VRAM / {availability.FreeRamGb:0.#} GB RAM" +
+                  (budget.DisableBasaltDrafter ? ", drafter off" : "") + ").");
+        return changed;
+    }
+
+    /// <summary>
+    /// Captures engine-reported context/VRAM mismatches (Basalt's load planner) so the
+    /// failed start can retry automatically at a context that fits the card.
+    /// </summary>
+    private void OnServerLog(string line)
+    {
+        if (EngineLaunchTuning.TryParseContextFitError(line, out var fitError))
+        {
+            _pendingContextFitError = fitError;
+            // The process can exit before the async stdout/stderr lines are drained, so
+            // retry from here too after a short delay (StateChanged may already be past).
+            _ = RetryAfterContextErrorAsync();
+        }
+        AppendLog(line);
+    }
+
+    private async Task RetryAfterContextErrorAsync()
+    {
+        await Task.Delay(300);
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (_server.State == ServerState.Failed) TryAutoRetryLowerContext();
+        });
+    }
+
+    /// <summary>
+    /// When the engine exits because the automatic max context does not fit in VRAM,
+    /// lowers context/tokens to the next workable option and retries the launch
+    /// automatically instead of leaving the model failing to load.
+    /// </summary>
+    private bool TryAutoRetryLowerContext()
+    {
+        if (_pendingContextFitError is not { } error) return false;
+        _pendingContextFitError = null;
+
+        var settings = _settingsService.Settings;
+        if (settings.IsRemoteMode || ModelCombo.SelectedItem is not ModelItem model) return false;
+        var displayName = EngineCatalog.Get(settings.EngineKindValue).DisplayName;
+
+        if (_contextRetryCount >= 3)
+        {
+            AppendLog($"[app] {displayName} still could not load the model after lowering max context.");
+            return false;
+        }
+
+        var suggestion = EngineLaunchTuning.SuggestLowerContext(error);
+        if (suggestion <= 0)
+        {
+            AppendLog($"[app] {displayName} needs {error.NeededMiB:N0} MiB of VRAM for max context {error.RequestedContext:N0}, " +
+                      $"but only {error.AvailableMiB:N0} MiB is available. Close other GPU apps or choose a smaller model.");
+            return false;
+        }
+        if (suggestion >= settings.ContextSize) return false;
+
+        _contextRetryCount++;
+        var previousContext = settings.ContextSize;
+        settings.ContextSize = suggestion;
+        var suggestedTokens = SettingsService.SnapDownToSelectableMaxTokensOption(Math.Max(1024, suggestion / 2));
+        if (settings.MaxTokens > suggestedTokens) settings.MaxTokens = suggestedTokens;
         _settingsService.Save();
-        _loadingSettings = true;
-        try
-        {
-            SelectContextOption(ContextCombo, settings.ContextSize);
-            SelectMaxTokensOption(MaxTokensCombo, settings.MaxTokens);
-        }
-        finally
-        {
-            _loadingSettings = false;
-        }
-        UpdateRecommendationLabels();
-        AppendLog($"[app] Auto-tuned launch settings for this PC ({hardware.Describe()}): " +
-                  $"max context {settings.ContextSize:N0}, max tokens {settings.MaxTokens:N0}.");
+
+        AppendLog($"[app] {displayName} could not fit max context {previousContext:N0} " +
+                  $"(needs {error.NeededMiB:N0} MiB, {error.AvailableMiB:N0} MiB available). " +
+                  $"Retrying {Path.GetFileName(model.Path)} with auto max context {settings.ContextSize:N0}.");
+        _clampContextOnNextStart = true;
+        _ = StartServerAsync(silent: true);
+        return true;
     }
 
     private async Task StopServerAsync()
@@ -1219,12 +1333,19 @@ public partial class MainWindow : Window
             var descriptor = EngineCatalog.Get(settings.EngineKindValue);
             var items = new List<ModelItem>();
 
-            NoModelsHint.Text = descriptor.Kind == EngineKind.LlamaCpp
-                ? "No .gguf models found. Drop GGUF model files into the models folder or change the folder in Settings."
-                : "No .basalt models found. Drop Basalt model files (.basalt) into the models folder or change the folder in Settings.";
+            NoModelsHint.Text = descriptor.Kind switch
+            {
+                EngineKind.LlamaCpp =>
+                    "No .gguf models found. Drop GGUF model files into the models folder or change the folder in Settings.",
+                EngineKind.Strata =>
+                    "No .gguf models found for Strata. Drop GGUF model files into the models folder or change the folder in Settings.",
+                _ =>
+                    "No .basalt models found. Drop Basalt model files (.basalt) into the models folder or change the folder in Settings."
+            };
 
             if (Directory.Exists(settings.ModelsFolder))
             {
+                var hardware = PcHardware.Detect();
                 try
                 {
                     foreach (var file in EnumerateModelFiles(settings.ModelsFolder, descriptor.ModelExtension))
@@ -1237,9 +1358,19 @@ public partial class MainWindow : Window
                             continue;
                         }
 
-                        if (descriptor.Kind == EngineKind.LlamaCpp)
+                        var catalogModel = ModelCatalog.FindCatalogModel(descriptor.Kind, file);
+                        if (catalogModel is not null &&
+                            !ModelCatalog.FitsMemory(catalogModel, hardware.RamGb, hardware.VramGb))
+                        {
+                            AppendLog("[app] Ignoring model that does not fit this PC: " + file);
+                            continue;
+                        }
+
+                        if (descriptor.ModelExtension.Equals("gguf", StringComparison.OrdinalIgnoreCase))
                         {
                             if (name.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (descriptor.Kind == EngineKind.Strata &&
+                                name.StartsWith("dflash", StringComparison.OrdinalIgnoreCase)) continue;
 
                             var splitPart = SplitPartRegex.Match(name);
                             if (splitPart.Success && splitPart.Groups[1].Value != "00001") continue;
@@ -1308,6 +1439,7 @@ public partial class MainWindow : Window
             settings.RemoteModelCache ??= new List<string>();
             if (!settings.RemoteModelCache.Contains(item.Path)) settings.RemoteModelCache.Add(item.Path);
             _settingsService.Save();
+            AutoTuneLocalLaunch(settings, modelPath: null);
             LoadSettingsIntoPanel();
             UpdateServerUi();
             _chatController.RefreshAvailability();
@@ -1318,6 +1450,8 @@ public partial class MainWindow : Window
 
         settings.LastModelPath = item.Path;
         _settingsService.Save();
+        // Max context / max tokens are automatic: recalculate for the newly selected model.
+        AutoTuneLocalLaunch(settings, item.Path);
         UpdateServerUi();
 
         // Picking another model while the server is up loads it right away - no terminal needed.
@@ -1452,60 +1586,6 @@ public partial class MainWindow : Window
             string.Equals(Path.GetFileName(i.Path), fileName, StringComparison.OrdinalIgnoreCase));
 
         if (match is not null) ModelCombo.SelectedItem = match;
-    }
-
-    /// <summary>
-    /// Remote API: calculate the best max context and max tokens for this PC's RAM/VRAM
-    /// (same heuristic as the local Auto button) and apply them to the settings.
-    /// </summary>
-    private async void AutoContext_Click(object sender, RoutedEventArgs e)
-    {
-        var settings = _settingsService.Settings;
-        if (!settings.IsRemoteMode) return;
-
-        AutoContextBtn.IsEnabled = false;
-
-        try
-        {
-            if (_cachedSpecs is null && !_pcSpecsLoaded)
-                await LoadPcSpecsAsync();
-            var waitedMs = 0;
-            while (_cachedSpecs is null && _pcSpecsLoading && waitedMs < 10000)
-            {
-                await Task.Delay(100);
-                waitedMs += 100;
-            }
-
-            var specs = _cachedSpecs ?? new List<(string Label, string Value)>();
-            var (context, tokens, basis) = RecommendContextTokens(specs);
-
-            settings.ContextSize = context;
-            settings.MaxTokens = tokens;
-            _settingsService.Save();
-
-            _loadingSettings = true;
-            try
-            {
-                SelectContextOption(ContextCombo, context);
-                SelectMaxTokensOption(MaxTokensCombo, tokens);
-            }
-            finally
-            {
-                _loadingSettings = false;
-            }
-            UpdateRecommendationLabels();
-
-            var message = $"Auto: context {context:N0}, max tokens {tokens:N0} ({basis}).";
-            AppendLog("[app] " + message);
-        }
-        catch (Exception ex)
-        {
-            AppendLog("[app] Auto failed: " + ex.Message);
-        }
-        finally
-        {
-            UpdateEngineSettingsLock();
-        }
     }
 
     private void OpenModelsFolder_Click(object sender, RoutedEventArgs e)
@@ -1741,92 +1821,7 @@ public partial class MainWindow : Window
         finally
         {
             _pcSpecsLoading = false;
-            UpdateRecommendationLabels();
         }
-    }
-
-    /// <summary>
-    /// Shows PC-based recommended values in the Max context / Max tokens labels and
-    /// warns (red) when the current setting exceeds what this PC can comfortably run.
-    /// Specs come from the cached Status-page CIM reading; if none is cached yet, a
-    /// one-time background read is kicked off and the labels update when it lands.
-    /// </summary>
-    private void UpdateRecommendationLabels()
-    {
-        var settings = _settingsService.Settings;
-
-        if (_cachedSpecs is null)
-        {
-            ContextLabel.Text = "Max context";
-            MaxTokensLabel.Text = "Max tokens";
-            ContextRecommendationText.Text = "Checking PC…";
-            MaxTokensRecommendationText.Text = "Checking PC…";
-            ContextRecommendationText.Foreground = (Brush)FindResource("MutedBrush");
-            MaxTokensRecommendationText.Foreground = (Brush)FindResource("MutedBrush");
-            if (!_recLoadKicked && !_pcSpecsLoaded && !_pcSpecsLoading)
-            {
-                _recLoadKicked = true;
-                _ = LoadPcSpecsAsync();
-            }
-            return;
-        }
-
-        var (recommendedContext, recommendedTokens, basis) = RecommendContextTokens(_cachedSpecs);
-
-        ContextLabel.Text = "Max context";
-        var contextOver = settings.ContextSize > recommendedContext;
-        var showKvEstimate = !settings.IsRemoteMode && settings.EngineKindValue == EngineKind.Basalt;
-        var kvText = showKvEstimate
-            ? $"Full-context KV = {FormatKvSize(EngineCatalog.EstimateKvBytes(settings.ContextSize, settings.BasaltKvFormat))}."
-            : "";
-        if (contextOver)
-        {
-            ContextRecommendationText.Text =
-                $"⚠ Above the comfortable limit for this PC ({basis}), recommended ≤ {recommendedContext:N0}." +
-                (showKvEstimate ? $" {kvText} Long contexts borrow from the expert cache and slow generation." : "");
-            ContextRecommendationText.Foreground = (Brush)FindResource("WarningBrush");
-        }
-        else if (showKvEstimate)
-        {
-            ContextRecommendationText.Text = $"{kvText} KV is elastic: it grows only with the conversation.";
-            ContextRecommendationText.Foreground = (Brush)FindResource("MutedBrush");
-        }
-        else
-        {
-            ContextRecommendationText.Text = "";
-            ContextRecommendationText.Foreground = (Brush)FindResource("MutedBrush");
-        }
-
-        MaxTokensLabel.Text = "Max tokens";
-        var tokensOver = settings.MaxTokens > recommendedTokens;
-        MaxTokensRecommendationText.Text = tokensOver
-            ? $"⚠ Too high for this PC ({basis}), use ≤ {recommendedTokens:N0}."
-            : "";
-        MaxTokensRecommendationText.Foreground = (Brush)FindResource(tokensOver ? "DangerBrush" : "MutedBrush");
-    }
-
-    private static string FormatKvSize(long bytes)
-    {
-        var mib = bytes / (1024d * 1024d);
-        return mib >= 1024 ? $"{mib / 1024:0.0} GiB" : $"{mib:0} MiB";
-    }
-
-    /// <summary>
-    /// Heuristic fit tiers from system RAM + discrete VRAM: larger models/KV cache need
-    /// headroom, so weak PCs get a much smaller context (and output cap) recommendation.
-    /// </summary>
-    private static (int Context, int Tokens, string Basis) RecommendContextTokens(
-        List<(string Label, string Value)> specs)
-    {
-        var (ramGb, vramGb, hasGpu) = ParsePcMemoryGb(specs);
-
-        var (context, tokens) = EngineLaunchTuning.RecommendContextTokens(ramGb, vramGb, hasGpu);
-
-        var basis = ramGb > 0 ? $"{ramGb:0.#} GB RAM" : "RAM unknown";
-        basis += vramGb > 0
-            ? $", {vramGb:0.#} GB VRAM"
-            : hasGpu ? ", integrated GPU (shared RAM)" : ", no GPU detected";
-        return (context, tokens, basis);
     }
 
     /// <summary>System RAM and discrete-GPU VRAM (GiB) parsed from the cached PC specs; 0 when unknown.</summary>
@@ -1928,6 +1923,10 @@ public partial class MainWindow : Window
             return;
         }
         CancelPendingPanelShow();
+
+        // If the pop-out is showing, bring the shared Status view back to the docked tab.
+        if (_statusWindow is { IsVisible: true }) _statusWindow.HideStatus();
+        if (!ReferenceEquals(StatusPanel.Child, _statusView)) AttachStatusViewToPanel();
 
         HideSettingsPanel(animate: false);
         HideAboutPanel(animate: false);
@@ -2089,51 +2088,45 @@ public partial class MainWindow : Window
         AiPanel.BeginAnimation(WidthProperty, animation);
     }
 
-    /// <summary>Applies an action to the docked Status panel and, once created, the pop-out's Status view.</summary>
-    private void ForEachStatusView(Action<StatusView> action)
+    /// <summary>Applies an action to the shared Status view (identical in the docked tab and the pop-out).</summary>
+    private void ForEachStatusView(Action<StatusView> action) => action(_statusView);
+
+    /// <summary>Re-docks the shared StatusView after the pop-out window closes/hides.</summary>
+    private void AttachStatusViewToPanel()
     {
-        action(_statusView);
-        if (_statusPopupView is not null) action(_statusPopupView);
+        _statusView.ShowHeader = true;
+        if (!ReferenceEquals(StatusPanel.Child, _statusView))
+        {
+            StatusPanel.Child = _statusView;
+        }
     }
 
     /// <summary>
-    /// Opens (or reactivates) the Status pop-out window: a second live
-    /// StatusView with the server log beneath it (always-on-top only while its
-    /// checkbox is ticked). Opening it closes the main window's
-    /// menu (and the docked Status panel) behind it; both views are fed the same PC
-    /// specs and log text.
+    /// Opens (or reactivates) the Status pop-out window. It hosts the same single
+    /// <see cref="StatusView"/> instance as the docked Status tab (moved between the
+    /// main window panel and the pop-out), so both are always exactly the same: one
+    /// layout, one refresh, one server log. Opening it closes the main window's menu
+    /// (and the docked Status panel) behind it.
     /// </summary>
     private void OpenStatusWindow()
     {
         if (_statusWindow is null)
         {
-            var popupView = new StatusView(
-                settingsProvider: () => _settingsService.Settings,
-                server: _server,
-                webChat: _webChat,
-                chat: _chatController,
-                modelNameForChat: GetModelNameForChat);
-            _statusPopupView = popupView;
-            // The pop-out window has its own title bar + Close header; hide the panel's
-            // original "Status / Pop out / X" heading row inside it.
-            popupView.ShowHeader = false;
-            popupView.CloseRequested += () => _statusWindow?.HideStatus();
-            popupView.PopOutRequested += OpenStatusWindow;
-            if (_cachedSpecs is not null) popupView.ShowPcSpecs(_cachedSpecs);
-            else if (_pcSpecsLoading) popupView.SetPcSpecsLoading();
-
-            _statusWindow = new StatusWindow(popupView);
+            _statusWindow = new StatusWindow();
+            _statusWindow.ViewReleased += AttachStatusViewToPanel;
         }
 
-        // Drain queued lines first, then seed from the main log (the pop-out only
-        // receives live batches while visible, so re-seeding avoids gaps/dupes).
+        // Drain queued lines first, then seed the shared view's log before showing it.
         FlushPendingLog();
-        _statusPopupView?.SetLogText(_logText);
+        _statusView.SetLogText(_logText);
 
         // Popping out takes over from the docked panel: close the main window's menu
         // (and with it the docked Status panel) behind the pop-out.
         CloseMenuAndSettings();
-        _statusWindow.ShowStatus();
+
+        // The docked panel owns the view until now: detach it before hosting in the window.
+        if (ReferenceEquals(StatusPanel.Child, _statusView)) StatusPanel.Child = null;
+        _statusWindow.ShowStatus(_statusView);
 
         if (!_pcSpecsLoaded && !_pcSpecsLoading) _ = LoadPcSpecsAsync();
     }
@@ -2456,35 +2449,254 @@ public partial class MainWindow : Window
         EnginesBrowseBtn.IsEnabled = true;
     }
 
-    private async void HealthCheck_Click(object sender, RoutedEventArgs e)
+    private async void CheckUpdates_Click(object sender, RoutedEventArgs e)
     {
-        if (_healthCheckInProgress) return;
-        _healthCheckInProgress = true;
-        HealthCheckButton.IsEnabled = false;
-        HealthCheckStatusText.Text = "Checking download links…";
+        await CheckForUpdatesAsync(autoUpdate: false);
+    }
 
-        var progress = new Progress<string>(message => HealthCheckStatusText.Text = message);
+    /// <summary>
+    /// Checks every installed local engine against its latest GitHub release and runs the
+    /// download-link health check (automatically repairing or removing broken links).
+    /// On demand an available update is prompted for; with <paramref name="autoUpdate"/>
+    /// (startup) updates are installed to the latest version without asking.
+    /// </summary>
+    private async Task CheckForUpdatesAsync(bool autoUpdate)
+    {
+        if (_engineUpdateInProgress) return;
+        _engineUpdateInProgress = true;
+        CheckUpdatesButton.IsEnabled = false;
+        var originalContent = CheckUpdatesButton.Content;
+        CheckUpdatesButton.Content = "Checking…";
+        AppendLog("[updates] Checking installed engines and download links…");
+
         try
         {
-            var report = await _healthService.CheckAllAsync(progress);
-            HealthCheckStatusText.Text = report.Summary;
-            AppendLog("[health] " + report.Summary);
-            foreach (var item in report.BrokenItems)
+            var settings = _settingsService.Settings;
+            var updateProgress = new Progress<string>(message => AppendLog("[updates] " + message));
+            var healthProgress = new Progress<string>(message => AppendLog("[health] " + message));
+
+            // Engine updates and download-link health are independent; run them together.
+            var updateTask = _engineUpdateService.CheckInstalledAsync(settings, updateProgress);
+            var healthTask = _healthService.CheckAndRepairAsync(healthProgress);
+            await Task.WhenAll(updateTask, healthTask);
+
+            var report = await updateTask;
+            var health = await healthTask;
+
+            AppendLog("[updates] " + report.Summary);
+            AppendLog("[health] " + health.Summary);
+            foreach (var status in report.Engines)
             {
-                AppendLog("[health] unavailable: " + item.Name + " — " + item.Url +
-                          " (" + (item.Error ?? "HTTP " + item.StatusCode) + ")");
+                if (status.Error is not null)
+                {
+                    AppendLog($"[updates] {status.DisplayName}: check failed — {status.Error}");
+                }
+                else if (status.UpdateAvailable)
+                {
+                    AppendLog($"[updates] {status.DisplayName}: {status.InstalledVersion} -> {status.LatestVersion} available.");
+                }
             }
+            foreach (var repair in health.Repairs)
+            {
+                if (repair.Removed)
+                {
+                    AppendLog($"[health] Removed broken download entry: {repair.Link.Name} ({repair.Link.Url})");
+                }
+                else
+                {
+                    AppendLog($"[health] Updated download link for {repair.Link.Name}: {repair.ReplacementUrl}");
+                }
+            }
+
+            var updates = report.Engines
+                .Where(status => status.UpdateAvailable && status.Error is null)
+                .ToList();
+            if (updates.Count == 0)
+            {
+                AppendLog("[updates] All installed engines are up to date.");
+                return;
+            }
+
+            if (!autoUpdate)
+            {
+                var detail = new StringBuilder();
+                detail.AppendLine("New engine updates are available:");
+                detail.AppendLine();
+                foreach (var status in updates)
+                {
+                    detail.AppendLine($"  • {status.DisplayName}: {status.InstalledVersion} -> {status.LatestVersion}");
+                }
+                detail.AppendLine();
+                detail.AppendLine("Download and install these updates automatically? " +
+                                  "The AI server is stopped first if it is running.");
+
+                var answer = ConfirmDialog.Ask(
+                    this,
+                    "Update available",
+                    detail.ToString().TrimEnd(),
+                    approveText: "Update automatically",
+                    denyText: "Later");
+                if (answer != ConfirmResult.Approve)
+                {
+                    AppendLog("[updates] Update postponed by user.");
+                    return;
+                }
+            }
+
+            await ApplyEngineUpdatesAsync(updates);
         }
         catch (Exception ex)
         {
-            HealthCheckStatusText.Text = "Health check failed: " + ex.Message;
-            AppendLog("[health] Health check failed: " + ex.Message);
+            AppendLog("[updates] Update check failed: " + ex.Message);
         }
         finally
         {
-            _healthCheckInProgress = false;
-            HealthCheckButton.IsEnabled = true;
+            _engineUpdateInProgress = false;
+            CheckUpdatesButton.Content = originalContent;
+            CheckUpdatesButton.IsEnabled = true;
         }
+    }
+
+    /// <summary>
+    /// Downloads and installs the new release for each engine that has an update
+    /// available. The running server is stopped first (and restarted afterwards when it
+    /// was running) so the engine files can be swapped safely.
+    /// </summary>
+    private async Task ApplyEngineUpdatesAsync(IReadOnlyList<EngineUpdateStatus> updates)
+    {
+        if (_engineOperationInProgress)
+        {
+            AppendLog("[updates] An engine install/uninstall is in progress; try the update again when it finishes.");
+            return;
+        }
+
+        var settings = _settingsService.Settings;
+        var root = settings.EnginesFolder;
+        var wasRunning = _server.State is ServerState.Running or ServerState.Starting;
+        if (wasRunning)
+        {
+            AppendLog("[updates] Stopping the AI server before updating engines…");
+            await StopServerAsync();
+        }
+
+        var updatedAny = false;
+        foreach (var status in updates)
+        {
+            var engine = status.Engine switch
+            {
+                EngineKind.Basalt => InstallableEngine.Basalt,
+                EngineKind.LlamaCpp => InstallableEngine.LlamaCpp,
+                EngineKind.Strata => InstallableEngine.Strata,
+                _ => (InstallableEngine?)null
+            };
+            if (engine is null) continue;
+
+            var installable = engine.Value;
+            var name = EngineInstallCatalog.DisplayName(installable);
+            var existingExe = FindEngineExecutable(status.Engine, settings);
+
+            using var cts = new CancellationTokenSource();
+            _engineInstallCts = cts;
+            _engineInstallStopping = false;
+            BeginEngineOperation(installable, uninstalling: false, $"Updating {name}…");
+            CheckUpdatesButton.Content = "Updating " + name + "…";
+            AppendLog($"[updates] Updating {name}: {status.InstalledVersion} -> {status.LatestVersion}.");
+
+            var progress = new Progress<string>(message =>
+            {
+                if (_engineInstallStopping) return;
+                EngineInstallStatusText.Text = message;
+                AppendLog("[updates] " + message);
+            });
+
+            try
+            {
+                var installedPath = await _engineInstaller.UpdateAsync(
+                    installable, root, existingExe, progress, cts.Token);
+
+                var newExe = FindInstalledExecutable(status.Engine, installedPath);
+                if (!string.IsNullOrWhiteSpace(newExe))
+                {
+                    switch (status.Engine)
+                    {
+                        case EngineKind.Basalt:
+                            settings.BasaltExePath = newExe;
+                            break;
+                        case EngineKind.LlamaCpp:
+                            settings.LlamaExePath = newExe;
+                            break;
+                        case EngineKind.Strata:
+                            settings.StrataExePath = newExe;
+                            break;
+                    }
+                }
+
+                updatedAny = true;
+                AppendLog($"[updates] {name} updated in \"{installedPath}\".");
+            }
+            catch (OperationCanceledException)
+            {
+                AppendLog($"[updates] {name} update stopped; the previous install was left in place.");
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"[updates] Could not update {name}: {ex.Message}");
+            }
+            finally
+            {
+                EndEngineOperation();
+            }
+        }
+
+        if (updatedAny)
+        {
+            var detected = EngineCatalog.Detect(settings);
+            if (updates.Any(update => update.Engine == EngineKind.Strata))
+            {
+                settings.StrataExePath = StrataLocator.FindStrata(root, settings.StrataExePath) ?? settings.StrataExePath;
+            }
+
+            AlignEngineKindWithDetected(detected);
+            _settingsService.Save();
+            UpdateEngineAvailabilityUi(detected);
+            await RefreshModelsAsync();
+            LoadSettingsIntoPanel();
+            UpdateServerUi();
+            RefreshEngineInstallUi();
+        }
+
+        if (wasRunning)
+        {
+            AppendLog("[updates] Restarting the AI server with the updated engine…");
+            await StartServerAsync(silent: true);
+        }
+    }
+
+    private static string? FindInstalledExecutable(EngineKind kind, string folder)
+    {
+        try
+        {
+            if (!Directory.Exists(folder)) return null;
+            var names = kind switch
+            {
+                EngineKind.Basalt => new[] { "basalt.exe" },
+                EngineKind.LlamaCpp => new[] { "llama-server.exe" },
+                EngineKind.Strata => new[] { "strata.exe", "strata.cmd" },
+                _ => []
+            };
+            foreach (var name in names)
+            {
+                var found = Directory.EnumerateFiles(folder, name, SearchOption.AllDirectories)
+                    .FirstOrDefault(EngineCatalog.IsUsableExecutableFile);
+                if (found is not null) return found;
+            }
+        }
+        catch
+        {
+            // Detection below still has the previous path/folder scan as fallback.
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -2709,24 +2921,6 @@ public partial class MainWindow : Window
         UpdateTrainingStatus(settings.TrainingFolder);
         PortBox.Text = EffectivePort(settings).ToString(CultureInfo.InvariantCulture);
 
-        if (ContextCombo.Items.Count == 0 && MaxTokensCombo.Items.Count == 0)
-        {
-            foreach (var option in AppSettings.SelectableContextOptions)
-                ContextCombo.Items.Add(FormatTokenOption(option));
-            foreach (var option in AppSettings.SelectableMaxTokensOptions)
-                MaxTokensCombo.Items.Add(FormatTokenOption(option));
-        }
-        SelectContextOption(ContextCombo, settings.ContextSize);
-        SelectMaxTokensOption(MaxTokensCombo, settings.MaxTokens);
-
-        if (KvFormatCombo.Items.Count == 0)
-        {
-            KvFormatCombo.Items.Add(AppSettings.BasaltKvInt8);
-            KvFormatCombo.Items.Add(AppSettings.BasaltKvNvfp4);
-        }
-        KvFormatCombo.SelectedIndex = string.Equals(settings.BasaltKvFormat, AppSettings.BasaltKvNvfp4,
-            StringComparison.OrdinalIgnoreCase) ? 1 : 0;
-
         TempBox.Text = settings.Temperature.ToString(CultureInfo.CurrentCulture);
         AgentTimeLimitBox.Text = settings.AgentTaskTimeLimitSeconds.ToString(CultureInfo.InvariantCulture);
         SystemPromptBox.Text = settings.SystemPrompt;
@@ -2736,6 +2930,7 @@ public partial class MainWindow : Window
         MinimizeOnCloseCheck.IsChecked = settings.MinimizeToTrayOnClose;
         AlwaysOnTopCheck.IsChecked = settings.AlwaysOnTop;
         BypassConfirmationsCheck.IsChecked = settings.BypassToolConfirmations;
+        AutoCheckUpdatesCheck.IsChecked = settings.AutoCheckUpdatesOnStartup;
         WebChatEnabledCheck.IsChecked = settings.WebChatEnabled;
         WebChatPortBox.Text = settings.WebChatPort.ToString(CultureInfo.InvariantCulture);
 
@@ -2786,7 +2981,6 @@ public partial class MainWindow : Window
         _loadingSettings = false;
         ThemeManager.Apply(settings.Theme);
         UpdateAiSourceUi();
-        UpdateRecommendationLabels();
         UpdateTaskTopmost();
     }
 
@@ -2816,18 +3010,8 @@ public partial class MainWindow : Window
         // ServerSectionHint removed; its text lives in the EngineCombo/PortBox tooltips.
         PortLabel.Visibility = localVisibility;
         PortBox.Visibility = localVisibility;
-        // Max context and Max tokens (prompt budget) apply in Remote mode too.
-        ContextLabel.Visibility = Visibility.Visible;
-        ContextCombo.Visibility = Visibility.Visible;
-        ContextRecommendationText.Visibility = Visibility.Visible;
         TempLabel.Visibility = localVisibility;
         TempBox.Visibility = localVisibility;
-        MaxTokensLabel.Visibility = Visibility.Visible;
-        MaxTokensCombo.Visibility = Visibility.Visible;
-        MaxTokensRecommendationText.Visibility = Visibility.Visible;
-        UpdateKvFormatUi();
-        UpdateRecommendationLabels();
-        // Auto button lives in EngineGrid above; no extra status text to avoid layout shift.
         // The Engines, Models and Resources folders are app-wide settings independent
         // of the running engine / AI source, so they stay editable like Resources.
         ModelsFolderBox.IsEnabled = true;
@@ -2848,10 +3032,9 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// While the local server is running (or starting), AI-engine-related settings are
-    /// locked: engine, AI source (switching would stop the server) and max context
-    /// (a launch-time parameter). They re-enable when the server stops.
-    /// Per-request settings (temperature, max tokens, agent limit, system prompt) and
-    /// the folder settings in Settings → General stay editable.
+    /// locked: engine and AI source (switching would stop the server). They re-enable
+    /// when the server stops. Per-request settings (temperature, agent limit, system
+    /// prompt) and the folder settings stay editable.
     /// </summary>
     private void UpdateEngineSettingsLock()
     {
@@ -2860,26 +3043,17 @@ public partial class MainWindow : Window
 
         EngineCombo.IsEnabled = !remote && !locked && HasEngineInstalled;
         AiSourceCombo.IsEnabled = !locked;
-        ContextCombo.IsEnabled = !locked;
-        KvFormatCombo.IsEnabled = !locked;
 
         EngineCombo.ToolTip = locked
             ? "Stop the server to change the AI engine."
             : !HasEngineInstalled
                 ? "No local AI engine installed. Use Local Engines above to install one."
                 : null;
-        ContextCombo.ToolTip = locked
-            ? "Max context is set when the server starts: stop the server to change it."
-            : "Applied when the server starts. KV is elastic: longer context only uses more memory as the conversation grows.";
-        KvFormatCombo.ToolTip = locked
-            ? "KV cache format is set when the server starts: stop the server to change it."
-            : "Applied when the server starts. int8 is the default; nvfp4 uses about 40% less KV memory, leaving more GPU memory for experts at long context.";
 
         DownloadModelsBtn.IsEnabled = !remote && HasEngineInstalled;
         DownloadModelsBtn.ToolTip = !HasEngineInstalled
             ? "No local AI engine installed. Install one above to download models."
             : "Browse and download models for the selected AI engine.";
-        AutoContextBtn.IsEnabled = remote;
     }
 
     private void PopulateRemoteModelCombo(List<string>? models, string? selectedModel)
@@ -3131,8 +3305,6 @@ public partial class MainWindow : Window
         settings.Port = EngineCatalog.Get(selectedKind).DefaultPort;
         _settingsService.Save();
 
-        UpdateKvFormatUi();
-        UpdateRecommendationLabels();
         _ = RefreshModelsAsync();
         AppendLog("[app] Engine changed. Restart the server to apply.");
     }
@@ -3142,75 +3314,6 @@ public partial class MainWindow : Window
         public EngineKind? Kind { get; init; }
         public string Label { get; init; } = "";
         public override string ToString() => Label;
-    }
-
-    private void ContextCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_loadingSettings) return;
-        if (ContextCombo.SelectedIndex < 0 ||
-            ContextCombo.SelectedIndex >= AppSettings.SelectableContextOptions.Length) return;
-
-        var settings = _settingsService.Settings;
-        var value = AppSettings.SelectableContextOptions[ContextCombo.SelectedIndex];
-        if (settings.ContextSize == value) return;
-
-        settings.ContextSize = value;
-        _settingsService.Save();
-        UpdateRecommendationLabels();
-    }
-
-    private void MaxTokensCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_loadingSettings) return;
-        if (MaxTokensCombo.SelectedIndex < 0 ||
-            MaxTokensCombo.SelectedIndex >= AppSettings.SelectableMaxTokensOptions.Length) return;
-
-        var settings = _settingsService.Settings;
-        var value = AppSettings.SelectableMaxTokensOptions[MaxTokensCombo.SelectedIndex];
-        if (settings.MaxTokens == value) return;
-
-        settings.MaxTokens = value;
-        _settingsService.Save();
-        UpdateRecommendationLabels();
-    }
-
-    private void KvFormatCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_loadingSettings) return;
-        if (KvFormatCombo.SelectedIndex < 0) return;
-
-        var settings = _settingsService.Settings;
-        var format = KvFormatCombo.SelectedIndex == 1 ? AppSettings.BasaltKvNvfp4 : AppSettings.BasaltKvInt8;
-        if (string.Equals(settings.BasaltKvFormat, format, StringComparison.Ordinal)) return;
-
-        settings.BasaltKvFormat = format;
-        _settingsService.Save();
-        AppendLog("[app] KV cache format changed. Restart the server to apply.");
-        UpdateRecommendationLabels();
-    }
-
-    private static string FormatTokenOption(int tokens) => $"{tokens / 1024}K";
-
-    /// <summary>Selects the Max context dropdown entry matching (or nearest to) a value.</summary>
-    private static void SelectContextOption(ComboBox combo, int value)
-    {
-        var snapped = SettingsService.SnapToSelectableContextOption(value);
-        combo.SelectedIndex = Array.IndexOf(AppSettings.SelectableContextOptions, snapped);
-    }
-
-    /// <summary>Selects the Max tokens dropdown entry matching (or nearest to) a value.</summary>
-    private static void SelectMaxTokensOption(ComboBox combo, int value)
-    {
-        var snapped = SettingsService.SnapToSelectableMaxTokensOption(value);
-        combo.SelectedIndex = Array.IndexOf(AppSettings.SelectableMaxTokensOptions, snapped);
-    }
-
-    /// <summary>Shows the Basalt KV-cache choice only when a local Basalt engine is selected.</summary>
-    private void UpdateKvFormatUi()
-    {
-        var settings = _settingsService.Settings;
-        var show = !settings.IsRemoteMode && settings.EngineKindValue == EngineKind.Basalt;
-        KvFormatPanel.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
     }
 
     // ---------------------------------------------------------------------
@@ -3449,6 +3552,7 @@ public partial class MainWindow : Window
         settings.MinimizeToTrayOnClose = MinimizeOnCloseCheck.IsChecked == true;
         settings.AlwaysOnTop = AlwaysOnTopCheck.IsChecked == true;
         settings.BypassToolConfirmations = BypassConfirmationsCheck.IsChecked == true;
+        settings.AutoCheckUpdatesOnStartup = AutoCheckUpdatesCheck.IsChecked == true;
         settings.WebChatEnabled = WebChatEnabledCheck.IsChecked == true;
 
         _settingsService.Save();
@@ -3865,6 +3969,7 @@ public partial class MainWindow : Window
         settings.MinimizeToTrayOnClose = defaults.MinimizeToTrayOnClose;
         settings.AlwaysOnTop = defaults.AlwaysOnTop;
         settings.BypassToolConfirmations = defaults.BypassToolConfirmations;
+        settings.AutoCheckUpdatesOnStartup = defaults.AutoCheckUpdatesOnStartup;
         settings.WebChatEnabled = defaults.WebChatEnabled;
         settings.WebChatLoopbackOnly = defaults.WebChatLoopbackOnly;
         settings.WebChatUseHttps = defaults.WebChatUseHttps;
@@ -4016,13 +4121,19 @@ public partial class MainWindow : Window
 
     private void QueueLogLine(string line)
     {
+        if (line.Length > MaxLogLineChars) line = line[..MaxLogLineChars] + "…[truncated]";
         _pendingLog.Add(line);
-        // Bound the not-yet-drained queue too, so a burst queued while the UI is busy
-        // cannot grow without limit before the next drain (oldest queued lines drop).
-        if (_pendingLog.Count > MaxPendingLogLines)
+        _pendingLogChars += line.Length + Environment.NewLine.Length;
+        // Bound the not-yet-drained queue by both line count and total characters,
+        // so a burst queued while the UI is busy cannot grow without limit before
+        // the next drain (oldest queued lines drop first, like a circular log).
+        while (_pendingLog.Count > 1 &&
+               (_pendingLog.Count > MaxPendingLogLines || _pendingLogChars > MaxPendingLogChars))
         {
-            _pendingLog.RemoveRange(0, _pendingLog.Count - MaxPendingLogLines);
+            _pendingLogChars -= _pendingLog[0].Length + Environment.NewLine.Length;
+            _pendingLog.RemoveAt(0);
         }
+        if (_pendingLogChars < 0) _pendingLogChars = 0;
         if (!_logTimer.IsEnabled) _logTimer.Start();
     }
 
@@ -4038,14 +4149,15 @@ public partial class MainWindow : Window
             batch.Append(line).Append(Environment.NewLine);
         }
         _pendingLog.Clear();
+        _pendingLogChars = 0;
 
         var text = batch.ToString();
         _logText += text;
         if (_logText.Length > MaxLogLength) _logText = TrimLogText(_logText);
 
-        // Docked and pop-out Status logs receive the same live batches.
+        // The single shared Status view receives the same live batches whether it is
+        // docked in the menu tab or hosted in the pop-out window.
         _statusView.AppendLogBatch(text);
-        _statusPopupView?.AppendLogBatch(text);
 
         // The expanded log is a second full buffer: only keep it in step while it
         // is actually visible (ExpandLog_Click re-syncs it from _logText when shown).

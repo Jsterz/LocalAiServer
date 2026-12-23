@@ -1484,7 +1484,9 @@ public static partial class PcTools
             Arguments = BuildBrowserLaunchArguments(exePath, url, newWindow)
         };
 
+        var beforeLaunch = AgentProcessTracker.SnapshotProcessIds();
         var process = Process.Start(startInfo);
+        AgentProcessTracker.TrackStarted(process, beforeLaunch, "open_url");
         if (process is null) return (successMessage, null, Path.GetFileNameWithoutExtension(exePath));
         int? pid = null;
         string idText = "?";
@@ -2312,11 +2314,14 @@ public static partial class PcTools
             if (!TaskSiteSearches.TryGetValue(host, out var queries) || queries.Count == 0) return null;
             if (queries.Any(existing => string.Equals(existing, q, StringComparison.OrdinalIgnoreCase)))
             {
-                return $"Refused: already searched \"{q}\" on {host} in this task. Do not run the same search again.";
+                return $"Refused: already searched \"{q}\" on {host} in this task. The results from that search are already available on {host}: " +
+                       "return to the results page (browser_back if needed) and click the matching result, or open the item's known page URL. " +
+                       "Do not type the query into the search box or address bar again.";
             }
             if (queries.Count >= MaxTaskSearchesPerSite)
             {
-                return $"Refused: already ran {queries.Count} searches on {host} in this task. Stop searching this site.";
+                return $"Refused: already ran {queries.Count} searches on {host} in this task. Stop searching this site: " +
+                       "use the results already on screen, or mark the step blocked and tell the user what is blocking you.";
             }
         }
         return null;

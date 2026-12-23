@@ -10,12 +10,14 @@ using System.Windows.Media;
 namespace LocalAiServer;
 
 /// <summary>
-/// Lays cards out in a responsive grid: when the available width allows it, cards sit
-/// side by side at a fixed, readable width instead of stretching across the whole page.
-/// Cards flow left to right and wrap to the next row when the current row is full. When
-/// the balanced layout would be taller than the visible page, the panel switches to a
-/// column count that fits the viewport height so every card (bottom corners included)
-/// shows in full; scrolling remains the fallback when nothing fits.
+/// Lays cards out in a responsive grid: when the available width can hold full-width
+/// cards (<see cref="MaxColumnWidth"/>), cards sit side by side; when it cannot, the
+/// next card wraps onto a new row instead of squeezing cards narrower and clipping
+/// their content. Cards flow left to right and wrap to the next row when the current
+/// row is full. When the balanced layout would be taller than the visible page, the
+/// panel switches to a column count that fits the viewport height so every card
+/// (bottom corners included) shows in full; scrolling remains the fallback when
+/// nothing fits.
 ///
 /// <para>Every card in a row shares that row's height, so a short card never looks cut
 /// off next to a taller neighbour.</para>
@@ -57,14 +59,18 @@ public sealed class ResponsiveCardPanel : Panel
         "Order", typeof(int), typeof(ResponsiveCardPanel),
         new FrameworkPropertyMetadata(-1, FrameworkPropertyMetadataOptions.AffectsParentMeasure));
 
-    /// <summary>Narrowest a card may become before the panel drops to fewer columns.</summary>
+    /// <summary>
+    /// Narrowest a card may become only when the panel itself is narrower than
+    /// <see cref="MaxColumnWidth"/>; otherwise columns are sized from MaxColumnWidth so
+    /// cards wrap to a new row instead of shrinking below their full width.
+    /// </summary>
     public double MinColumnWidth
     {
         get => (double)GetValue(MinColumnWidthProperty);
         set => SetValue(MinColumnWidthProperty, value);
     }
 
-    /// <summary>Widest a card may become; extra space becomes another column or stays empty.</summary>
+    /// <summary>Full card width; extra space becomes another column or stays empty, and a card that would not fit at this width wraps to a new row.</summary>
     public double MaxColumnWidth
     {
         get => (double)GetValue(MaxColumnWidthProperty);
@@ -367,14 +373,26 @@ public sealed class ResponsiveCardPanel : Panel
 
     private int WidthFitColumns(double availableWidth)
     {
-        var min = Math.Max(1, MinColumnWidth);
-        var gap = Math.Max(0, ColumnGap);
+        // Fit full-width cards (MaxColumnWidth), not squeezed ones: when two cards at
+        // their designed width do not fit, the second card goes on a new row instead
+        // of being clipped. MinColumnWidth only acts as the floor for the max below.
+        var target = Math.Max(Math.Max(1, MinColumnWidth), MaxColumnWidth);
+        return ColumnsThatFit(availableWidth, target, ColumnGap, MaxColumns);
+    }
 
+    /// <summary>
+    /// Number of full-width cards that fit side by side in <paramref name="availableWidth"/>.
+    /// A card that would need to shrink below <paramref name="cardWidth"/> wraps to the next row.
+    /// </summary>
+    internal static int ColumnsThatFit(double availableWidth, double cardWidth, double gap, int maxColumns)
+    {
+        var target = Math.Max(1, cardWidth);
+        var spacing = Math.Max(0, gap);
         if (double.IsInfinity(availableWidth) || double.IsNaN(availableWidth) || availableWidth <= 0)
             return 1;
 
-        var columns = (int)Math.Floor((availableWidth + gap) / (min + gap));
-        return Math.Clamp(columns, 1, Math.Max(1, MaxColumns));
+        var columns = (int)Math.Floor((availableWidth + spacing) / (target + spacing));
+        return Math.Clamp(columns, 1, Math.Max(1, maxColumns));
     }
 
     private double ColumnWidthFor(double availableWidth, int columns)

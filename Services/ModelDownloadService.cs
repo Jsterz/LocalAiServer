@@ -24,10 +24,24 @@ public sealed record DownloadableModel(
     string Description,
     string Quant,
     long SizeBytes,
-    IReadOnlyList<ModelFile> Files)
+    IReadOnlyList<ModelFile> Files,
+    bool CanOffloadToRam = true,
+    double VramWeightGb = 0)
 {
+    /// <summary>
+    /// Basalt dense (or GPU-only) models keep every weight on the graphics card;
+    /// only mixture-of-experts packs can spill experts to system RAM.
+    /// </summary>
+    public bool RequiresVram => !CanOffloadToRam;
+
     /// <summary>Approximate size in GiB (the unit the PC-fit budget uses).</summary>
     public double SizeGb => SizeBytes / (1024d * 1024d * 1024d);
+
+    /// <summary>
+    /// Weights footprint actually placed in GPU VRAM (GiB) when known, e.g. from the
+    /// engine's own loaded report for an STQ pack. 0 falls back to <see cref="SizeGb"/>.
+    /// </summary>
+    public double EffectiveVramWeightGb => VramWeightGb > 0 ? VramWeightGb : SizeGb;
 
     public string SizeText => ModelCatalog.FormatSize(SizeBytes);
 }
@@ -67,7 +81,8 @@ public static class ModelCatalog
             "F8",
             "jesdga/Gemma-4-Basalt",
             "Gemma-4-12B-it-F8.basalt",
-            14386134288),
+            14386134288,
+            canOffloadToRam: false),
         Basalt(
             "basalt-gemma-4-26b-a4b-nvfp4-f8",
             "Gemma 4 26B-A4B (NVFP4 F8)",
@@ -83,7 +98,19 @@ public static class ModelCatalog
             "NVFP4",
             "jesdga/Muse-Glimmer-1.5-Basalt",
             "Muse-Glimmer-1.5-30B-NVFP4.basalt",
-            19307681408),
+            19307681408,
+            canOffloadToRam: false,
+            vramWeightGb: 14.6),
+        Basalt(
+            "basalt-muse-glimmer-1.5-30b-stq-2.50bpw",
+            "Muse Glimmer 1.5 30B (STQ 2.50bpw)",
+            "Compressed dense vision model in STQ 2.50 bpw; fits a 16 GB card.",
+            "STQ 2.50bpw",
+            "florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt",
+            "Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt",
+            13305826627,
+            canOffloadToRam: false,
+            vramWeightGb: 9.0),
         Basalt(
             "basalt-inkling-2-mini-nvfp4",
             "Inkling 2 Mini (NVFP4)",
@@ -99,7 +126,8 @@ public static class ModelCatalog
             "NVFP4",
             "jesdga/Qwen3.8-27B-Basalt",
             "Qwen3.8-27B-QUASAR-NVFP4.basalt",
-            21149505930),
+            21149505930,
+            canOffloadToRam: false),
         Basalt(
             "basalt-qwen3.6-35b-a3b-nvfp4",
             "Qwen3.6 35B-A3B (NVFP4)",
@@ -107,7 +135,8 @@ public static class ModelCatalog
             "NVFP4",
             "jesdga/Qwen3.6-35B-A3B-Basalt",
             "Qwen3.6-35B-A3B-NVFP4.basalt",
-            22642604981),
+            22642604981,
+            canOffloadToRam: false),
         Basalt(
             "basalt-gemma-4-31b-nvfp4-f8",
             "Gemma 4 31B (NVFP4 F8)",
@@ -115,7 +144,8 @@ public static class ModelCatalog
             "NVFP4 F8",
             "jesdga/Gemma-4-Basalt",
             "Gemma-4-31B-it-NVFP4-F8.basalt",
-            26128119876),
+            26128119876,
+            canOffloadToRam: false),
         Basalt(
             "basalt-qwen4-35b-a3b-nvfp4",
             "Qwen4 35B-A3B (NVFP4)",
@@ -300,9 +330,68 @@ public static class ModelCatalog
             ])
     ];
 
+    private static readonly DownloadableModel[] StrataModels =
+    [
+        Strata(
+            "strata-glimmer-1.5-30b-gsq-iq3_s",
+            "Muse Glimmer 1.5 30B (GSQ-RCO IQ3_S)",
+            "Strata compact dense vision model (~3.24 bpw) for 16-24 GB cards; includes DFlash-2 drafter and vision projector.",
+            "GSQ-RCO IQ3_S",
+            StrataFile("ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1",
+                "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf", 13442362880),
+            StrataFile("ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1",
+                "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", 1645665280),
+            StrataFile("ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1",
+                "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", 2055298080)),
+        Strata(
+            "strata-glimmer-1.5-30b-gsq-iq3_xxs",
+            "Muse Glimmer 1.5 30B (GSQ-RCO IQ3_XXS)",
+            "Strata compact dense vision model (~3.00 bpw) for 16 GB cards; includes DFlash-2 drafter and vision projector.",
+            "GSQ-RCO IQ3_XXS",
+            StrataFile("ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1",
+                "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf", 12627774976),
+            StrataFile("ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1",
+                "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", 1645665280),
+            StrataFile("ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF", "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1",
+                "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", 2055298080)),
+        Strata(
+            "strata-qwen3.6-35b-a3b-ud-q4_k_xl",
+            "Qwen3.6 35B-A3B (UD-Q4_K_XL)",
+            "Strata 4-bit dynamic MoE model with MTP drafter and vision projector; fits 32 GB RAM / 16 GB VRAM.",
+            "UD-Q4_K_XL",
+            StrataFile("unsloth/Qwen3.6-35B-A3B-MTP-GGUF", "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",
+                "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf", 22853663008),
+            StrataFile("unsloth/Qwen3.6-35B-A3B-MTP-GGUF", "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",
+                "mmproj-F16.gguf", 899283584)),
+        Strata(
+            "strata-ornith-1.5-35b-a3b-q4_k_m",
+            "Ornith 1.5 35B-A3B (Q4_K_M)",
+            "Strata 4-bit MoE model with MTP drafter and vision projector; fits 32 GB RAM / 16 GB VRAM.",
+            "Q4_K_M",
+            StrataFile("ornith-ai/Ornith-1.5-35B-A3B-GGUF", "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",
+                "Ornith-1.5-35B-Q4_K_M.gguf", 21713463040),
+            StrataFile("ornith-ai/Ornith-1.5-35B-A3B-GGUF", "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",
+                "mmproj-Ornith-1.5-35B-BF16.gguf", 902822240))
+    ];
+
+    private static ModelFile StrataFile(string repo, string revision, string fileName, long sizeBytes) =>
+        new($"https://huggingface.co/{repo}/resolve/{revision}/{fileName}", fileName, sizeBytes);
+
+    private static DownloadableModel Strata(
+        string id, string name, string description, string quant, params ModelFile[] files) =>
+        new(
+            id,
+            EngineKind.Strata,
+            name,
+            description,
+            quant,
+            files.Sum(file => file.SizeBytes),
+            files);
+
     private static DownloadableModel Basalt(
         string id, string name, string description, string quant,
-        string repo, string fileName, long sizeBytes) =>
+        string repo, string fileName, long sizeBytes, bool canOffloadToRam = true,
+        double vramWeightGb = 0) =>
         new(
             id,
             EngineKind.Basalt,
@@ -310,7 +399,9 @@ public static class ModelCatalog
             description,
             quant,
             sizeBytes,
-            [new($"https://huggingface.co/{repo}/resolve/main/{fileName}", fileName, sizeBytes)]);
+            [new($"https://huggingface.co/{repo}/resolve/main/{fileName}", fileName, sizeBytes)],
+            canOffloadToRam,
+            vramWeightGb);
 
     private static DownloadableModel Llama(
         string id, string name, string description,
@@ -336,22 +427,130 @@ public static class ModelCatalog
     private static ModelFile Mmproj(string repo, string fileName, long sizeBytes) =>
         new($"https://huggingface.co/{repo}/resolve/main/mmproj-F16.gguf", fileName, sizeBytes);
 
-    /// <summary>Curated downloadable models for the engine.</summary>
-    public static IReadOnlyList<DownloadableModel> GetModels(EngineKind kind) => kind switch
+    private static DownloadLinkOverrideStore? _activeLinkOverrides;
+
+    /// <summary>
+    /// Installs the persisted link-repair store used by <see cref="GetModels(EngineKind)"/>
+    /// and every catalog helper built on it. Called once when the app shell starts.
+    /// </summary>
+    public static void UseLinkOverrides(DownloadLinkOverrideStore? overrides) => _activeLinkOverrides = overrides;
+
+    internal static DownloadLinkOverrideStore? ActiveLinkOverrides => _activeLinkOverrides;
+
+    /// <summary>Curated downloadable models for the engine, with health-check repairs applied.</summary>
+    public static IReadOnlyList<DownloadableModel> GetModels(EngineKind kind) =>
+        ApplyLinkOverrides(kind, GetRawModels(kind), _activeLinkOverrides);
+
+    /// <summary>Catalog models after applying a specific repair store (used by the health check).</summary>
+    internal static IReadOnlyList<DownloadableModel> GetModels(EngineKind kind, DownloadLinkOverrideStore? overrides) =>
+        ApplyLinkOverrides(kind, GetRawModels(kind), overrides);
+
+    private static IReadOnlyList<DownloadableModel> GetRawModels(EngineKind kind) => kind switch
     {
         EngineKind.Basalt => BasaltModels,
         EngineKind.LlamaCpp => LlamaCppModels,
+        EngineKind.Strata => StrataModels,
         _ => []
     };
 
-    /// <summary>Usable memory budget in GiB: VRAM + half the system RAM, with 15% headroom for KV cache/runtime.</summary>
+    private static IReadOnlyList<DownloadableModel> ApplyLinkOverrides(
+        EngineKind kind,
+        IReadOnlyList<DownloadableModel> models,
+        DownloadLinkOverrideStore? overrides)
+    {
+        if (overrides is null || overrides.Count == 0) return models;
+
+        var result = new List<DownloadableModel>(models.Count);
+        foreach (var model in models)
+        {
+            var files = new List<ModelFile>(model.Files.Count);
+            long totalSize = 0;
+            var removed = false;
+            var changed = false;
+
+            foreach (var file in model.Files)
+            {
+                if (overrides.TryGet(kind, file.FileName, out var linkOverride))
+                {
+                    if (linkOverride.Removed)
+                    {
+                        // A model is only offered while every file it needs is available.
+                        removed = true;
+                        break;
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(linkOverride.ReplacementUrl))
+                    {
+                        var size = linkOverride.ReplacementSizeBytes > 0
+                            ? linkOverride.ReplacementSizeBytes
+                            : file.SizeBytes;
+                        files.Add(new ModelFile(linkOverride.ReplacementUrl!, file.FileName, size));
+                        totalSize += size;
+                        changed = true;
+                        continue;
+                    }
+                }
+
+                files.Add(file);
+                totalSize += file.SizeBytes;
+            }
+
+            if (removed) continue;
+            result.Add(changed
+                ? model with { Files = files, SizeBytes = totalSize }
+                : model);
+        }
+
+        return result;
+    }
+
+    /// <summary>Usable memory budget for llama.cpp in GiB: VRAM + half the system RAM, with 15% headroom for KV cache/runtime.</summary>
     public static double BudgetGb(double ramGb, double vramGb) =>
         (Math.Max(0, vramGb) + Math.Max(0, ramGb) * 0.5) * 0.85;
 
     /// <summary>
-    /// Models for this engine that can fit this PC's memory budget (smallest first).
-    /// Models larger than the budget are removed; when nothing fits (or specs are
-    /// unknown), the smallest model is offered so the list is never empty.
+    /// Memory budget for Basalt mixture-of-experts packs in GiB: experts that do not
+    /// fit in VRAM spill into system RAM (the engine also keeps non-expert weights
+    /// in VRAM and can page cold weights from the model file). Uses all system RAM
+    /// with 20% headroom for Windows, the app and KV/workspace.
+    /// </summary>
+    public static double BasaltMoeBudgetGb(double ramGb, double vramGb) =>
+        (Math.Max(0, vramGb) + Math.Max(0, ramGb)) * 0.8;
+
+    /// <summary>The memory budget that applies to a model of this engine.</summary>
+    public static double BudgetFor(EngineKind engine, double ramGb, double vramGb) =>
+        engine == EngineKind.Basalt ? BasaltMoeBudgetGb(ramGb, vramGb) : BudgetGb(ramGb, vramGb);
+
+    /// <summary>
+    /// VRAM available for a Basalt model that cannot spill weights to system RAM
+    /// (dense or GPU-only packs). The remaining 10% covers the KV cache, workspace
+    /// and the engine's own VRAM reserve (what the "weights do not fit a 16 GB card"
+    /// guidance in the Basalt model docs requires).
+    /// </summary>
+    public static double DenseVramBudgetGb(double vramGb) => Math.Max(0, vramGb) * 0.9;
+
+    /// <summary>
+    /// True when <paramref name="model"/> can actually be loaded on a PC with this
+    /// much RAM/VRAM. Dense Basalt models must fit in VRAM; mixture-of-experts Basalt
+    /// models can spill experts to system RAM and use the combined memory budget.
+    /// Unknown specs accept every model (the list is never empty).
+    /// </summary>
+    public static bool FitsMemory(DownloadableModel model, double ramGb, double vramGb)
+    {
+        if (model.SizeGb <= 0) return true;
+        if (ramGb <= 0 && vramGb <= 0) return true;
+        if (model.CanOffloadToRam)
+        {
+            return model.SizeGb <= BudgetFor(model.Engine, ramGb, vramGb);
+        }
+
+        return vramGb > 0 && model.SizeGb <= DenseVramBudgetGb(vramGb);
+    }
+
+    /// <summary>
+    /// Models for this engine that can fit this PC's memory (smallest first).
+    /// Models larger than the available memory are removed; when nothing fits (or
+    /// specs are unknown), the smallest model is offered so the list is never empty.
     /// </summary>
     public static IReadOnlyList<DownloadableModel> GetCompatibleModels(EngineKind kind, double ramGb, double vramGb)
     {
@@ -360,15 +559,15 @@ public static class ModelCatalog
         var ordered = models.OrderBy(m => m.SizeBytes).ToList();
         if (ramGb <= 0 && vramGb <= 0) return ordered;
 
-        var budget = BudgetGb(ramGb, vramGb);
-        var fitting = ordered.Where(m => m.SizeGb > 0 && m.SizeGb <= budget).ToList();
+        var fitting = ordered.Where(m => FitsMemory(m, ramGb, vramGb)).ToList();
         return fitting.Count > 0 ? fitting : [ordered[0]];
     }
 
     /// <summary>
     /// Picks the model that best fits this PC: the largest whose size fits the usable
-    /// memory budget (VRAM + half the system RAM, with 15% headroom for the KV cache and
-    /// runtime overhead). When none fit, the smallest listed model is recommended
+    /// memory for its architecture (dense Basalt models must fit VRAM; MoE packs may
+    /// use VRAM + system RAM; llama.cpp uses VRAM + half RAM, with headroom for the
+    /// KV cache/runtime). When none fit, the smallest listed model is recommended
     /// (<see cref="ModelRecommendation.FitsComfortably"/> is false).
     /// </summary>
     public static ModelRecommendation? Recommend(EngineKind kind, double ramGb, double vramGb)
@@ -376,15 +575,49 @@ public static class ModelCatalog
         var models = GetModels(kind);
         if (models.Count == 0) return null;
 
-        var budgetGb = BudgetGb(ramGb, vramGb);
-        var fitting = models
-            .Where(m => m.SizeGb > 0 && m.SizeGb <= budgetGb)
-            .OrderByDescending(m => m.SizeGb)
-            .FirstOrDefault();
+        var budgetGb = BudgetFor(kind, ramGb, vramGb);
+        var knownSpecs = ramGb > 0 || vramGb > 0;
+        var fitting = knownSpecs
+            ? models
+                .Where(m => m.SizeGb > 0 && FitsMemory(m, ramGb, vramGb))
+                .OrderByDescending(m => m.SizeGb)
+                .FirstOrDefault()
+            : null;
         if (fitting is not null) return new ModelRecommendation(fitting, true, budgetGb);
 
         var smallest = models.OrderBy(m => m.SizeBytes).First();
         return new ModelRecommendation(smallest, false, budgetGb);
+    }
+
+    /// <summary>Finds the catalog entry whose file matches <paramref name="path"/> (or null for custom files).</summary>
+    public static DownloadableModel? FindCatalogModel(EngineKind engine, string? path)
+    {
+        var fileName = Path.GetFileName(path);
+        if (string.IsNullOrWhiteSpace(fileName)) return null;
+        return GetModels(engine).FirstOrDefault(model =>
+            model.Files.Any(file => string.Equals(file.FileName, fileName, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    /// <summary>
+    /// Explains why a selected Basalt model cannot start on this PC, or returns null
+    /// when it can be attempted. Dense Basalt packs keep every weight on the GPU, so
+    /// a card with less VRAM than the pack needs fails at load ("out of device memory
+    /// for ... weights"). The app reports that plainly instead of launching an engine
+    /// that exits immediately.
+    /// </summary>
+    public static string? LaunchBlockedReason(EngineKind engine, string? modelPath, double vramGb)
+    {
+        if (engine != EngineKind.Basalt) return null;
+        var model = FindCatalogModel(engine, modelPath);
+        if (model is null || model.CanOffloadToRam || model.SizeGb <= 0) return null;
+        if (vramGb > 0 && model.SizeGb <= DenseVramBudgetGb(vramGb)) return null;
+
+        var gpu = vramGb > 0
+            ? $"this PC's GPU has about {vramGb.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} GB of VRAM"
+            : "no discrete GPU VRAM was detected on this PC";
+        return $"{model.Name} is a dense Basalt model, so its weights must stay in GPU memory and cannot spill to system RAM. " +
+               $"It needs roughly {model.SizeGb.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} GB, but {gpu}. " +
+               "Choose a smaller dense model or a mixture-of-experts model such as Qwen4 35B-A3B.";
     }
 
     /// <summary>Minimum size accepted for a .basalt model file (pure sanity check for empty/tiny stubs).</summary>
@@ -431,7 +664,7 @@ public static class ModelCatalog
             var fileName = Path.GetFileName(path);
             var expected = FindCatalogFileSize(engine, fileName);
 
-            if (engine == EngineKind.LlamaCpp)
+            if (engine is EngineKind.LlamaCpp or EngineKind.Strata)
             {
                 if (info.Length < MinimumGgufHeaderBytes) return false;
                 Span<byte> magic = stackalloc byte[4];
@@ -468,8 +701,9 @@ public static class ModelCatalog
     /// each, recommended model flagged) plus already-installed models. Installed catalog
     /// models keep their single row and get the installed flag only when their files are
     /// complete (matching the expected catalog size); truncated/partial files are not
-    /// shown as installed. Installed files/tags that are not in the catalog get an
-    /// installed-only row (when the file looks usable), so nothing is duplicated.
+    /// shown as installed. Catalog models that do not fit this hardware are omitted
+    /// entirely (even when installed). Other usable installed files that are not in the
+    /// catalog get an installed-only row, so nothing is duplicated.
     /// </summary>
     public static IReadOnlyList<DownloadListItem> BuildDownloadList(
         EngineKind engine,
@@ -482,7 +716,7 @@ public static class ModelCatalog
         var recommendation = Recommend(engine, ramGb, vramGb);
 
         var installedPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        if (engine is EngineKind.Basalt or EngineKind.LlamaCpp)
+        if (engine is EngineKind.Basalt or EngineKind.LlamaCpp or EngineKind.Strata)
         {
             var extension = EngineCatalog.Get(engine).ModelExtension;
             foreach (var file in EnumerateInstalledModelFiles(modelsFolder, extension))
@@ -518,6 +752,12 @@ public static class ModelCatalog
 
         var rows = new List<DownloadListItem>();
         var catalogNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allCatalogNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var model in GetModels(engine))
+        {
+            foreach (var file in model.Files) allCatalogNames.Add(file.FileName);
+        }
+
         foreach (var model in compatible)
         {
             foreach (var file in model.Files) catalogNames.Add(file.FileName);
@@ -527,11 +767,14 @@ public static class ModelCatalog
             rows.Add(new DownloadListItem(model, recommended, installed));
         }
 
-        if (engine is EngineKind.Basalt or EngineKind.LlamaCpp)
+        if (engine is EngineKind.Basalt or EngineKind.LlamaCpp or EngineKind.Strata)
         {
             foreach (var fileName in installedPaths.Keys.OrderBy(n => n, StringComparer.OrdinalIgnoreCase))
             {
                 if (catalogNames.Contains(fileName)) continue;
+                // A catalog model filtered out as incompatible must not reappear as
+                // an "installed only" row: the list shows compatible models only.
+                if (allCatalogNames.Contains(fileName)) continue;
                 if (IsSkippedInstalledFile(engine, fileName)) continue;
                 var path = installedPaths[fileName];
                 if (!IsUsableModelFile(engine, path)) continue;
@@ -559,7 +802,7 @@ public static class ModelCatalog
 
     private static bool IsSkippedInstalledFile(EngineKind engine, string fileName)
     {
-        if (engine != EngineKind.LlamaCpp) return false;
+        if (engine is not (EngineKind.LlamaCpp or EngineKind.Strata)) return false;
         if (fileName.StartsWith("mmproj", StringComparison.OrdinalIgnoreCase)) return true;
         var split = Regex.Match(fileName, @"-(\d{5})-of-\d{5}\.gguf$", RegexOptions.IgnoreCase);
         return split.Success && split.Groups[1].Value != "00001";

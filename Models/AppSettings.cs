@@ -101,8 +101,9 @@ public sealed class AppSettings
     public const string BasaltKvNvfp4 = "nvfp4";
 
     /// <summary>
-    /// Basalt KV-cache format passed as <c>--kv</c>: "int8" (default, 12,100 bytes/token)
-    /// or "nvfp4" (7,300 bytes/token, leaving more GPU memory for experts at long context).
+    /// Legacy KV-cache format setting. The UI selector was removed and normalization
+    /// always migrates this to <see cref="BasaltKvInt8"/>; Basalt always launches with
+    /// int8, which its docs recommend for both MoE and dense STQ packs.
     /// </summary>
     public string BasaltKvFormat { get; set; } = BasaltKvInt8;
 
@@ -351,4 +352,10 @@ public sealed class AppSettings
     /// monochrome palette; other values select one of the built-in themes.
     /// </summary>
     public string Theme { get; set; } = "Default";
+
+    /// <summary>
+    /// Automatically check for and install newer releases of installed local AI engines
+    /// when the app starts (Maintenance card on About). On by default.
+    /// </summary>
+    public bool AutoCheckUpdatesOnStartup { get; set; } = true;
 }

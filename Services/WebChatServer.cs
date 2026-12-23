@@ -1235,6 +1235,24 @@ public sealed class WebChatServer : IDisposable
           return h;
         }
         let history = [];
+        const MAX_HISTORY_MESSAGES = 120;
+        const MAX_HISTORY_CHARS = 300000;
+        function historyCost(message) {
+          const text = message && message.content ? String(message.content).length : 0;
+          const images = message && message.images
+            ? message.images.reduce((sum, uri) => sum + String(uri || '').length, 0)
+            : 0;
+          return text + images;
+        }
+        // Circular chat log: drop the oldest turns when the browser-side
+        // conversation gets too long so page memory stays bounded.
+        function trimHistory() {
+          while (history.length > MAX_HISTORY_MESSAGES) history.shift();
+          let total = history.reduce((sum, message) => sum + historyCost(message), 0);
+          while (history.length > 2 && total > MAX_HISTORY_CHARS) {
+            total -= historyCost(history.shift());
+          }
+        }
         let clearEpoch = null;
         let pendingImages = [];
         let controller = null;
@@ -1631,6 +1649,7 @@ public sealed class WebChatServer : IDisposable
           const userMessage = { role: 'user', content: text || '(photo)' };
           if (images.length) userMessage.images = images;
           history.push(userMessage);
+          trimHistory();
           addBubble('user', (text || '') + (images.length ? '\n[photo x' + images.length + ']' : ''));
           pendingImages = [];
           renderPending();
@@ -1675,6 +1694,7 @@ public sealed class WebChatServer : IDisposable
             renderParagraphs(bubble, full);
             const finalText = plainChatText(full);
             history.push({ role: 'assistant', content: finalText });
+            trimHistory();
             lastReplyText = finalText;
             speakText(finalText);
           } catch (e) {

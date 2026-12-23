@@ -245,29 +245,155 @@ public sealed class ModelDownloadUiTests
     }
 
     [Fact]
-    public void MainWindow_AboutPanel_HasHealthCheckButton()
+    public void MainWindow_AboutPanel_HasMaintenanceUpdateCheck()
     {
-        // Health check is its own card in the About card panel, separate from the app info card.
-        var card = RequireMainWindowElement("HealthCheckCard");
+        // Maintenance is its own card in the About card panel, separate from the app info card.
+        var card = RequireMainWindowElement("MaintenanceCard");
         Assert.Equal("Border", card.Name.LocalName);
         Assert.Equal("ResponsiveCardPanel", card.Parent?.Name.LocalName);
-        Assert.Contains(card.Descendants(), e => (string?)e.Attribute(Xaml + "Name") == "HealthCheckButton");
-        Assert.Contains(card.Descendants(), e => (string?)e.Attribute(Xaml + "Name") == "HealthCheckStatusText");
+        Assert.Contains(card.Descendants(), e => (string?)e.Attribute(Xaml + "Name") == "CheckUpdatesButton");
+        Assert.Contains(card.Descendants(), e => (string?)e.Attribute(Xaml + "Name") == "AutoCheckUpdatesCheck");
 
-        var button = RequireMainWindowElement("HealthCheckButton");
-        Assert.Equal("Health check", (string?)button.Attribute("Content"));
-        Assert.Equal("HealthCheck_Click", (string?)button.Attribute("Click"));
-        Assert.NotNull(RequireMainWindowElement("HealthCheckStatusText"));
+        var button = RequireMainWindowElement("CheckUpdatesButton");
+        Assert.Equal("Check for updates", (string?)button.Attribute("Content"));
+        Assert.Equal("CheckUpdates_Click", (string?)button.Attribute("Click"));
+        Assert.NotNull(RequireMainWindowElement("CheckUpdatesButton"));
+        var check = RequireMainWindowElement("AutoCheckUpdatesCheck");
+        Assert.Equal("BehaviorCheck_Changed", (string?)check.Attribute("Checked"));
         var mainWindowXaml = File.ReadAllText(Path.Combine(RepoRoot, "MainWindow.xaml"));
-        Assert.Contains("HEALTH CHECK", mainWindowXaml);
+        Assert.Contains("MAINTENANCE", mainWindowXaml);
+        Assert.Contains("Auto update on start-up", mainWindowXaml);
+        Assert.DoesNotContain("Auto check on start up", mainWindowXaml);
 
-        var handlerStart = MainWindowCode.IndexOf("private async void HealthCheck_Click", StringComparison.Ordinal);
-        Assert.True(handlerStart >= 0, "HealthCheck_Click was not found.");
-        var handler = MainWindowCode[handlerStart..];
-        Assert.Contains("_healthService.CheckAllAsync(progress)", handler);
-        Assert.Contains("HealthCheckStatusText.Text = report.Summary;", handler);
-        Assert.Contains("[health] ", handler);
-        Assert.Contains("HealthCheckButton.IsEnabled = false;", handler);
+        // The bottom status description was removed from the Maintenance card.
+        Assert.DoesNotContain("CheckUpdatesStatusText", mainWindowXaml);
+        Assert.DoesNotContain("CheckUpdatesStatusText", MainWindowCode);
+
+        var handlerStart = MainWindowCode.IndexOf("private async void CheckUpdates_Click", StringComparison.Ordinal);
+        Assert.True(handlerStart >= 0, "CheckUpdates_Click was not found.");
+        var handlerEnd = MainWindowCode.IndexOf("private async Task ApplyEngineUpdatesAsync", handlerStart, StringComparison.Ordinal);
+        Assert.True(handlerEnd > handlerStart, "ApplyEngineUpdatesAsync was not found after CheckUpdates_Click.");
+        var handler = MainWindowCode[handlerStart..handlerEnd];
+        Assert.Contains("CheckForUpdatesAsync(autoUpdate: false)", handler);
+        Assert.Contains("_engineUpdateService.CheckInstalledAsync(", handler);
+        Assert.Contains("_healthService.CheckAndRepairAsync(", handler);
+        Assert.Contains("ConfirmDialog.Ask(", handler);
+        Assert.Contains("\"Update available\"", handler);
+        Assert.Contains("ApplyEngineUpdatesAsync(updates)", handler);
+        Assert.Contains("CheckUpdatesButton.IsEnabled = false;", handler);
+
+        // Auto update runs the same check at startup and installs without prompting.
+        Assert.Contains("CheckForUpdatesAsync(autoUpdate: true)", MainWindowCode);
+        Assert.Contains("AutoCheckUpdatesOnStartup", MainWindowCode);
+
+        var applyStart = MainWindowCode.IndexOf("private async Task ApplyEngineUpdatesAsync", StringComparison.Ordinal);
+        Assert.True(applyStart >= 0);
+        var applyEnd = MainWindowCode.IndexOf("private static string? FindInstalledExecutable", applyStart, StringComparison.Ordinal);
+        Assert.True(applyEnd > applyStart);
+        var apply = MainWindowCode[applyStart..applyEnd];
+        Assert.Contains("_engineInstaller.UpdateAsync(", apply);
+        Assert.Contains("StopServerAsync();", apply);
+    }
+
+    [Fact]
+    public void MainWindow_SubMenuCardPanels_MatchStatusCardDimensions()
+    {
+        // Card size/padding live in one shared layout theme (App.xaml) used by Status,
+        // Settings, AI and About; the panels no longer carry per-page dimensions.
+        var app = XDocument.Load(Path.Combine(RepoRoot, "App.xaml"));
+        var style = app.Descendants().Single(e =>
+            e.Name.LocalName == "Style" && (string?)e.Attribute(Xaml + "Key") == "CardPanelLayout");
+        var setters = style.Elements().Where(e => e.Name.LocalName == "Setter")
+            .ToDictionary(e => (string?)e.Attribute("Property") ?? "", e => (string?)e.Attribute("Value") ?? "");
+        Assert.Contains("CardColumnMinWidth", setters["MinColumnWidth"]);
+        Assert.Contains("CardColumnMaxWidth", setters["MaxColumnWidth"]);
+        Assert.Contains("CardColumnGap", setters["ColumnGap"]);
+
+        var statusDoc = XDocument.Load(Path.Combine(RepoRoot, "StatusView.xaml"));
+        var statusPanel = statusDoc.Descendants().Single(e => (string?)e.Attribute(Xaml + "Name") == "StatusCardsPanel");
+        Assert.Equal("{StaticResource CardPanelLayout}", (string?)statusPanel.Attribute("Style"));
+
+        var mainDoc = XDocument.Load(Path.Combine(RepoRoot, "MainWindow.xaml"));
+        var panels = mainDoc.Descendants().Where(e => e.Name.LocalName == "ResponsiveCardPanel").ToList();
+        Assert.Equal(3, panels.Count);
+        Assert.All(panels, panel =>
+        {
+            Assert.Equal("{StaticResource CardPanelLayout}", (string?)panel.Attribute("Style"));
+            Assert.Null(panel.Attribute("MinColumnWidth"));
+            Assert.Null(panel.Attribute("MaxColumnWidth"));
+        });
+
+        // Every top-level card in the submenu pages uses the shared AppCard style.
+        var cards = panels.SelectMany(p => p.Elements().Where(e => e.Name.LocalName == "Border")).ToList();
+        Assert.NotEmpty(cards);
+        Assert.All(cards, card => Assert.Equal("{StaticResource AppCard}", (string?)card.Attribute("Style")));
+        var statusCards = statusPanel.Elements().Where(e => e.Name.LocalName == "Border").ToList();
+        Assert.NotEmpty(statusCards);
+        Assert.All(statusCards, card => Assert.Equal("{StaticResource AppCard}", (string?)card.Attribute("Style")));
+    }
+
+    [Fact]
+    public void MainWindow_CardDescriptions_AreRemoved()
+    {
+        var xaml = File.ReadAllText(Path.Combine(RepoRoot, "MainWindow.xaml"));
+        var code = MainWindowCode;
+        Assert.DoesNotContain("Install an engine into the AI engine folder", xaml);
+        Assert.DoesNotContain("int8 = default; nvfp4 = smaller KV cache", xaml);
+        Assert.DoesNotContain("Full-context KV", code);
+        Assert.DoesNotContain("KV is elastic: it grows only with the conversation", code);
+    }
+
+    [Fact]
+    public void MainWindow_Settings_HasDirectoryCardAfterGeneral()
+    {
+        var doc = XDocument.Load(Path.Combine(RepoRoot, "MainWindow.xaml"));
+        var settingsScroll = doc.Descendants().Single(e => (string?)e.Attribute(Xaml + "Name") == "SettingsScroll");
+        var cards = settingsScroll.Descendants()
+            .Where(e => e.Name.LocalName == "Border" && e.Parent?.Name.LocalName == "ResponsiveCardPanel")
+            .ToList();
+        var general = cards.Single(card => card.Descendants().Any(e => e.Name.LocalName == "TextBlock" && (string?)e.Attribute("Text") == "GENERAL"));
+        var directory = cards.Single(card => card.Descendants().Any(e => e.Name.LocalName == "TextBlock" && (string?)e.Attribute("Text") == "DIRECTORY"));
+        var network = cards.Single(card => card.Descendants().Any(e => e.Name.LocalName == "TextBlock" && (string?)e.Attribute("Text") == "NETWORK CHAT"));
+        // Order is an attached property (local:ResponsiveCardPanel.Order); read by local name.
+        static string? Order(XElement border) => border.Attributes()
+            .FirstOrDefault(a => a.Name.LocalName.Equals("Order", StringComparison.OrdinalIgnoreCase) ||
+                                 a.Name.LocalName.EndsWith(".Order", StringComparison.OrdinalIgnoreCase))?.Value;
+        Assert.Equal("1", Order(general));
+        Assert.Equal("2", Order(directory));
+        Assert.Equal("3", Order(network));
+
+        // Folder controls live in DIRECTORY, not GENERAL.
+        foreach (var name in new[] { "EnginesFolderBox", "ModelsFolderBox", "ResourcesFolderBox", "TrainingFolderBox", "TrainingOpenBtn", "TrainingClearBtn", "TrainingStatusText" })
+        {
+            Assert.Contains(directory.Descendants(), e => (string?)e.Attribute(Xaml + "Name") == name);
+            Assert.DoesNotContain(general.Descendants(), e => (string?)e.Attribute(Xaml + "Name") == name);
+        }
+        Assert.Contains(general.Descendants(), e => (string?)e.Attribute(Xaml + "Name") == "BypassConfirmationsCheck");
+        Assert.Contains(general.Descendants(), e => (string?)e.Attribute(Xaml + "Name") == "SystemPromptBox");
+    }
+
+    [Fact]
+    public void MainWindow_SubMenuCardPanels_WrapAboutCardsAtDefaultWindowWidth()
+    {
+        // Default window client width ~1104 minus the 322px menu and panel margins leaves
+        // ~736 DIP: two 420-wide cards do not fit, so each card gets its own row.
+        var app = XDocument.Load(Path.Combine(RepoRoot, "App.xaml"));
+        double Token(string key) => double.Parse(
+            app.Descendants().Single(e => (string?)e.Attribute(Xaml + "Key") == key).Value,
+            System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Equal(1, ResponsiveCardPanel.ColumnsThatFit(736, Token("CardColumnMaxWidth"), Token("CardColumnGap"), 4));
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+        return count;
     }
 
     [Fact]
@@ -310,6 +436,8 @@ public sealed class ModelDownloadUiTests
     public void MainWindow_RefreshModels_SkipsUnusableModelFiles()
     {
         Assert.Contains("ModelCatalog.IsUsableModelFile(descriptor.Kind, file)", MainWindowCode);
+        Assert.Contains("ModelCatalog.FindCatalogModel(descriptor.Kind, file)", MainWindowCode);
+        Assert.Contains("ModelCatalog.FitsMemory(catalogModel, hardware.RamGb, hardware.VramGb)", MainWindowCode);
     }
 
     [Fact]
@@ -361,6 +489,75 @@ public sealed class ModelDownloadUiTests
     {
         var download = RequireDownloadElement("DownloadButton");
         Assert.Null(download.Attribute("IsDefault"));
+    }
+
+    [Fact]
+    public void ComboBoxTemplate_ReservesArrowSpace_AndEllipsizesLongSelectedValue()
+    {
+        var app = XDocument.Load(Path.Combine(RepoRoot, "App.xaml"));
+        var comboStyle = app.Descendants()
+            .Single(e => e.Name.LocalName == "Style" &&
+                         (string?)e.Attribute("TargetType") == "ComboBox");
+        var contentClip = comboStyle.Descendants()
+            .Single(e => (string?)e.Attribute(Xaml + "Name") == "ContentClip");
+        Assert.Equal("0,0,24,0", (string?)contentClip.Attribute("Padding"));
+        Assert.Equal("True", (string?)contentClip.Attribute("ClipToBounds"));
+        var contentSite = comboStyle.Descendants()
+            .Single(e => (string?)e.Attribute(Xaml + "Name") == "ContentSite");
+        Assert.Equal("Stretch", (string?)contentSite.Attribute("HorizontalAlignment"));
+
+        var itemTemplate = comboStyle.Descendants()
+            .FirstOrDefault(e => e.Name.LocalName == "Setter" && (string?)e.Attribute("Property") == "ItemTemplate");
+        Assert.NotNull(itemTemplate);
+        var trimming = itemTemplate!.Descendants()
+            .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute("TextTrimming") is not null);
+        Assert.NotNull(trimming);
+        Assert.Equal("CharacterEllipsis", (string?)trimming!.Attribute("TextTrimming"));
+
+        var modelCombo = RequireMainWindowElement("ModelCombo");
+        var modelTrimming = modelCombo.Descendants()
+            .FirstOrDefault(e => e.Name.LocalName == "TextBlock" && e.Attribute("TextTrimming") is not null);
+        Assert.NotNull(modelTrimming);
+        Assert.Equal("CharacterEllipsis", (string?)modelTrimming!.Attribute("TextTrimming"));
+    }
+
+    [Fact]
+    public void MainWindow_ContextAndMaxTokensSettings_AreRemoved_AndAutoBudgetFollowsModel()
+    {
+        var xaml = File.ReadAllText(Path.Combine(RepoRoot, "MainWindow.xaml"));
+        Assert.DoesNotContain("ContextCombo", xaml);
+        Assert.DoesNotContain("MaxTokensCombo", xaml);
+        Assert.DoesNotContain("Max context", xaml);
+        Assert.DoesNotContain("Max tokens", xaml);
+        Assert.DoesNotContain("AutoContextBtn", xaml);
+        Assert.DoesNotContain("KvFormatPanel", xaml);
+        Assert.DoesNotContain("KvFormatCombo", xaml);
+        Assert.DoesNotContain("ContextCombo", MainWindowCode);
+        Assert.DoesNotContain("MaxTokensCombo", MainWindowCode);
+        Assert.DoesNotContain("KvFormatCombo", MainWindowCode);
+        Assert.DoesNotContain("AutoContext_Click", MainWindowCode);
+        Assert.DoesNotContain("AutoContextBtn", MainWindowCode);
+
+        // Budget is recalculated from current free VRAM/RAM when the model changes and at Start.
+        Assert.Contains("EngineLaunchTuning.ComputeAutoBudget(hardware, availability, catalogModel)", MainWindowCode);
+        Assert.Contains("PcHardware.DetectAvailability()", MainWindowCode);
+        Assert.Contains("AutoTuneLocalLaunch(settings, item.Path);", MainWindowCode);
+        Assert.Contains("AutoTuneLocalLaunch(settings, model.Path, clampContextOnly);", MainWindowCode);
+    }
+
+    [Fact]
+    public void MainWindow_AutoRetriesLowerContext_WhenDenseModelRejectsContext()
+    {
+        Assert.Contains("EngineLaunchTuning.TryParseContextFitError(line, out var fitError)", MainWindowCode);
+        Assert.Contains("TryAutoRetryLowerContext()", MainWindowCode);
+        Assert.Contains("EngineLaunchTuning.SuggestLowerContext(error)", MainWindowCode);
+        Assert.Contains("_clampContextOnNextStart = true;", MainWindowCode);
+        Assert.Contains("AutoTuneLocalLaunch(settings, model.Path, clampContextOnly);", MainWindowCode);
+        Assert.Contains("ModelCatalog.FindCatalogModel(settings.EngineKindValue, modelPath)", MainWindowCode);
+
+        var serverCode = File.ReadAllText(Path.Combine(RepoRoot, "Services", "EngineServerManager.cs"));
+        Assert.Contains("EngineLaunchTuning.TryParseContextFitError(normalized, out var fitError)", serverCode);
+        Assert.Contains("_startupContextError", serverCode);
     }
 
     private static XElement RequireMainWindowElement(string name)

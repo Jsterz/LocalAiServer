@@ -484,6 +484,11 @@ public sealed class ChatController : INotifyPropertyChanged
         // remembered as stopped/paused rather than reported as succeeded.
         bool wasStopped = false;
 
+        // True when ChatClient's loop circuit-breaker stopped this reply after a run of
+        // failed/refused tool calls with no progress; treated as a hard failure so the
+        // task keeps its continuation summary and is not reported as a success.
+        bool stalled = false;
+
         try
         {
             var history = BuildHistory(assistant);
@@ -568,6 +573,8 @@ public sealed class ChatController : INotifyPropertyChanged
                 lastPaint.Restart();
             }
 
+            stalled = _chat.LastReplyStalled;
+
             // Final paint shows the full result (not the 2-sentence progress preview).
             assistant.Text = FormatAssistantFinalDisplay(builder.ToString());
             RequestScroll();
@@ -629,12 +636,16 @@ public sealed class ChatController : INotifyPropertyChanged
         finally
         {
             // Classify before the per-reply state is cleared. A HARD failure is an engine
-            // error, the inactivity deadline passing, or a plan step this reply marked
-            // failed/blocked. A task that merely stopped while its plan still had
-            // pending/in_progress steps (for example the model asked a question) is NOT
-            // failed: its countdown still had time left, so it is reported as paused and
-            // resumed from its compact summary instead.
-            var hardFailed = _replyUsedTools && TaskFailedHard(assistant);
+            // error, the inactivity deadline passing, a loop circuit-breaker stop, or a plan
+            // step this reply marked failed/blocked. A task that merely stopped while its
+            // plan still had pending/in_progress steps (for example the model asked a
+            // question) is NOT failed: its countdown still had time left, so it is reported
+            // as paused and resumed from its compact summary instead.
+            if (stalled && failureReason is null)
+            {
+                failureReason = "stuck in a loop: repeated failed or refused actions without progress";
+            }
+            var hardFailed = _replyUsedTools && (stalled || TaskFailedHard(assistant));
             var incompleteTask = _replyUsedTools && !hardFailed && HasUnfinishedTouchedPlan();
 
             // Capture the retry state while the plan/deadline/status still exist: a
@@ -1963,6 +1974,29 @@ public sealed class ChatController : INotifyPropertyChanged
                     _log($"[app] read_text_file: {filePath}");
                     return PcTools.ReadTextFile(filePath, allowedFolders);
                 }
+                case "get_file_info":
+                {
+                    var filePath = GetStringArg(call.Arguments, "path");
+                    _log($"[app] get_file_info: {filePath}");
+                    return PcTools.GetFileInfo(filePath, allowedFolders);
+                }
+                case "search_text_files":
+                {
+                    var folder = GetStringArg(call.Arguments, "folder");
+                    var query = GetStringArg(call.Arguments, "query");
+                    var pattern = GetStringArg(call.Arguments, "pattern");
+                    var maxResults = (int)GetNumberArg(call.Arguments, "max_results", 50);
+                    var caseSensitive = GetBoolArg(call.Arguments, "case_sensitive");
+                    _log($"[app] search_text_files: \"{query}\" in {folder} pattern={pattern}");
+                    return PcTools.SearchTextFiles(folder, query, pattern, maxResults, caseSensitive, allowedFolders);
+                }
+                case "list_processes":
+                {
+                    var nameFilter = GetStringArg(call.Arguments, "name");
+                    var limit = (int)GetNumberArg(call.Arguments, "limit", 50);
+                    _log($"[app] list_processes: name=\"{nameFilter}\" limit={limit}");
+                    return PcTools.ListProcesses(nameFilter, limit);
+                }
                 case "list_bookmarks":
                 {
                     var query = GetStringArg(call.Arguments, "query");
@@ -1991,6 +2025,62 @@ public sealed class ChatController : INotifyPropertyChanged
 
                     _log($"[app] write_text_file: {path}");
                     return WithStatus("write_text_file", PcTools.WriteTextFile(path, content));
+                }
+                case "append_text_file":
+                {
+                    var path = GetStringArg(call.Arguments, "path");
+                    var content = GetStringArg(call.Arguments, "content");
+                    if (!await ConfirmToolAsync("Append to file",
+                            $"Path: {path}\n\n--- text to append ({content.Length} chars) ---\n{Truncate(content, 2000)}"))
+                    {
+                        _log($"[app] append_text_file: {path} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] append_text_file: {path}");
+                    return WithStatus("append_text_file", PcTools.AppendTextFile(path, content));
+                }
+                case "create_directory":
+                {
+                    var path = GetStringArg(call.Arguments, "path");
+                    if (!await ConfirmToolAsync("Create folder", $"Path: {path}"))
+                    {
+                        _log($"[app] create_directory: {path} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] create_directory: {path}");
+                    return WithStatus("create_directory", PcTools.CreateDirectory(path));
+                }
+                case "copy_file":
+                {
+                    var source = GetStringArg(call.Arguments, "source");
+                    var destination = GetStringArg(call.Arguments, "destination");
+                    var overwrite = GetBoolArg(call.Arguments, "overwrite");
+                    if (!await ConfirmToolAsync("Copy file",
+                            $"Source: {source}\nDestination: {destination}" + (overwrite ? "\n(overwrite existing destination)" : "")))
+                    {
+                        _log($"[app] copy_file: {source} -> {destination} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] copy_file: {source} -> {destination}");
+                    return WithStatus("copy_file", PcTools.CopyFile(source, destination, overwrite));
+                }
+                case "move_file":
+                {
+                    var source = GetStringArg(call.Arguments, "source");
+                    var destination = GetStringArg(call.Arguments, "destination");
+                    var overwrite = GetBoolArg(call.Arguments, "overwrite");
+                    if (!await ConfirmToolAsync("Move file",
+                            $"Source: {source}\nDestination: {destination}" + (overwrite ? "\n(overwrite existing destination)" : "")))
+                    {
+                        _log($"[app] move_file: {source} -> {destination} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] move_file: {source} -> {destination}");
+                    return WithStatus("move_file", PcTools.MoveFile(source, destination, overwrite));
                 }
                 case "edit_text_file":
                 {
@@ -2034,6 +2124,18 @@ public sealed class ChatController : INotifyPropertyChanged
 
                     _log($"[app] download_file: {destination}");
                     return WithStatus("download_file", await PcTools.DownloadFileAsync(url, destination, cancellationToken));
+                }
+                case "open_file":
+                {
+                    var path = GetStringArg(call.Arguments, "path");
+                    if (!await ConfirmToolAsync("Open file", $"Path: {path}"))
+                    {
+                        _log($"[app] open_file: {path} (denied)");
+                        return ToolDenied(call.Name);
+                    }
+
+                    _log($"[app] open_file: {path}");
+                    return WithStatus("open_file", PcTools.OpenFile(path));
                 }
                 case "open_application":
                 {

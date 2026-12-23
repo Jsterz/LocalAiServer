@@ -96,6 +96,19 @@ public sealed record PcHardwareProfile(
 }
 
 /// <summary>
+/// Current free memory snapshot used for automatic launch budgeting. Free values are
+/// what other apps leave available right now; totals are the machine/GPU capacity.
+/// </summary>
+public sealed record PcMemoryAvailability(
+    double FreeRamGb,
+    double FreeVramGb,
+    double TotalRamGb,
+    double TotalVramGb)
+{
+    public bool IsKnown => FreeRamGb > 0 || FreeVramGb > 0 || TotalRamGb > 0 || TotalVramGb > 0;
+}
+
+/// <summary>
 /// Best-effort, cached hardware probe. RAM comes from GlobalMemoryStatusEx; discrete
 /// GPU VRAM prefers nvidia-smi (accurate on NVIDIA), then falls back to the Windows
 /// video-controller list for AMD/Intel/unknown adapters.
@@ -315,6 +328,74 @@ public static class PcHardware
         }
     }
 
+    private static double AvailablePhysicalGiB()
+    {
+        try
+        {
+            var status = new MemoryStatusEx { Length = (uint)Marshal.SizeOf<MemoryStatusEx>() };
+            return GlobalMemoryStatusEx(ref status) && status.AvailPhys > 0
+                ? status.AvailPhys / 1024d / 1024d / 1024d
+                : 0;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    /// <summary>
+    /// Current free system RAM and GPU VRAM (GiB) plus the hardware totals. Read fresh
+    /// before choosing an automatic context/max-token budget because other apps may be
+    /// holding memory that the engine cannot use.
+    /// </summary>
+    public static PcMemoryAvailability DetectAvailability()
+    {
+        var hardware = Detect();
+        var freeRam = AvailablePhysicalGiB();
+        if (freeRam <= 0) freeRam = hardware.RamGb;
+
+        var totalVram = hardware.VramGb;
+        var freeVram = hardware.VramGb;
+        var nvidia = ProbeNvidiaFreeMemory();
+        if (nvidia is { TotalGb: > 0 })
+        {
+            totalVram = nvidia.Value.TotalGb;
+            freeVram = Math.Clamp(nvidia.Value.FreeGb, 0, nvidia.Value.TotalGb);
+        }
+
+        return new PcMemoryAvailability(freeRam, freeVram, hardware.RamGb, totalVram);
+    }
+
+    private static (double TotalGb, double FreeGb)? ProbeNvidiaFreeMemory()
+    {
+        var output = RunCapture(
+            "nvidia-smi",
+            "--query-gpu=memory.total,memory.free --format=csv,noheader,nounits",
+            TimeSpan.FromSeconds(3));
+        if (string.IsNullOrWhiteSpace(output)) return null;
+
+        (double TotalGb, double FreeGb)? best = null;
+        foreach (var raw in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = raw.Trim().Split(',');
+            if (parts.Length < 2) continue;
+            if (!double.TryParse(parts[0].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var totalMiB) ||
+                !double.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var freeMiB) ||
+                totalMiB <= 0)
+            {
+                continue;
+            }
+
+            var candidate = (TotalMb: totalMiB, FreeMb: freeMiB);
+            if (best is null || candidate.TotalMb > best.Value.TotalGb * 1024d)
+            {
+                best = (totalMiB / 1024d, freeMiB / 1024d);
+            }
+        }
+
+        return best;
+    }
+
     private static string? RunCapture(string fileName, string arguments, TimeSpan timeout)
     {
         try
@@ -373,6 +454,9 @@ public static class PcHardware
     private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx buffer);
 }
 
+/// <summary>Automatic context / max-tokens budget computed from current free memory and the selected model.</summary>
+public sealed record AutoLaunchBudget(int ContextSize, int MaxTokens, bool DisableBasaltDrafter, string Basis);
+
 /// <summary>
 /// Hardware-aware launch tuning: context/output caps, llama.cpp --fit margin, GPU
 /// offload vs CPU mode, and quantized KV for small GPUs. Pure functions so they are
@@ -385,6 +469,41 @@ public static class EngineLaunchTuning
 
     /// <summary>Default --fit-target when a discrete GPU is present; see EngineCatalog.</summary>
     public const int DiscreteGpuFitTargetMiB = 4096;
+
+    /// <summary>
+    /// Conservative VRAM headroom (GiB) for a dense Basalt model's non-weight buffers:
+    /// DFlash drafter, image encoder staging, the engine's VRAM reserve and prompt path.
+    /// Dense models keep every weight on the card, so their KV cache must fit after this.
+    /// </summary>
+    public const double BasaltDenseOverheadGb = 2.0;
+
+    /// <summary>
+    /// Conservative KV + prompt-buffer cost per token (bytes) for dense Basalt vision
+    /// models. Observed with Muse Glimmer 1.5 STQ: 32768 context needed about 2.4 GiB.
+    /// </summary>
+    public const double BasaltDenseKvBytesPerToken = 80 * 1024;
+
+    /// <summary>Keep a safety margin below the estimated KV-cache fit point.</summary>
+    public const double DenseContextSafetyFactor = 0.85;
+
+    /// <summary>DFlash 2 drafter footprint on the main card for dense Basalt vision packs.</summary>
+    public const double BasaltDenseDrafterGb = 1.74;
+
+    /// <summary>Engine reserve/prompt-path overhead for dense Basalt models (GiB).</summary>
+    public const double BasaltDensePromptOverheadGb = 2.0;
+
+    /// <summary>Muse Glimmer 1.5 dense KV cache cost per token with int8 (6.9 KiB).</summary>
+    public const double BasaltDenseKvKiBPerToken = 6.9;
+
+    /// <summary>Back off from the maximum theoretical context to keep headroom for chat/runtime.</summary>
+    public const double AutoBudgetSafetyFactor = 0.5;
+
+    /// <summary>Headroom needed to keep the dense-pack drafter enabled alongside KV/prompt buffers.</summary>
+    public const double BasaltDenseDrafterHeadroomGb = 4.5;
+
+    private static readonly Regex ContextFitErrorRegex = new(
+        @"--max-context\s+(\d+)\s+needs\s+(\d+)\s+MiB,\s+(\d+)\s+MiB\s+available",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>Conservative margin when no discrete GPU is offloaded (CPU-only).</summary>
     public const int CpuFitTargetMiB = 1024;
@@ -410,13 +529,134 @@ public static class EngineLaunchTuning
         RecommendContextTokens(hardware.RamGb, hardware.VramGb, hardware.HasGpu);
 
     /// <summary>
-    /// Applies the context/max-tokens recommendation for this PC when hardware is
-    /// known. Used on Start so the engine launches with the recommended setup.
+    /// Automatic context / max-token budget for the current model and the machine's
+    /// currently available VRAM/RAM. Max context/tokens have no manual settings anymore:
+    /// this runs whenever the model changes and again right before Start.
     /// </summary>
-    public static bool ApplyRecommendedLaunchSettings(AppSettings settings, PcHardwareProfile hardware)
+    public static AutoLaunchBudget ComputeAutoBudget(
+        PcHardwareProfile hardware,
+        PcMemoryAvailability availability,
+        DownloadableModel? model)
+    {
+        var freeVram = availability.FreeVramGb > 0 ? availability.FreeVramGb : hardware.VramGb;
+        var freeRam = availability.FreeRamGb > 0 ? availability.FreeRamGb : hardware.RamGb;
+        var effectiveGb = Math.Max(0, freeVram) + Math.Max(0, freeRam) * 0.5;
+        var baseContext = effectiveGb >= 16 ? 32768
+            : effectiveGb >= 8 ? 16384
+            : AppSettings.SelectableContextOptions[0];
+
+        var disableDrafter = ShouldDisableBasaltDrafter(model, availability, hardware);
+        var context = baseContext;
+        var basis = $"available {freeVram:0.#} GB VRAM / {freeRam:0.#} GB RAM";
+
+        if (model is { Engine: EngineKind.Basalt, CanOffloadToRam: false } &&
+            model.EffectiveVramWeightGb > 0 &&
+            freeVram > 0)
+        {
+            // Dense Basalt weights stay on the GPU. Use the measured VRAM weight
+            // footprint when known (e.g. Muse Glimmer STQ 2.50 loads 9.0 GiB of weights,
+            // while its file is 12.39 GiB because vision/drafter live in host RAM). The
+            // drafter is turned off when the model plus drafter plus reserve will not
+            // fit; otherwise its 1.74 GiB is subtracted from the memory left for context.
+            var weightVramGb = model.EffectiveVramWeightGb;
+            var availableForKv = freeVram -
+                                 weightVramGb -
+                                 (disableDrafter ? 0 : BasaltDenseDrafterGb) -
+                                 BasaltDensePromptOverheadGb;
+            if (availableForKv <= 0)
+            {
+                context = AppSettings.SelectableContextOptions[0];
+            }
+            else
+            {
+                var tokensByVram = availableForKv * 1024d * 1024d * 1024d *
+                                   AutoBudgetSafetyFactor / (BasaltDenseKvKiBPerToken * 1024d);
+                var fitting = SettingsService.SnapDownToSelectableContextOption((int)tokensByVram);
+                context = Math.Min(baseContext, fitting);
+            }
+
+            basis += $" · dense model {model.Name}" + (disableDrafter ? " (drafter off)" : "");
+        }
+
+        var tokens = SettingsService.SnapDownToSelectableMaxTokensOption(
+            Math.Max(1024, context / 2));
+        return new AutoLaunchBudget(context, tokens, disableDrafter, basis);
+    }
+
+    /// <summary>
+    /// True when a dense Basalt model is too large to keep the default DFlash 2
+    /// drafter on the card alongside the weights and context buffers. Packs such as
+    /// Muse Glimmer 1.5 STQ 2.50 on a 16 GB card run with <c>--spec 0</c>.
+    /// </summary>
+    public static bool ShouldDisableBasaltDrafter(
+        DownloadableModel? model,
+        PcMemoryAvailability availability,
+        PcHardwareProfile hardware)
+    {
+        if (model is not { Engine: EngineKind.Basalt, CanOffloadToRam: false } ||
+            model.EffectiveVramWeightGb <= 0)
+        {
+            return false;
+        }
+
+        var freeVram = availability.FreeVramGb > 0 ? availability.FreeVramGb : hardware.VramGb;
+        if (freeVram <= 0) return false;
+        return freeVram <
+               model.EffectiveVramWeightGb + BasaltDenseDrafterGb + BasaltDenseDrafterHeadroomGb;
+    }
+
+    /// <summary>
+    /// Model-aware context recommendation. MoE models that can spill experts to system
+    /// RAM keep the normal PC-based recommendation; a dense Basalt model keeps all its
+    /// weights on the GPU, so its context is lowered to what fits in VRAM after the
+    /// weights and the engine's drafter/image/reserve overhead. This prevents launching
+    /// a tight dense model (e.g. Muse Glimmer 1.5 STQ on a 16 GB card) at a context the
+    /// engine immediately rejects.
+    /// </summary>
+    public static (int Context, int Tokens) RecommendContextTokens(
+        PcHardwareProfile hardware,
+        DownloadableModel? model)
+    {
+        var (context, tokens) = RecommendContextTokens(hardware);
+        if (model is null ||
+            model.Engine != EngineKind.Basalt ||
+            model.CanOffloadToRam ||
+            model.SizeGb <= 0 ||
+            hardware.VramGb <= 0)
+        {
+            return (context, tokens);
+        }
+
+        var availableForKvGb = hardware.VramGb - model.EffectiveVramWeightGb - BasaltDenseOverheadGb;
+        if (availableForKvGb <= 0)
+        {
+            return (AppSettings.SelectableContextOptions[0],
+                SettingsService.SnapDownToSelectableMaxTokensOption(AppSettings.SelectableContextOptions[0] / 2));
+        }
+
+        var maxTokensByVram = availableForKvGb * 1024d * 1024d * 1024d *
+                              DenseContextSafetyFactor / BasaltDenseKvBytesPerToken;
+        if (maxTokensByVram >= context) return (context, tokens);
+
+        var fittingContext = Math.Min(context,
+            SettingsService.SnapDownToSelectableContextOption((int)maxTokensByVram));
+        var fittingTokens = Math.Min(tokens,
+            SettingsService.SnapDownToSelectableMaxTokensOption(Math.Max(1024, fittingContext / 2)));
+        return (fittingContext, fittingTokens);
+    }
+
+    /// <summary>
+    /// Applies the context/max-tokens recommendation for this PC (and selected dense
+    /// model, when given) when hardware is known. Used on Start so the engine launches
+    /// with a setup that fits.
+    /// </summary>
+    public static bool ApplyRecommendedLaunchSettings(
+        AppSettings settings,
+        PcHardwareProfile hardware,
+        DownloadableModel? model = null)
     {
         if (!hardware.IsKnown) return false;
-        var (context, tokens) = RecommendContextTokens(hardware);
+        var (context, tokens) = RecommendContextTokens(hardware, model);
         var changed = settings.ContextSize != context || settings.MaxTokens != tokens;
         settings.ContextSize = context;
         settings.MaxTokens = tokens;
@@ -424,14 +664,17 @@ public static class EngineLaunchTuning
     }
 
     /// <summary>
-    /// Lowers configured context/max tokens that exceed what this PC can comfortably
-    /// run. Never raises values the user chose, and never changes them when nothing
-    /// is known about the machine.
+    /// Lowers configured context/max tokens that exceed what this PC (and selected
+    /// dense model, when given) can comfortably run. Never raises values the user
+    /// chose, and never changes them when nothing is known about the machine.
     /// </summary>
-    public static bool ClampLaunchSettings(AppSettings settings, PcHardwareProfile hardware)
+    public static bool ClampLaunchSettings(
+        AppSettings settings,
+        PcHardwareProfile hardware,
+        DownloadableModel? model = null)
     {
         if (!hardware.IsKnown) return false;
-        var (context, tokens) = RecommendContextTokens(hardware);
+        var (context, tokens) = RecommendContextTokens(hardware, model);
         var changed = false;
         if (settings.ContextSize > context)
         {
@@ -444,6 +687,46 @@ public static class EngineLaunchTuning
             changed = true;
         }
         return changed;
+    }
+
+    /// <summary>Engine-reported context/VRAM mismatch from Basalt's load planner.</summary>
+    public sealed record ContextFitError(int RequestedContext, int NeededMiB, int AvailableMiB);
+
+    internal static bool TryParseContextFitError(string? line, out ContextFitError error)
+    {
+        error = new ContextFitError(0, 0, 0);
+        if (string.IsNullOrWhiteSpace(line)) return false;
+        var match = ContextFitErrorRegex.Match(line);
+        if (!match.Success) return false;
+
+        if (!int.TryParse(match.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var requested) ||
+            !int.TryParse(match.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var needed) ||
+            !int.TryParse(match.Groups[3].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var available) ||
+            requested <= 0 || needed <= 0 || available < 0)
+        {
+            return false;
+        }
+
+        error = new ContextFitError(requested, needed, available);
+        return true;
+    }
+
+    /// <summary>
+    /// Next lower dropdown context option that should fit in the available VRAM reported
+    /// by the engine, or 0 when no selectable option can fit (close other GPU apps).
+    /// </summary>
+    internal static int SuggestLowerContext(ContextFitError error)
+    {
+        if (error.RequestedContext <= 0 || error.NeededMiB <= 0 || error.AvailableMiB <= 0) return 0;
+
+        // The planner reports the total MiB for the requested context; scale linearly
+        // with a safety margin, then drop to the largest smaller selectable option.
+        var perTokenMiB = (double)error.NeededMiB / error.RequestedContext;
+        var fittingTokens = (int)Math.Floor(error.AvailableMiB * 0.9 / perTokenMiB);
+        var candidates = AppSettings.SelectableContextOptions
+            .Where(option => option < error.RequestedContext && option <= fittingTokens)
+            .ToArray();
+        return candidates.Length == 0 ? 0 : candidates.Max();
     }
 
     /// <summary>

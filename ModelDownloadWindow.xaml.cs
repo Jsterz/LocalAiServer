@@ -118,7 +118,11 @@ public partial class ModelDownloadWindow : Window
         }
         else if (selected is { IsInstalled: true })
         {
-            StatusText.Text = $"{selected.Model.Name} is already installed.";
+            // Recommended and installed are independent: an installed model keeps
+            // both badges side by side, and the status says it needs no download.
+            StatusText.Text = selected.IsRecommended
+                ? $"{selected.Model.Name} is already installed and recommended for this PC."
+                : $"{selected.Model.Name} is already installed.";
         }
         else if (recommendation.FitsComfortably)
         {

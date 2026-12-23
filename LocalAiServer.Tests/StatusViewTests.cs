@@ -119,6 +119,82 @@ public sealed class StatusViewTests
     }
 
     [Fact]
+    public void StatusCardsPanel_AllowsTwoColumnsAtThePopOutWindowWidth()
+    {
+        var doc = XDocument.Load(Path.Combine(FindRepoRoot(), "StatusView.xaml"));
+        XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var panel = doc.Descendants()
+            .Single(e => (string?)e.Attribute(xaml + "Name") == "StatusCardsPanel");
+        Assert.Equal("{StaticResource CardPanelLayout}", (string?)panel.Attribute("Style"));
+
+        var (min, max, gap) = CardLayoutTokens();
+        // At the pop-out's ~955 DIP width the available panel width is about 864 DIP:
+        // two full-width cards plus the gap must fit that width.
+        const double available = 864;
+        Assert.True(min * 2 + gap <= available, $"MinColumnWidth {min} is too wide for two columns.");
+        Assert.True(max * 2 + gap <= available + 24, $"MaxColumnWidth {max} is too wide for the compact two-column layout.");
+        Assert.Equal(2, ResponsiveCardPanel.ColumnsThatFit(available, max, gap, 4));
+    }
+
+    [Fact]
+    public void CardPanel_WrapsCardToNewRowInsteadOfShrinkingWhenFullWidthDoesNotFit()
+    {
+        var (_, max, gap) = CardLayoutTokens();
+        // Default 1120-wide window with the 322px menu leaves ~736 DIP of card space:
+        // two 420 cards plus the gap (854) do not fit, so the second card wraps to a new row.
+        Assert.Equal(1, ResponsiveCardPanel.ColumnsThatFit(736, max, gap, 4));
+        Assert.Equal(2, ResponsiveCardPanel.ColumnsThatFit(max * 2 + gap, max, gap, 4));
+    }
+
+    [Fact]
+    public void CommonCardLayoutTokens_AreDefinedOnceInAppXaml()
+    {
+        var app = XDocument.Load(Path.Combine(FindRepoRoot(), "App.xaml"));
+        XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var tokens = app.Descendants()
+            .Where(e => (string?)e.Attribute(xaml + "Key") is "CardColumnMinWidth" or "CardColumnMaxWidth" or "CardColumnGap")
+            .ToDictionary(e => (string)e.Attribute(xaml + "Key")!, e => e.Value);
+        Assert.Equal("320", tokens["CardColumnMinWidth"]);
+        Assert.Equal("420", tokens["CardColumnMaxWidth"]);
+        Assert.Equal("14", tokens["CardColumnGap"]);
+
+        var styles = app.Descendants()
+            .Where(e => e.Name.LocalName == "Style")
+            .Select(e => (string?)e.Attribute(xaml + "Key"))
+            .ToList();
+        Assert.Contains("CardPanelLayout", styles);
+        Assert.Contains("AppCard", styles);
+
+        var main = XDocument.Load(Path.Combine(FindRepoRoot(), "MainWindow.xaml"));
+        var panels = main.Descendants().Where(e => e.Name.LocalName == "ResponsiveCardPanel").ToList();
+        Assert.Equal(3, panels.Count);
+        Assert.All(panels, panel =>
+            Assert.Equal("{StaticResource CardPanelLayout}", (string?)panel.Attribute("Style")));
+    }
+
+    private static (double Min, double Max, double Gap) CardLayoutTokens()
+    {
+        var app = XDocument.Load(Path.Combine(FindRepoRoot(), "App.xaml"));
+        XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
+        string Value(string key) => app.Descendants()
+            .Single(e => (string?)e.Attribute(xaml + "Key") == key).Value;
+        return (double.Parse(Value("CardColumnMinWidth"), System.Globalization.CultureInfo.InvariantCulture),
+            double.Parse(Value("CardColumnMaxWidth"), System.Globalization.CultureInfo.InvariantCulture),
+            double.Parse(Value("CardColumnGap"), System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    [Fact]
+    public void StatusBarsAndChart_ResizeWithTheCardInsteadOfUsingStaleWidths()
+    {
+        var code = File.ReadAllText(Path.Combine(FindRepoRoot(), "StatusView.xaml.cs"));
+
+        Assert.Contains("BarElement(", code);
+        Assert.DoesNotContain("BarCanvas(", code);
+        Assert.Contains("grid.SizeChanged += (_, e) => Resize(e.NewSize.Width);", code);
+        Assert.Contains("border.SizeChanged += (_, e) => FitAndRender(e.NewSize.Width);", code);
+    }
+
+    [Fact]
     public void NetworkChatCard_UsesBriefReadOnlyNote_AndHasNoClientStatusLine()
     {
         Assert.Equal(
@@ -129,6 +205,46 @@ public sealed class StatusViewTests
         XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
         Assert.DoesNotContain(doc.Descendants(),
             e => (string?)e.Attribute(xaml + "Name") is "WebStatusDot" or "WebStatusLineText");
+    }
+
+    [Fact]
+    public void StatusPopupAndDockedStatus_ShareTheSingleStatusView()
+    {
+        var main = File.ReadAllText(Path.Combine(FindRepoRoot(), "MainWindow.xaml.cs"));
+        var window = File.ReadAllText(Path.Combine(FindRepoRoot(), "StatusWindow.cs"));
+
+        // Only one StatusView is ever constructed; the pop-out hosts that same instance,
+        // so layout/card changes in StatusView affect both places identically.
+        Assert.Equal(1, CountOccurrences(main, "new StatusView("));
+        Assert.DoesNotContain("_statusPopupView", main);
+        Assert.Contains("_statusWindow.ViewReleased += AttachStatusViewToPanel;", main);
+        Assert.Contains("_statusWindow.ShowStatus(_statusView);", main);
+        Assert.Contains("StatusPanel.Child = null;", main);
+        Assert.DoesNotContain("_statusPopupView?.AppendLogBatch", main);
+        Assert.Contains("ViewReleased?.Invoke();", window);
+        Assert.Contains("_viewHost.Children.Add(view);", window);
+    }
+
+    [Fact]
+    public void EngineMeters_DoNotShowModelLoadingProgressBar()
+    {
+        var code = File.ReadAllText(Path.Combine(FindRepoRoot(), "StatusView.xaml.cs"));
+        Assert.DoesNotContain("\"Model loading\"", code);
+        var render = code[code.IndexOf("private void RenderEngineMeters", StringComparison.Ordinal)..];
+        render = render[..render.IndexOf("private FrameworkElement FullWidthMeter", StringComparison.Ordinal)];
+        Assert.DoesNotContain("LoadPercent", render);
+    }
+
+    private static int CountOccurrences(string text, string value)
+    {
+        var count = 0;
+        var index = 0;
+        while ((index = text.IndexOf(value, index, StringComparison.Ordinal)) >= 0)
+        {
+            count++;
+            index += value.Length;
+        }
+        return count;
     }
 
     private static string FindRepoRoot()

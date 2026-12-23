@@ -938,9 +938,7 @@ public partial class StatusView : UserControl
 
         if (usedFraction is { } barFraction)
         {
-            // Minus the bar's 20px left margin so the track stays inside the column/card.
-            var barWidth = panel.ActualWidth > 80 ? panel.ActualWidth - 20 : 180;
-            var bar = BarCanvas(barFraction, "MeterBrush", "#EDEDED", barWidth, height: 7);
+            var bar = BarElement(barFraction, "MeterBrush", "#EDEDED", height: 7);
             bar.Margin = new Thickness(20, 6, 0, 0);
             pair.Children.Add(bar);
         }
@@ -981,10 +979,10 @@ public partial class StatusView : UserControl
             if (maxSessionChars > 0)
             {
                 var bar = session.IsGenerating
-                    ? BarCanvas(session.CharsStreamed / (double)maxSessionChars,
-                        "SuccessBrush", "#3DD68C", SessionBarWidth(), height: 6)
-                    : BarCanvas(session.CharsStreamed / (double)maxSessionChars,
-                        "MeterBrush", "#EDEDED", SessionBarWidth(), height: 6);
+                    ? BarElement(session.CharsStreamed / (double)maxSessionChars,
+                        "SuccessBrush", "#3DD68C", height: 6)
+                    : BarElement(session.CharsStreamed / (double)maxSessionChars,
+                        "MeterBrush", "#EDEDED", height: 6);
                 bar.Margin = new Thickness(0, 6, 0, 0);
                 content.Children.Add(bar);
             }
@@ -1045,15 +1043,6 @@ public partial class StatusView : UserControl
                 _gpuUtilPercent / 100.0));
         }
 
-        if (_server.State == ServerState.Starting && _server.LoadPercent is { } loadPercent)
-        {
-            EngineMetersPanel.Children.Add(FullWidthMeter(
-                "Model loading",
-                $"{loadPercent}%",
-                loadPercent / 100.0,
-                "WarningBrush", "#F5A623"));
-        }
-
         // Context usage: latest prompt tokens out of the configured context size.
         var contextUsage = DescribeContextUsage(AppStatusService.LastPromptTokens, settings.ContextSize);
         EngineMetersPanel.Children.Add(FullWidthMeter(
@@ -1066,34 +1055,31 @@ public partial class StatusView : UserControl
     /// <summary>Label left, value right on one line, with the bar filling the row below.</summary>
     private FrameworkElement FullWidthMeter(string label, string value, double fraction, string colorKey, string colorFallback)
     {
-        var width = EngineMetersPanel.ActualWidth > 60 ? EngineMetersPanel.ActualWidth : 460;
-        return MeterElement(label, value, fraction, colorKey, colorFallback, width, new Thickness(0, 12, 0, 0));
+        return MeterElement(label, value, fraction, colorKey, colorFallback, new Thickness(0, 12, 0, 0));
     }
 
     /// <summary>GPU VRAM and load gauges side by side, like RAM and Storage in App Status.</summary>
     private FrameworkElement GpuMetersRow(string vramValue, double vramFraction, string loadValue, double loadFraction)
     {
         const double gap = 18;
-        var available = EngineMetersPanel.ActualWidth > 60 ? EngineMetersPanel.ActualWidth : 460;
-        var columnWidth = Math.Max(80, (available - gap) / 2);
 
         var row = new Grid { Margin = new Thickness(0, 12, 0, 0) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(gap) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var vram = MeterElement("GPU VRAM", vramValue, vramFraction, "MeterBrush", "#EDEDED", columnWidth, new Thickness(0));
+        var vram = MeterElement("GPU VRAM", vramValue, vramFraction, "MeterBrush", "#EDEDED", new Thickness(0));
         Grid.SetColumn(vram, 0);
         row.Children.Add(vram);
 
-        var load = MeterElement("GPU Load", loadValue, loadFraction, "MeterBrush", "#EDEDED", columnWidth, new Thickness(0));
+        var load = MeterElement("GPU Load", loadValue, loadFraction, "MeterBrush", "#EDEDED", new Thickness(0));
         Grid.SetColumn(load, 2);
         row.Children.Add(load);
         return row;
     }
 
     private FrameworkElement MeterElement(string label, string value, double fraction, string colorKey, string colorFallback,
-        double width, Thickness margin)
+        Thickness margin)
     {
         var container = new StackPanel { Margin = margin };
 
@@ -1121,44 +1107,59 @@ public partial class StatusView : UserControl
         header.Children.Add(valueBlock);
         container.Children.Add(header);
 
-        var bar = BarCanvas(fraction, colorKey, colorFallback, width, height: 8);
+        var bar = BarElement(fraction, colorKey, colorFallback, height: 8);
         bar.Margin = new Thickness(0, 6, 0, 0);
         container.Children.Add(bar);
         return container;
     }
 
-    private Canvas BarCanvas(double fraction, string colorKey, string colorFallback, double width, double height)
+    /// <summary>
+    /// A progress bar that sizes itself to its current container width. It must
+    /// not bake in a width at render time: the status cards reflow between one
+    /// and two columns, and a bar built with the previous card width would spill
+    /// outside its card until the next refresh tick (the broken-layout flash).
+    /// </summary>
+    private FrameworkElement BarElement(double fraction, string colorKey, string colorFallback, double height)
     {
         var clamped = Math.Clamp(fraction, 0, 1);
-        var canvas = new Canvas { Height = height };
-        var track = new Rectangle
+        var grid = new Grid { Height = height };
+
+        grid.Children.Add(new Rectangle
         {
-            Width = width,
             Height = height,
             RadiusX = height / 2,
             RadiusY = height / 2,
             // Visible against the card surface (the hover brush matches it).
             Fill = ResBrush("MeterTrackBrush", "#444444")
-        };
-        canvas.Children.Add(track);
-        if (clamped > 0)
-        {
-            canvas.Children.Add(new Rectangle
-            {
-                Width = Math.Max(height, width * clamped),
-                Height = height,
-                RadiusX = height / 2,
-                RadiusY = height / 2,
-                Fill = ResBrush(colorKey, colorFallback)
-            });
-        }
-        return canvas;
-    }
+        });
 
-    private double SessionBarWidth()
-    {
-        var available = WebSessionsPanel.ActualWidth;
-        return available > 120 ? Math.Clamp(available - 28, 160, 560) : 440;
+        var fill = new Rectangle
+        {
+            Height = height,
+            RadiusX = height / 2,
+            RadiusY = height / 2,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Fill = ResBrush(colorKey, colorFallback),
+            Visibility = clamped > 0 ? Visibility.Visible : Visibility.Collapsed
+        };
+        grid.Children.Add(fill);
+
+        void Resize(double width)
+        {
+            if (clamped <= 0 || width <= 0)
+            {
+                fill.Width = 0;
+                return;
+            }
+
+            var minimum = Math.Min(height, width);
+            fill.Width = Math.Clamp(width * clamped, minimum, width);
+        }
+
+        grid.SizeChanged += (_, e) => Resize(e.NewSize.Width);
+        grid.Loaded += (_, _) => Resize(grid.ActualWidth);
+        return grid;
     }
 
     /// <summary>Line chart of working-set samples (MB in <see cref="_memorySamples"/>) with min/max/current labels.</summary>
@@ -1178,7 +1179,6 @@ public partial class StatusView : UserControl
         Grid.SetRow(title, 0);
         container.Children.Add(title);
 
-        var chartWidth = AppChartPanel.ActualWidth > 100 ? AppChartPanel.ActualWidth - 2 : 200;
         const double chartHeight = 52;
         var border = new Border
         {
@@ -1190,85 +1190,104 @@ public partial class StatusView : UserControl
         };
         Grid.SetRow(border, 1);
 
-        var canvas = new Canvas { Width = chartWidth, Height = chartHeight };
+        var canvas = new Canvas { Width = 200, Height = chartHeight, ClipToBounds = true };
         border.Child = canvas;
         container.Children.Add(border);
 
         var samples = _memorySamples.ToArray();
-        if (samples.Length < 2)
-        {
-            var collecting = new TextBlock
-            {
-                Text = "Collecting samples…",
-                FontSize = 11,
-                Foreground = ResBrush("MutedBrush", "#D2D2D2")
-            };
-            Canvas.SetLeft(collecting, 12);
-            Canvas.SetTop(collecting, chartHeight / 2 - 8);
-            canvas.Children.Add(collecting);
-            return container;
-        }
-
-        var min = samples.Min();
-        var max = samples.Max();
+        var min = samples.Length > 0 ? samples.Min() : 0;
+        var max = samples.Length > 0 ? samples.Max() : 0;
         var range = max - min;
         if (range <= 0) range = Math.Max(1, max * 0.05);
-
-        var points = new PointCollection();
-        for (var i = 0; i < samples.Length; i++)
-        {
-            var x = 8 + i * ((chartWidth - 16) / Math.Max(1, samples.Length - 1));
-            var normalized = (samples[i] - min) / range;
-            var y = chartHeight - 6 - normalized * (chartHeight - 12);
-            points.Add(new Point(x, y));
-        }
-
         var successBrush = ResBrush("SuccessBrush", "#3DD68C");
-        var line = new Polyline
-        {
-            Points = points,
-            Stroke = successBrush,
-            StrokeThickness = 2,
-            StrokeLineJoin = PenLineJoin.Round
-        };
-        var fillPoints = new PointCollection(points);
-        fillPoints.Add(new Point(points[^1].X, chartHeight - 2));
-        fillPoints.Add(new Point(points[0].X, chartHeight - 2));
         var successColor = successBrush is SolidColorBrush solidSuccess ? solidSuccess.Color : Color.FromRgb(0x3D, 0xD6, 0x8C);
         var areaBrush = new SolidColorBrush(Color.FromArgb(45, successColor.R, successColor.G, successColor.B));
         areaBrush.Freeze();
-        canvas.Children.Add(new Polygon { Points = fillPoints, Fill = areaBrush });
-        canvas.Children.Add(line);
 
-        var lastPoint = points[^1];
-        var dot = new Ellipse
+        void Render(double chartWidth)
         {
-            Width = 7,
-            Height = 7,
-            Fill = successBrush
-        };
-        Canvas.SetLeft(dot, lastPoint.X - 3.5);
-        Canvas.SetTop(dot, lastPoint.Y - 3.5);
-        canvas.Children.Add(dot);
+            if (chartWidth < 20) chartWidth = 200;
+            canvas.Children.Clear();
 
-        void AddChartLabel(string text, double left, double top, bool rightAlign)
-        {
-            var label = new TextBlock
+            if (samples.Length < 2)
             {
-                Text = text,
-                FontSize = 9.5,
-                Foreground = ResBrush("MutedBrush", "#D2D2D2"),
-                Width = rightAlign ? 96 : double.NaN,
-                TextAlignment = rightAlign ? TextAlignment.Right : TextAlignment.Left
+                var collecting = new TextBlock
+                {
+                    Text = "Collecting samples…",
+                    FontSize = 11,
+                    Foreground = ResBrush("MutedBrush", "#D2D2D2")
+                };
+                Canvas.SetLeft(collecting, 12);
+                Canvas.SetTop(collecting, chartHeight / 2 - 8);
+                canvas.Children.Add(collecting);
+                return;
+            }
+
+            var points = new PointCollection();
+            for (var i = 0; i < samples.Length; i++)
+            {
+                var x = 8 + i * ((chartWidth - 16) / Math.Max(1, samples.Length - 1));
+                var normalized = (samples[i] - min) / range;
+                var y = chartHeight - 6 - normalized * (chartHeight - 12);
+                points.Add(new Point(x, y));
+            }
+
+            var line = new Polyline
+            {
+                Points = points,
+                Stroke = successBrush,
+                StrokeThickness = 2,
+                StrokeLineJoin = PenLineJoin.Round
             };
-            Canvas.SetLeft(label, rightAlign ? chartWidth - 100 : left);
-            Canvas.SetTop(label, top);
-            canvas.Children.Add(label);
+            var fillPoints = new PointCollection(points);
+            fillPoints.Add(new Point(points[^1].X, chartHeight - 2));
+            fillPoints.Add(new Point(points[0].X, chartHeight - 2));
+            canvas.Children.Add(new Polygon { Points = fillPoints, Fill = areaBrush });
+            canvas.Children.Add(line);
+
+            var lastPoint = points[^1];
+            var dot = new Ellipse
+            {
+                Width = 7,
+                Height = 7,
+                Fill = successBrush
+            };
+            Canvas.SetLeft(dot, lastPoint.X - 3.5);
+            Canvas.SetTop(dot, lastPoint.Y - 3.5);
+            canvas.Children.Add(dot);
+
+            void AddChartLabel(string text, double left, double top, bool rightAlign)
+            {
+                var label = new TextBlock
+                {
+                    Text = text,
+                    FontSize = 9.5,
+                    Foreground = ResBrush("MutedBrush", "#D2D2D2"),
+                    Width = rightAlign ? 96 : double.NaN,
+                    TextAlignment = rightAlign ? TextAlignment.Right : TextAlignment.Left
+                };
+                Canvas.SetLeft(label, rightAlign ? chartWidth - 100 : left);
+                Canvas.SetTop(label, top);
+                canvas.Children.Add(label);
+            }
+
+            AddChartLabel(FormatSize((long)(max * 1024 * 1024)), 6, 1, rightAlign: false);
+            AddChartLabel(FormatSize((long)(min * 1024 * 1024)), 6, chartHeight - 14, rightAlign: false);
+            AddChartLabel(FormatSize((long)(samples[^1] * 1024 * 1024)), 0, chartHeight - 14, rightAlign: true);
         }
 
-        AddChartLabel(FormatSize((long)(max * 1024 * 1024)), 6, 1, rightAlign: false);
-        AddChartLabel(FormatSize((long)(min * 1024 * 1024)), 6, chartHeight - 14, rightAlign: false);
-        AddChartLabel(FormatSize((long)(samples[^1] * 1024 * 1024)), 0, chartHeight - 14, rightAlign: true);
+        double renderedWidth = -1;
+        void FitAndRender(double borderWidth)
+        {
+            var width = borderWidth > 20 ? borderWidth - 2 : 200;
+            if (Math.Abs(width - renderedWidth) <= 0.5) return;
+            renderedWidth = width;
+            canvas.Width = width;
+            Render(width);
+        }
+
+        border.SizeChanged += (_, e) => FitAndRender(e.NewSize.Width);
+        FitAndRender(200);
         return container;
     }
 

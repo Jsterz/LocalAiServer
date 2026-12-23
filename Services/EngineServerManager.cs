@@ -40,6 +40,7 @@ public sealed class EngineServerManager : IDisposable
     private readonly HttpClient _healthClient = new() { Timeout = TimeSpan.FromSeconds(3) };
     private Process? _process;
     private Process? _setupProcess;
+    private string? _startupContextError;
     private volatile bool _stopRequested;
     // Bumped only via Interlocked.Increment and read only via Volatile.Read
     // (or inside the Interlocked call itself): a non-atomic ++ could be lost
@@ -52,6 +53,7 @@ public sealed class EngineServerManager : IDisposable
     // Generation of the launch that owns _jobHandle (0 = no job assigned).
     private int _jobHandleGeneration;
     private string _displayName = "Server";
+    private EngineKind _engineKind = EngineKind.Basalt;
 
     /// <summary>
     /// Serializes every ownership change of the tracked process and the
@@ -116,9 +118,11 @@ public sealed class EngineServerManager : IDisposable
         _stopRequested = false;
         LastError = null;
         LoadPercent = null;
+        _startupContextError = null;
 
         var descriptor = EngineCatalog.Get(settings.EngineKindValue);
         _displayName = descriptor.DisplayName;
+        _engineKind = descriptor.Kind;
 
         if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath))
         {
@@ -209,8 +213,18 @@ public sealed class EngineServerManager : IDisposable
 
             if (State is ServerState.Starting or ServerState.Running)
             {
+                // Strata's launcher hands the model to its managed background
+                // server and exits 0 once it has started; readiness is checked
+                // on /health by the monitor instead of treating that hand-off
+                // as a crash.
+                if (descriptor.Kind == EngineKind.Strata && code is null or 0)
+                {
+                    return;
+                }
+
                 Log($"[app] {_displayName} exited{(code is null ? "" : $" with code {code}")}.");
-                LastError = $"{_displayName} exited{(code is null ? "" : $" with code {code}")}.";
+                LastError = _startupContextError ??
+                            $"{_displayName} exited{(code is null ? "" : $" with code {code}")}.";
                 SetState(ServerState.Failed);
             }
         };
@@ -604,6 +618,7 @@ public sealed class EngineServerManager : IDisposable
         _stopRequested = true;
         KillSetupProcess();
         _monitorCts?.Cancel();
+        await TryStopStrataAsync().ConfigureAwait(false);
 
         // Capture-and-clear the tracked process under the handoff lock so the
         // take is atomic with a concurrent launch's install: this can neither
@@ -677,16 +692,29 @@ public sealed class EngineServerManager : IDisposable
             {
                 if (process.HasExited)
                 {
-                    // The Exited handler usually fails first; this covers the case where
-                    // the process vanished without that event, so the state cannot sit at
-                    // Starting forever. A stale monitor must not fail a newer launch, so
-                    // prove this launch is still current first.
-                    if (State == ServerState.Starting && IsStillCurrentLaunch())
+                    if (descriptor.Kind == EngineKind.Strata)
                     {
-                        Fail($"{_displayName} exited before it became ready.");
+                        int exitCode = 0;
+                        try { exitCode = process.ExitCode; } catch { /* process disposed */ }
+                        if (exitCode != 0 && State == ServerState.Starting && IsStillCurrentLaunch())
+                        {
+                            Fail($"{_displayName} launch failed (exit code {exitCode}).");
+                            return;
+                        }
                     }
+                    else
+                    {
+                        // The Exited handler usually fails first; this covers the case where
+                        // the process vanished without that event, so the state cannot sit at
+                        // Starting forever. A stale monitor must not fail a newer launch, so
+                        // prove this launch is still current first.
+                        if (State == ServerState.Starting && IsStillCurrentLaunch())
+                        {
+                            Fail(_startupContextError ?? $"{_displayName} exited before it became ready.");
+                        }
 
-                    return;
+                        return;
+                    }
                 }
             }
             catch
@@ -821,7 +849,16 @@ public sealed class EngineServerManager : IDisposable
     private void Log(string line)
     {
         if (string.IsNullOrEmpty(line)) return;
-        LogReceived?.Invoke(this, AnsiRegex.Replace(line, string.Empty));
+        var normalized = AnsiRegex.Replace(line, string.Empty);
+        if (_startupContextError is null &&
+            EngineLaunchTuning.TryParseContextFitError(normalized, out var fitError))
+        {
+            _startupContextError =
+                $"{_displayName} needs {fitError.NeededMiB:N0} MiB of VRAM for max context " +
+                $"{fitError.RequestedContext:N0}, but only {fitError.AvailableMiB:N0} MiB is available. " +
+                "Lower Max context or close other GPU apps.";
+        }
+        LogReceived?.Invoke(this, normalized);
     }
 
     // ---------------------------------------------------------------------
@@ -979,6 +1016,59 @@ public sealed class EngineServerManager : IDisposable
         CloseHandle(taken);
     }
 
+    /// <summary>
+    /// Strata's launcher manages its server as a background instance, so stopping
+    /// it asks Strata's own CLI to stop the launch (a managed process is not our
+    /// direct child to kill).
+    /// </summary>
+    private async Task TryStopStrataAsync()
+    {
+        if (_engineKind != EngineKind.Strata) return;
+        var exe = ResolvedExePath;
+        if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe)) return;
+
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            if (exe.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                exe.EndsWith(".bat", StringComparison.OrdinalIgnoreCase))
+            {
+                startInfo.FileName = "cmd.exe";
+                startInfo.ArgumentList.Add("/d");
+                startInfo.ArgumentList.Add("/c");
+                startInfo.ArgumentList.Add(exe);
+            }
+            else
+            {
+                startInfo.FileName = exe;
+            }
+
+            startInfo.ArgumentList.Add("launch");
+            startInfo.ArgumentList.Add("--stop");
+            using var process = Process.Start(startInfo);
+            if (process is null) return;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("[app] Could not stop Strata: " + ex.Message);
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -995,6 +1085,7 @@ public sealed class EngineServerManager : IDisposable
         _monitorCts?.Cancel();
         _monitorCts?.Dispose();
         _monitorCts = null;
+        TryStopStrataAsync().GetAwaiter().GetResult();
 
 
         // Same atomic ownership take as StopAsync; the kill and the wait stay

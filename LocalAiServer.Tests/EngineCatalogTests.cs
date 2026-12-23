@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using LocalAiServer.Models;
@@ -17,9 +18,9 @@ public sealed class EngineCatalogTests
 {
     [Theory]
     [InlineData("int8", "int8")]
-    [InlineData("nvfp4", "nvfp4")]
+    [InlineData("nvfp4", "int8")]
     [InlineData("bogus", "int8")]
-    public void BasaltStartInfo_PassesSelectedContextAndKvFormat(string configuredKv, string expectedKv)
+    public void BasaltStartInfo_PassesSelectedContextAndFixedInt8KvFormat(string configuredKv, string expectedKv)
     {
         var settings = new AppSettings
         {
@@ -191,6 +192,38 @@ public sealed class EngineCatalogTests
     }
 
     [Fact]
+    public void Detect_StrataInstalled_IsListedInStableOrder()
+    {
+        using var temp = new TestDirectory();
+        var strata = Path.Combine(temp.Path, "Strata", "terminal", "0.1.92", "bin", "strata.cmd");
+        Directory.CreateDirectory(Path.GetDirectoryName(strata)!);
+        File.WriteAllText(strata, "@echo off\r\n");
+
+        var settings = new AppSettings { EnginesFolder = temp.Path, ModelsFolder = temp.Path };
+        var detected = EngineCatalog.Detect(settings);
+
+        Assert.Contains(EngineKind.Strata, detected);
+        Assert.Equal(strata, settings.StrataExePath);
+
+        var choices = EngineCatalog.SelectableEngines(
+            new[] { EngineKind.Strata, EngineKind.Basalt, EngineKind.LlamaCpp, EngineKind.Strata });
+        Assert.Equal(new[] { EngineKind.Basalt, EngineKind.LlamaCpp, EngineKind.Strata }, choices);
+
+        var descriptor = EngineCatalog.Get(EngineKind.Strata);
+        Assert.Equal("Strata", descriptor.DisplayName);
+        Assert.Equal(strata, descriptor.FindExecutable(settings));
+
+        var startInfo = descriptor.BuildStartInfo(
+            strata, new AppSettings { ContextSize = 32768, Port = 8080 }, @"C:\Models\model.gguf");
+        Assert.Equal("cmd.exe", startInfo.FileName);
+        Assert.Contains("launch", startInfo.ArgumentList);
+        Assert.Contains("--model-path", startInfo.ArgumentList);
+        Assert.Contains(@"C:\Models\model.gguf", startInfo.ArgumentList);
+        Assert.Contains("32768", startInfo.ArgumentList);
+        Assert.Contains("8080", startInfo.ArgumentList);
+    }
+
+    [Fact]
     public void ResolveSelection_KeepsInstalledChoiceOrFallsBackToFirstInstalled()
     {
         var choices = new[] { EngineKind.Basalt, EngineKind.LlamaCpp };
@@ -198,5 +231,104 @@ public sealed class EngineCatalogTests
         Assert.Equal(EngineKind.LlamaCpp,
             EngineCatalog.ResolveSelection(EngineKind.LlamaCpp, choices));
         Assert.Null(EngineCatalog.ResolveSelection(EngineKind.Basalt, Array.Empty<EngineKind>()));
+    }
+
+    [Fact]
+    public void RecommendContextTokens_DenseBasaltModel_LowersContextToFitVRam_ButMoEKeepsPcRecommendation()
+    {
+        var hardware = new PcHardwareProfile(32, 16, HasGpu: true, HasDiscreteGpu: true, IsNvidia: true,
+            GpuName: "NVIDIA GeForce RTX 5070 Ti");
+        var museStq = ModelCatalog.GetModels(EngineKind.Basalt)
+            .Single(m => m.Name == "Muse Glimmer 1.5 30B (STQ 2.50bpw)");
+        var qwen4 = ModelCatalog.GetModels(EngineKind.Basalt)
+            .Single(m => m.Name == "Qwen4 35B-A3B (NVFP4)");
+
+        // Muse STQ 2.50 actually places 9.0 GiB of weights in VRAM (file size includes
+        // vision/drafter host data), so a 16 GB card keeps the 32K context budget.
+        var (context, tokens) = EngineLaunchTuning.RecommendContextTokens(hardware, museStq);
+        Assert.Equal(32768, context);
+        Assert.Equal(16384, tokens);
+
+        // Qwen4 is MoE and can spill experts to RAM, so the normal 32768 recommendation stays.
+        var (qwenContext, qwenTokens) = EngineLaunchTuning.RecommendContextTokens(hardware, qwen4);
+        Assert.Equal(32768, qwenContext);
+        Assert.Equal(16384, qwenTokens);
+
+        // A 24 GB card has room for the dense model at the normal 32768 context.
+        Assert.Equal(32768, EngineLaunchTuning.RecommendContextTokens(hardware with { VramGb = 24 }, museStq).Context);
+    }
+
+    [Fact]
+    public void ComputeAutoBudget_UsesCurrentAvailabilityAndSelectedModel()
+    {
+        var hardware = new PcHardwareProfile(32, 16, HasGpu: true, HasDiscreteGpu: true, IsNvidia: true,
+            GpuName: "NVIDIA GeForce RTX 5070 Ti");
+        var museStq = ModelCatalog.GetModels(EngineKind.Basalt)
+            .Single(m => m.Name == "Muse Glimmer 1.5 30B (STQ 2.50bpw)");
+        var qwen4 = ModelCatalog.GetModels(EngineKind.Basalt)
+            .Single(m => m.Name == "Qwen4 35B-A3B (NVFP4)");
+
+        // Matches the 22:02 system log: 16 GB card with ~13.9 GB free and 13.4 GB free
+        // RAM. Muse STQ 2.50 uses 9.0 GiB VRAM weights; the drafter is disabled and the
+        // automatic context is the full 32K (so the whole agent toolset fits).
+        var tight = EngineLaunchTuning.ComputeAutoBudget(
+            hardware, new PcMemoryAvailability(13.4, 13.9, 32, 16), museStq);
+        Assert.True(tight.DisableBasaltDrafter);
+        Assert.Equal(32768, tight.ContextSize);
+        Assert.Equal(16384, tight.MaxTokens);
+
+        // Almost no free VRAM left: the dense model falls back to the smallest context.
+        var cramped = EngineLaunchTuning.ComputeAutoBudget(
+            hardware, new PcMemoryAvailability(12, 11.0, 32, 16), museStq);
+        Assert.Equal(8192, cramped.ContextSize);
+        Assert.Equal(4096, cramped.MaxTokens);
+
+        // 24 GB card keeps the drafter and the normal 32K context for the same dense model.
+        var roomy = EngineLaunchTuning.ComputeAutoBudget(
+            hardware with { VramGb = 24 }, new PcMemoryAvailability(16, 22, 32, 24), museStq);
+        Assert.False(roomy.DisableBasaltDrafter);
+        Assert.Equal(32768, roomy.ContextSize);
+
+        // Qwen4 is MoE (can offload to RAM), so it stays on the normal budget.
+        var moe = EngineLaunchTuning.ComputeAutoBudget(
+            hardware, new PcMemoryAvailability(12, 15.5, 32, 16), qwen4);
+        Assert.False(moe.DisableBasaltDrafter);
+        Assert.Equal(32768, moe.ContextSize);
+
+        // Low-memory machine using current free RAM/VRAM rather than installed totals.
+        var low = EngineLaunchTuning.ComputeAutoBudget(
+            new PcHardwareProfile(16, 4, true, true, true, "GTX 1650"),
+            new PcMemoryAvailability(2, 2, 16, 4), model: null);
+        Assert.Equal(8192, low.ContextSize);
+        Assert.Equal(4096, low.MaxTokens);
+    }
+
+    [Fact]
+    public void BasaltStartInfo_AddsSpecZero_ForTightDensePack()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "LocalAiServer.csproj")))
+            directory = directory.Parent;
+        Assert.NotNull(directory);
+        var source = File.ReadAllText(Path.Combine(directory!.FullName, "Services", "EngineCatalog.cs"));
+        Assert.Contains("ShouldDisableBasaltDrafter(", source);
+        Assert.Contains("args.Add(\"--spec\");", source);
+        Assert.Contains("args.Add(\"0\");", source);
+    }
+
+    [Fact]
+    public void ContextFitError_ParsesBasaltPlannerLine_AndSuggestsLowerSelectableContext()
+    {
+        const string line = "12-23 21:31:13 basalt: error: --max-context 32768 needs 2404 MiB, 2130 MiB available; lower --max-context";
+        Assert.True(EngineLaunchTuning.TryParseContextFitError(line, out var error));
+        Assert.Equal(32768, error.RequestedContext);
+        Assert.Equal(2404, error.NeededMiB);
+        Assert.Equal(2130, error.AvailableMiB);
+        Assert.Equal(16384, EngineLaunchTuning.SuggestLowerContext(error));
+
+        // When 16K still does not fit, step down to 8K; with no VRAM available no option fits.
+        Assert.Equal(8192, EngineLaunchTuning.SuggestLowerContext(new EngineLaunchTuning.ContextFitError(16384, 1202, 800)));
+        Assert.Equal(0, EngineLaunchTuning.SuggestLowerContext(new EngineLaunchTuning.ContextFitError(32768, 2404, 0)));
+        Assert.False(EngineLaunchTuning.TryParseContextFitError("basalt: server is ready", out _));
     }
 }

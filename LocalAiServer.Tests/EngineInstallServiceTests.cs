@@ -304,6 +304,56 @@ public sealed class EngineInstallServiceTests
     }
 
     [Fact]
+    public void ReplaceTargetWithPayload_ReplacesExistingEngineOnlyWhenAllowed()
+    {
+        using var temp = new TestDirectory();
+        var target = Path.Combine(temp.Path, "Basalt");
+        Directory.CreateDirectory(Path.Combine(target, "bin"));
+        File.WriteAllText(Path.Combine(target, "bin", "basalt.exe"), "old");
+
+        var payload = Path.Combine(temp.Path, "payload");
+        Directory.CreateDirectory(payload);
+        File.WriteAllText(Path.Combine(payload, "basalt.exe"), "new");
+
+        EngineInstallService.ReplaceTargetWithPayload(payload, target, replaceExisting: true);
+
+        Assert.False(Directory.Exists(payload));
+        Assert.Equal("new", File.ReadAllText(Path.Combine(target, "basalt.exe")));
+        Assert.Empty(Directory.EnumerateDirectories(temp.Path, ".install-backup-*"));
+    }
+
+    [Fact]
+    public void ReplaceTargetWithPayload_FailedMove_RestoresPreviousEngine()
+    {
+        using var temp = new TestDirectory();
+        var target = Path.Combine(temp.Path, "Basalt");
+        Directory.CreateDirectory(target);
+        File.WriteAllText(Path.Combine(target, "basalt.exe"), "old");
+        var missingPayload = Path.Combine(temp.Path, "missing-payload");
+
+        Assert.ThrowsAny<IOException>(() =>
+            EngineInstallService.ReplaceTargetWithPayload(missingPayload, target, replaceExisting: true));
+
+        Assert.Equal("old", File.ReadAllText(Path.Combine(target, "basalt.exe")));
+        Assert.Empty(Directory.EnumerateDirectories(temp.Path, ".install-backup-*"));
+    }
+
+    [Fact]
+    public void ReplaceTargetWithPayload_FreshInstall_RefusesNonEmptyTarget()
+    {
+        using var temp = new TestDirectory();
+        var target = Path.Combine(temp.Path, "Basalt");
+        Directory.CreateDirectory(target);
+        File.WriteAllText(Path.Combine(target, "keep.txt"), "keep");
+        var payload = Path.Combine(temp.Path, "payload");
+        Directory.CreateDirectory(payload);
+
+        Assert.Throws<IOException>(() =>
+            EngineInstallService.ReplaceTargetWithPayload(payload, target, replaceExisting: false));
+        Assert.True(File.Exists(Path.Combine(target, "keep.txt")));
+    }
+
+    [Fact]
     public void Uninstall_RemovesOnlyTheManagedEngineFolder()
     {
         using var temp = new TestDirectory();
