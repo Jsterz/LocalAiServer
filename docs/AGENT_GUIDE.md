@@ -87,9 +87,13 @@ Clipboard contents are never logged (only length/empty status).
 - **No address bar / no guessed search URLs**: `key_press` `ctrl+l` is refused
   during a browser task for searches; `type_text target="address_bar"` is
   refused while a task tab is open; typing requires `target="page_field"` with a
-  readable focused page field for site search. `open_url` refuses invented
-  search/filter URLs (`GuessedSearchUrlConflict`, e.g. `/search?keyword=...` or
-  `/filter?keyword=...`). Use the site's visible search box or a known URL.
+  readable focused page field for site search. Both `open_url` and `web_fetch`
+  refuse guessed search/filter URLs (`GuessedSearchUrlConflict`, e.g. query keys
+  `?s=`, `?q=`, or paths like `/search`, `/filter`, `/results`). `web_fetch` on
+  a task-visited host is allowed only for per-task observed URLs
+  (`ObservedTaskUrlConflict`: user text, bookmarks/history, `web_search`
+  results, or URLs observed in this task's real page attempts). Use the site's
+  visible search box, a visible result link, or a known/observed URL.
 - `key_press ctrl+t` creates the task tab only when needed; `ctrl+w` closes only
   the exact task tab by identity; closing browser tabs/windows via
   `run_command` PowerShell/UIA is refused.
@@ -122,6 +126,8 @@ change only task-plan state. Policy values: `none`, `first-action`, `always`.
 | --- | --- | --- | --- | --- |
 | `set_plan` | none | mutating (plan state) | `steps` (array; `goal` optional) | Empty/invalid steps rejected; asks nothing. |
 | `update_plan` | none | mutating (plan state) | `step` (1-based), `status` (`in_progress`/`done`/`failed`/`blocked`), `note` | Invalid step/status rejected; status equal to the last reported status for a step is a duplicate plan status and does not count as progress; `done` is refused while the previous navigation action is unverified. |
+| `set_candidates` | none | mutating (plan state) | `goal` (optional), `candidates` (array of candidate labels/sites/URLs) | Empty list or no non-empty candidate label rejected; blanks/duplicate labels skipped; first candidate becomes active; asks nothing and needs no confirmation; always advertised and free like `set_plan`/`update_plan`. |
+| `candidate_result` | none | mutating (plan state) | `status` (`success`/`failed`/`blocked`/`skipped`), `note` (optional) | No candidate list or unknown status rejected; `failed`/`blocked`/`skipped` marks the active candidate finished and automatically returns the next pending candidate (or an explicit exhausted message when none remain); `success` marks the candidate loop complete; candidate states are pending/active/succeeded/failed/blocked/skipped; always advertised and free like `set_plan`/`update_plan`. |
 
 ### 2.2 Files and folders
 
@@ -161,7 +167,7 @@ change only task-plan state. Policy values: `none`, `first-action`, `always`.
 | `type_text` | first-action | mutating | `text`, `submit`, `target` (`page_field`/`address_bar`/`any`), `region` | `page_field` needs readable focused page field before typing and before Enter; `address_bar` refused with task tab; repeat site search refused; loading gate; exact readback mismatch after one correction; partial SendInput reported; shortcut notation sent as key press. |
 | `key_press` | first-action | mutating | `keys`, `region` | `ctrl+l` refused for search with task tab; bookmark/address-bar shortcuts refused; `ctrl+w` closes only the task tab (confirms close); loading gate blocks Enter/F5/back/forward; invalid key. |
 | `open_application` | first-action | mutating | `name`, `arguments` | Confirmation denied; application not found. |
-| `open_url` | first-action | mutating | `url`, `new_window`, `browser` | Confirmation denied; non-HTTP(S) or guessed search URL refused; tab identity mismatch; never network chat. |
+| `open_url` | first-action | mutating | `url`, `new_window`, `browser` | Confirmation denied; non-HTTP(S) or guessed search/filter URL refused (`GuessedSearchUrlConflict`); tab identity mismatch; exhausted candidate loop blocks navigation; never network chat. |
 | `browser_back` | first-action | mutating | `region` | No task tab or selected tab changed refused; loading gate; confirmation denied. |
 | `browser_forward` | first-action | mutating | `region` | Same as `browser_back`. |
 | `wait` | none | read-only | `seconds`, `monitor` | Capped at 60s and the remaining inactivity budget; extends while the page still reports loading; bounded by deadline. |
@@ -181,7 +187,7 @@ Browser navigation itself uses the PC tools above (`open_url`, `click_at`,
 | Tool | Policy | Mode | Key args | Failure/refusal cases |
 | --- | --- | --- | --- | --- |
 | `web_search` | none | read-only | `query` | Use after `search_resources` for manual/product questions; search failure/empty results returned as text. |
-| `web_fetch` | none | read-only | `url` | Public HTTP(S) URLs only; fetch failure/oversized content returned as error. |
+| `web_fetch` | none | read-only | `url` | Public HTTP(S) URLs only; guessed search/filter URLs refused (`GuessedSearchUrlConflict`) and on a task-visited host only per-task observed URLs are allowed (`ObservedTaskUrlConflict`); exhausted candidate loop blocks `web_fetch`; fetch failure/oversized content returned as error. |
 | `search_resources` | none | read-only | `query` | Indexes the configured Resources folder recursively; empty/no-match message. |
 | `read_resource` | none | read-only | `path`, `offset` | Path must be a resource from `search_resources`; missing/offset out of range; chunked with next offset. |
 | `list_bookmarks` | none | read-only | `query`, `limit` | Firefox/Chromium bookmark backups; no matches message; safe in network chat. |
@@ -299,7 +305,10 @@ Every loop/verification guard in `StreamRoundsAsync`, `ChatController` and
 | Unverified navigation (step done) | `update_plan` `done` while the previous navigation action is unverified | Blocked; `failed`/`blocked`/`in_progress` stay allowed | Take a screenshot/wait for the settled page, then update plan truthfully |
 | Unverified navigation (bounded retries) | 2+ consecutive navigation attempts whose results were not verified | Further navigation-capable calls refused until observation | Fresh screenshot/wait, different approach, or mark failed/blocked/ask user |
 | Repeated site search | Submitting the same query again or excessive site searches on one host (`MaxTaskSearchesPerSite = 2`) | Refused with improved site-search refusal text | Use the existing results/visible page or a different approach |
-| Guessed search URL | `open_url` to invented search/filter URLs such as `/search?keyword=...` or `/filter?keyword=...` (`GuessedSearchUrlConflict`) | Refused before opening | Use the site's visible search box with `type_text target="page_field"` or a known URL |
+| Guessed search URL | `open_url` or `web_fetch` to invented search/filter URLs such as `/search?keyword=...`, `/filter?keyword=...`, `/results`, `?s=...` or `?q=...` (`GuessedSearchUrlConflict`) | Refused before opening/fetching | Use the site's visible search box with `type_text target="page_field"` or a known/observed URL |
+| Observed URL provenance | `web_fetch` URL on a host this task already visited that was not observed in this task (user text, bookmarks/history, `web_search`, or real page attempts) | Refused (`ObservedTaskUrlConflict`); unvisited hosts and network chat are unaffected | Use a visible result link, the site's search box, or a URL supplied by the user or returned by `web_search`/bookmark/history tools |
+| Candidate same-host attempt budget | Active candidate from `set_candidates` already made `MaxCandidateHostAttempts = 3` web/site retrieval or same-host navigation attempts on one host since the active candidate changed | Refused with recovery message saying how many web/site attempts were made on that host for the current candidate: verify whether it succeeded, then call `candidate_result(status='success', note=...)` if it worked or `candidate_result(status='failed', note=...)` to advance | Verify from the result/screenshot/wait, then mark success or advance with `candidate_result`; do not keep retrying the host |
+| Exhausted candidate loop | Every candidate is failed/blocked/skipped (`IsTaskCandidateLoopExhausted`) | Further navigation-capable calls and `web_fetch` refused ("all candidates exhausted — do not retry, report what was tried") until `set_candidates` starts a new list | Report what was tried; call `set_candidates` only if the user asks to try a new list |
 | Address bar | `key_press ctrl+l` during a browser task for search; `type_text target="address_bar"` while a task tab exists; bookmark/sidebar shortcuts | Refused | Use visible site search (`page_field`) and `open_url` for known URLs |
 | Browser chrome | UIA point/ancestor classification says the click/move point is the tab strip, bookmarks bar, address bar or unknown top chrome | Refused (conservative on unknown top-chrome targets) | Interact with page content only; use `open_url`/`key_press` for browser UI |
 | Task tab | Foreground/target browser is not the task's tab, or selected tab/window changed | Refused with recovery text; tab identity revalidated before dispatch | `activate_window` the task window, fresh screenshot, re-aim |
@@ -352,6 +361,21 @@ migrated; malformed files skipped). Skills use a **generic template** model:
   `MaxFileBytes = 256 KB`; list caps: steps 30, tags 20, gotchas 20, examples
   10, slots 8, action steps 20. `RunGc` expires low-quality/stale records,
   dedupes by intent/template, merges duplicates and enforces caps.
+- Generic candidate playbook: `BuildToolHint` includes the baseline candidate
+  playbook (call `set_candidates` before trying items from a list; work only on
+  the active candidate; verify each attempt then call `candidate_result`; move
+  to the returned next candidate on failed/blocked/skipped; never retry a failed
+  candidate; stop on success or exhaustion). The site-agnostic
+  `generic.candidate_backtrack` record (canonical `set_candidates`/active
+  attempt/`candidate_result` steps, no site/anime/bookmark entities) is promoted
+  only on a verified success whose action trace has `set_candidates`, at least
+  one failed/blocked/skipped `candidate_result` transition, and a later
+  `candidate_result` success; failures/timeouts never promote it, and repeats
+  merge under the same template key. Retrieval injects it when
+  `HasCandidateLoopCues` matches list/fallback cues (for example "from my
+  list"/"from my bookmarks", "options", "alternative", "try each", "one by
+  one", "if not", "candidates", "fallback") alongside at most one
+  site-specific skill.
 - Retrieval/injection: template-aware matching (verb + object class + optional
   site/context) with slot extraction from the current request; generic request
   words that are part of a template (`play`, `playlist`) may match a template,

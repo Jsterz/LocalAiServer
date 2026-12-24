@@ -383,14 +383,17 @@ public sealed class AppSettings
     /// <summary>Path to a ComfyUI API-format workflow JSON export used by the ComfyUI image provider; empty disables ComfyUI generation.</summary>
     public string ComfyUiWorkflowJsonPath { get; set; } = "";
 
-    /// <summary>Image generation provider: "" (off), "comfyui", "openai" (OpenAI-compatible /images/generations) or "gemini" (Google Generative Language API).</summary>
+    /// <summary>Image generation provider: "" (off), "comfyui", or "openai" (OpenAI-compatible /images/generations).</summary>
     public string ImageGenProvider { get; set; } = "";
 
-    /// <summary>Base URL for remote image providers; empty uses the provider default (openai: https://api.openai.com/v1, gemini: https://generativelanguage.googleapis.com/v1beta).</summary>
+    /// <summary>Base URL for remote image providers; empty uses the provider default (https://api.openai.com/v1).</summary>
     public string ImageGenBaseUrl { get; set; } = "";
 
-    /// <summary>Model id for remote image providers; empty uses the provider default (openai: gpt-image-1, gemini: gemini-2.5-flash-image).</summary>
+    /// <summary>Model id for remote image providers; empty uses the provider default (gpt-image-1).</summary>
     public string ImageGenModel { get; set; } = "";
+
+    /// <summary>Last fetched model list for the OpenAI-compatible image API, remembered so the picker works offline.</summary>
+    public List<string> ImageGenModelCache { get; set; } = new();
 
     /// <summary>Remote image provider API key, DPAPI-encrypted (base64) for the current Windows user; never stored in plain text.</summary>
     public string ImageGenApiKeyProtected { get; set; } = "";

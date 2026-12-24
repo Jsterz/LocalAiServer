@@ -21,25 +21,39 @@ public static class WebResourceTools
         [
             Create(
                 "web_search",
-                "Search the web for current information. For questions about products, devices or manuals, only use this AFTER search_resources finds no relevant answer in the user's Resources folder. Use it whenever the question needs up-to-date facts, news, prices, releases, or anything that may have changed since your training data. If search results do not give a clear answer, say you don't know.",
+                "Search the web for current facts. Use it for up-to-date news, prices or releases only AFTER search_resources finds no relevant answer; say you don't know if results are unclear. Never use site: queries instead of a site's visible search box (type_text target=\"page_field\"), and never invent or guess search/filter URLs or page slugs.",
                 """{"type":"object","properties":{"query":{"type":"string","description":"Search query"}},"required":["query"]}""",
                 RiskLevel.ReadOnly, networkAvailable: true,
                 async (args, context, ct) =>
                 {
                     var query = Str(args, "query");
                     context.Log?.Invoke($"[app] web_search: \"{query}\"");
-                    return Text(await WebTools.SearchAsync(query, ct));
+                    var results = await WebTools.SearchAsync(query, ct);
+                    PcTools.NoteTaskObservedText(results);
+                    return Text(results);
                 }),
 
             Create(
                 "web_fetch",
-                "Fetch and read the text content of a web page URL (typically one returned by web_search).",
+                "Fetch text from a URL returned by web_search, list_bookmarks/list_history, supplied by the user, or already visited in this task. Never guess search/filter URLs or page slugs: use the site's visible search box (type_text target=\"page_field\") or click a visible result link.",
                 """{"type":"object","properties":{"url":{"type":"string","description":"The URL to fetch"}},"required":["url"]}""",
                 RiskLevel.ReadOnly, networkAvailable: true,
                 async (args, context, ct) =>
                 {
                     var url = Str(args, "url");
                     context.Log?.Invoke($"[app] web_fetch: {url}");
+                    var guessed = PcTools.GuessedSearchUrlConflict(url);
+                    if (guessed is not null)
+                    {
+                        context.Log?.Invoke($"[app] web_fetch refused: guessed search/filter URL {url}");
+                        return new ToolResult(false, "", guessed, "refused");
+                    }
+                    var unobserved = PcTools.ObservedTaskUrlConflict(url);
+                    if (unobserved is not null)
+                    {
+                        context.Log?.Invoke($"[app] web_fetch refused: unobserved URL {url}");
+                        return new ToolResult(false, "", unobserved, "refused");
+                    }
                     return Text(await WebTools.FetchAsync(url, ct));
                 }),
 

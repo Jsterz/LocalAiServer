@@ -119,7 +119,7 @@ public sealed class ChatController : INotifyPropertyChanged
         Dictionary<int, string> Notes);
 
     /// <summary>Whether a failed/paused task placed a one-shot continuation summary or plan.</summary>
-    internal bool HasContinuationState => _continuationSummary is not null || _carriedPlan is not null;
+    internal bool HasContinuationState => _continuationSummary is not null || _carriedPlan is not null || HasActiveCandidateLoop();
 
     /// <summary>Current one-shot continuation summary (diagnostics/tests).</summary>
     internal string? ContinuationSummary => _continuationSummary;
@@ -150,8 +150,12 @@ public sealed class ChatController : INotifyPropertyChanged
             return false;
         }
 
-        return _continuationSummary is not null || _carriedPlan is not null;
+        return _continuationSummary is not null || _carriedPlan is not null || HasActiveCandidateLoop();
     }
+
+    /// <summary>True while the task's candidate loop still has an active candidate to work on.</summary>
+    private static bool HasActiveCandidateLoop() =>
+        PcTools.HasTaskCandidates && PcTools.GetActiveTaskCandidate() is not null;
 
     private void ResetTaskTrainingEvidence()
     {
@@ -434,6 +438,7 @@ public sealed class ChatController : INotifyPropertyChanged
         // leak into this reply.
         var resumePreviousTask = PrepareContinuationForSend(text);
         PcTools.BeginAgentTask(continuing: resumePreviousTask);
+        PcTools.NoteTaskObservedText(text);
 
         // Epoch at send time: if Clear() runs while this reply is ending, the epoch moves
         // and the finally must not add a remembered task outcome back after Clear wiped it.
@@ -666,7 +671,7 @@ public sealed class ChatController : INotifyPropertyChanged
                 failureReason = "stuck in a loop: repeated failed or refused actions without progress";
             }
             var hardFailed = _replyUsedTools && (stalled || TaskFailedHard(assistant));
-            var incompleteTask = _replyUsedTools && !hardFailed && HasUnfinishedTouchedPlan();
+            var incompleteTask = _replyUsedTools && !hardFailed && (HasUnfinishedTouchedPlan() || HasActiveCandidateLoop());
 
             // Capture the retry state while the plan/deadline/status still exist: a
             // hard-failed or paused task carries a one-shot summary plus its plan into the
@@ -1136,6 +1141,7 @@ public sealed class ChatController : INotifyPropertyChanged
         PcTools.ForgetTaskTab();
         PcTools.ForgetLastOpenedTaskTab();
         PcTools.ResetTaskPageHistory();
+        PcTools.ResetTaskCandidateLoop();
         // Clear stops the reply; still put back any browser layout the stopped task changed.
         _ = PcTools.RestoreTaskLayoutAsync();
 
@@ -1483,6 +1489,19 @@ public sealed class ChatController : INotifyPropertyChanged
         {
             sb.AppendLine("Plan:");
             foreach (var line in planLines) sb.AppendLine(line);
+        }
+
+        var candidateLedger = PcTools.DescribeTaskCandidateLedger();
+        if (candidateLedger.Length > 0)
+        {
+            sb.AppendLine(candidateLedger);
+            var activeCandidate = PcTools.GetActiveTaskCandidate();
+            if (activeCandidate is not null)
+            {
+                var candidateTotal = PcTools.SnapshotTaskCandidates().Length;
+                sb.AppendLine($"Resume candidate #{PcTools.ActiveTaskCandidateIndex + 1}/{candidateTotal}: {activeCandidate.Label} " +
+                              "(same candidate index; do not restart finished candidates; call candidate_result to advance).");
+            }
         }
 
         sb.AppendLine("Last action: " + (string.IsNullOrWhiteSpace(assistant.Status) ? "unknown" : assistant.Status));
@@ -2414,7 +2433,9 @@ public sealed class ChatController : INotifyPropertyChanged
                     var query = GetStringArg(call.Arguments, "query");
                     var limit = GetNumberArg(call.Arguments, "limit", 100);
                     _log($"[app] list_bookmarks: \"{query}\" limit={limit:0}");
-                    return PcTools.ListBookmarks(query, (int)Math.Clamp(limit <= 0 ? 100 : limit, 1, 300));
+                    var bookmarks = PcTools.ListBookmarks(query, (int)Math.Clamp(limit <= 0 ? 100 : limit, 1, 300));
+                    PcTools.NoteTaskObservedText(bookmarks);
+                    return bookmarks;
                 }
                 case "list_history":
                 {
@@ -2422,7 +2443,9 @@ public sealed class ChatController : INotifyPropertyChanged
                     var limit = GetNumberArg(call.Arguments, "limit", 30);
                     var mediaOnly = GetBoolArg(call.Arguments, "media_only");
                     _log($"[app] list_history: \"{query}\" media_only={mediaOnly} limit={limit:0}");
-                    return PcTools.ListHistory(query, (int)Math.Clamp(limit <= 0 ? 30 : limit, 1, 300), mediaOnly);
+                    var history = PcTools.ListHistory(query, (int)Math.Clamp(limit <= 0 ? 30 : limit, 1, 300), mediaOnly);
+                    PcTools.NoteTaskObservedText(history);
+                    return history;
                 }
                 case "open_application":
                 {
@@ -2465,6 +2488,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
 
                     _log($"[app] open_url: {url} browser={browser} new_window={newWindow}");
+                    PcTools.NoteTaskObservedUrl(url);
                     var openHost = TrainingIntegration.ExtractHost(url);
                     if (openHost.Length > 0) _taskHost = openHost;
                     SetActionStatus("… open_url: loading " + url);
@@ -3255,6 +3279,90 @@ public sealed class ChatController : INotifyPropertyChanged
                         ? $"Step {stepNumber} marked blocked. Explain the blocker to the user and ask how to proceed; do not guess past it."
                         : $"Step {stepNumber} marked {status}. Continue with the next step.";
                 }
+                case "set_candidates":
+                {
+                    var goal = GetStringArg(call.Arguments, "goal").Trim();
+                    var labels = GetStringArrayArg(call.Arguments, "candidates");
+                    if (labels.Count == 0)
+                    {
+                        return "Error: set_candidates needs at least one candidate (argument 'candidates': an array of candidate labels/sites).";
+                    }
+                    PcTools.SetTaskCandidates(labels);
+                    var entries = PcTools.SnapshotTaskCandidates();
+                    var active = PcTools.GetActiveTaskCandidate();
+                    if (entries.Length == 0 || active is null)
+                    {
+                        return "Error: set_candidates needs at least one non-empty candidate label.";
+                    }
+                    _log($"[app] set_candidates: {entries.Length} candidate(s)" + (goal.Length > 0 ? $", {goal}" : ""));
+                    RenderPlanActivity();
+                    var ledger = PcTools.DescribeTaskCandidateLedger();
+                    return $"{ledger}\nActive candidate #1/{entries.Length}: {active.Label}" +
+                           (string.IsNullOrEmpty(active.Hint) ? "" : $" ({active.Hint})") +
+                           (string.IsNullOrEmpty(active.Target) ? "" : $" [target: {active.Target}]") +
+                           "\nWork on this candidate only: try it, verify from the result whether it succeeded, then call " +
+                           "candidate_result(status='success', note=...) if it worked, or candidate_result(status='failed', note=...) " +
+                           "to advance to the next candidate. Do not retry a candidate that failed.";
+                }
+                case "candidate_result":
+                {
+                    var status = GetStringArg(call.Arguments, "status").Trim().ToLowerInvariant();
+                    var note = GetStringArg(call.Arguments, "note").Trim();
+                    if (!PcTools.HasTaskCandidates)
+                    {
+                        return "Error: no candidate list exists yet. Call set_candidates first.";
+                    }
+                    PcTools.TaskCandidateStatus? parsedStatus = status switch
+                    {
+                        "success" or "succeeded" or "done" => PcTools.TaskCandidateStatus.Succeeded,
+                        "failed" or "fail" => PcTools.TaskCandidateStatus.Failed,
+                        "blocked" => PcTools.TaskCandidateStatus.Blocked,
+                        "skipped" or "skip" => PcTools.TaskCandidateStatus.Skipped,
+                        _ => null
+                    };
+                    if (parsedStatus is null)
+                    {
+                        return $"Error: unknown candidate status '{status}' (use success, failed, blocked or skipped).";
+                    }
+                    var entries = PcTools.SnapshotTaskCandidates();
+                    var total = entries.Length;
+                    var finishedIndex = PcTools.ActiveTaskCandidateIndex;
+                    var active = PcTools.GetActiveTaskCandidate();
+                    if (active is null)
+                    {
+                        return PcTools.IsTaskCandidateLoopComplete
+                            ? "Error: the candidate loop is already complete (a candidate succeeded). Report the verified result; call set_candidates only if the user asks to try a new list."
+                            : "Error: all candidates exhausted — do not retry, report what was tried. " + PcTools.DescribeTaskCandidateLedger();
+                    }
+                    var finishedLabel = active.Label;
+                    if (parsedStatus == PcTools.TaskCandidateStatus.Succeeded)
+                    {
+                        PcTools.MarkActiveTaskCandidateSucceeded(note);
+                        _log($"[app] candidate_result: #{finishedIndex + 1}/{total} {finishedLabel} -> success" +
+                             (note.Length > 0 ? $" ({note})" : ""));
+                        RenderPlanActivity();
+                        return $"Candidate #{finishedIndex + 1}/{total} ({finishedLabel}) succeeded" +
+                               (note.Length > 0 ? $": {note}" : "") +
+                               ". Loop complete — no further candidates. " + PcTools.DescribeTaskCandidateLedger() +
+                               "\nReport the verified result to the user.";
+                    }
+                    var next = PcTools.MarkActiveTaskCandidate(parsedStatus.Value, note);
+                    _log($"[app] candidate_result: #{finishedIndex + 1}/{total} {finishedLabel} -> {status}" +
+                         (note.Length > 0 ? $" ({note})" : ""));
+                    RenderPlanActivity();
+                    var ledgerAfter = PcTools.DescribeTaskCandidateLedger();
+                    if (next is null)
+                    {
+                        return "Error: all candidates exhausted — do not retry, report what was tried. " + ledgerAfter;
+                    }
+                    var nextNumber = PcTools.ActiveTaskCandidateIndex + 1;
+                    return $"Candidate #{finishedIndex + 1}/{total} ({finishedLabel}) marked {status}" +
+                           (note.Length > 0 ? $": {note}" : "") +
+                           $". {ledgerAfter}\nActive candidate #{nextNumber}/{total}: {next.Label}" +
+                           (string.IsNullOrEmpty(next.Hint) ? "" : $" ({next.Hint})") +
+                           (string.IsNullOrEmpty(next.Target) ? "" : $" [target: {next.Target}]") +
+                           "\nTry this candidate now; do not retry finished candidates. Verify success or call candidate_result again.";
+                }
                 case "activate_window":
                 {
                     var window = GetStringArg(call.Arguments, "window");
@@ -3589,35 +3697,43 @@ public sealed class ChatController : INotifyPropertyChanged
         return approved;
     }
 
-    /// <summary>Renders the current plan into the assistant bubble's activity line (display-only).</summary>
+    /// <summary>Renders the current plan (and candidate loop ledger) into the assistant bubble's activity line (display-only).</summary>
     private void RenderPlanActivity()
     {
-        if (_currentAssistant is null || _planSteps.Count == 0) return;
-        var done = _planStatuses.Values.Count(s => s == "done");
-        var lines = new List<string>
+        if (_currentAssistant is null) return;
+        var candidateLedger = PcTools.DescribeTaskCandidateLedger();
+        if (_planSteps.Count == 0 && candidateLedger.Length == 0) return;
+        var lines = new List<string>();
+        if (_planSteps.Count > 0)
         {
-            string.IsNullOrWhiteSpace(_planGoal)
+            var done = _planStatuses.Values.Count(s => s == "done");
+            lines.Add(string.IsNullOrWhiteSpace(_planGoal)
                 ? $"Plan ({done}/{_planSteps.Count} done):"
-                : $"Plan: {_planGoal} ({done}/{_planSteps.Count} done):",
-            ""
-        };
-        for (var i = 0; i < _planSteps.Count; i++)
-        {
-            var stepNumber = i + 1;
-            var status = _planStatuses.TryGetValue(stepNumber, out var value) ? value : "pending";
-            var marker = status switch
+                : $"Plan: {_planGoal} ({done}/{_planSteps.Count} done):");
+            lines.Add("");
+            for (var i = 0; i < _planSteps.Count; i++)
             {
-                "done" => "[x]",
-                "failed" => "[!]",
-                "blocked" => "[!]",
-                "in_progress" => "[~]",
-                _ => "[ ]"
-            };
-            var note = _planStatuses.TryGetValue(stepNumber, out _) &&
-                       _planNotes.TryGetValue(stepNumber, out var noteText) && noteText.Length > 0
-                ? $" ({noteText})"
-                : "";
-            lines.Add($"{marker} {_planSteps[i]}{note}");
+                var stepNumber = i + 1;
+                var status = _planStatuses.TryGetValue(stepNumber, out var value) ? value : "pending";
+                var marker = status switch
+                {
+                    "done" => "[x]",
+                    "failed" => "[!]",
+                    "blocked" => "[!]",
+                    "in_progress" => "[~]",
+                    _ => "[ ]"
+                };
+                var note = _planStatuses.TryGetValue(stepNumber, out _) &&
+                           _planNotes.TryGetValue(stepNumber, out var noteText) && noteText.Length > 0
+                    ? $" ({noteText})"
+                    : "";
+                lines.Add($"{marker} {_planSteps[i]}{note}");
+            }
+        }
+        if (candidateLedger.Length > 0)
+        {
+            if (lines.Count > 0) lines.Add("");
+            lines.Add(candidateLedger);
         }
         _currentAssistant.Activity = string.Join("\n", lines);
         RequestScroll();

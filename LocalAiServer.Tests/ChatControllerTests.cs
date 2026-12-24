@@ -17,6 +17,7 @@ namespace LocalAiServer.Tests;
 /// whose text starts with "Error:". Only a pre-cancelled token is used, so no
 /// tool (and no live network or desktop action) ever runs.
 /// </summary>
+[Collection("TaskCandidateState")]
 public sealed class ChatControllerTests
 {
     private static ChatController CreateController(EngineServerManager server) =>

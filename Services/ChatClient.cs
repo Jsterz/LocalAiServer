@@ -296,7 +296,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
             function = new
             {
                 name = "open_url",
-                description = "Open or navigate to a URL in a browser. Each browser task gets its OWN tab: the first call without new_window launches the URL with explicit new-tab flags for known browsers (a running browser opens a NEW TAB; it starts a new window only when the browser is not running), and later calls in the same task navigate that SAME task tab in place, so retries do not pile up tabs. It NEVER navigates or reuses a tab the user already had open. Verification compares the normalized FULL URI (host+path+query) read from the target tab: exact requested URL, observed redirect final URL (described as a redirect, NOT an exact match), wrong page, and unreadable/unknown address are separate states; unknown readback is never optimistic and never becomes the task URI. The result includes a screenshot with a NEW view_id; title changes are hints only and title stability does not prove no navigation. Search or filter URLs that you invent/guess (such as /search?keyword=... or /filter?keyword=...) are refused: never use the address bar to search. Set new_window=true only when the task truly needs a separate browser window, and browser to 'chrome', 'edge' or 'firefox' to pick a specific browser. The user is asked to confirm before opening.",
+                description = "Open or navigate to a URL in a browser. Each browser task gets its OWN tab: the first call without new_window launches the URL with explicit new-tab flags for known browsers (a running browser opens a NEW TAB; it starts a new window only when the browser is not running), and later calls in the same task navigate that SAME task tab in place, so retries do not pile up tabs. It NEVER navigates or reuses a tab the user already had open. Verification compares the normalized FULL URI (host+path+query) read from the target tab: exact requested URL, observed redirect final URL (described as a redirect, NOT an exact match), wrong page, and unreadable/unknown address are separate states; unknown readback is never optimistic and never becomes the task URI. The result includes a screenshot with a NEW view_id; title changes are hints only and title stability does not prove no navigation. Never guess or invent search/filter URLs (such as /search?keyword=... or /filter?keyword=...) or page slugs: never use the address bar to search, and use a site's visible search box via type_text target=\"page_field\" instead; open_url is only for URLs from the user or tools. Set new_window=true only when the task truly needs a separate browser window, and browser to 'chrome', 'edge' or 'firefox' to pick a specific browser. The user is asked to confirm before opening.",
                 parameters = new
                 {
                     type = "object",
@@ -559,6 +559,44 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                         note = new { type = "string", description = "Optional short result note" }
                     },
                     required = new[] { "step", "status" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "set_candidates",
+                description = "Record the ordered list of candidate options/sites/bookmarks to try for this task (e.g. \"play X from my list\"). Marks #1 active and returns it with the ledger; verify it, then call candidate_result. No confirmation needed.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        goal = new { type = "string", description = "Optional one-line summary of what the candidates are for" },
+                        candidates = new { type = "array", items = new { type = "string" }, description = "Ordered candidate labels/sites/URLs to try, best first (e.g. [\"siteA\", \"siteB\"])" }
+                    },
+                    required = new[] { "candidates" }
+                }
+            }
+        },
+        new
+        {
+            type = "function",
+            function = new
+            {
+                name = "candidate_result",
+                description = "Record the active candidate's result: 'success' completes the loop; 'failed'/'blocked'/'skipped' finishes it and returns the next pending candidate (or an exhausted message), with an optional short note.",
+                parameters = new
+                {
+                    type = "object",
+                    properties = new
+                    {
+                        status = new { type = "string", description = "'success', 'failed', 'blocked' or 'skipped'" },
+                        note = new { type = "string", description = "Optional short result note (what was tried / why it failed)" }
+                    },
+                    required = new[] { "status" }
                 }
             }
         },
@@ -1769,6 +1807,18 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
         var lastActionWasNavigation = false;
         var consecutiveUnverifiedNavigation = 0;
 
+        // Candidate-loop guard: per-host web_fetch/site-search/same-host-navigation
+        // attempts since the active candidate last changed, so repeated retrieval on
+        // one host is refused and the model must verify success or call
+        // candidate_result(failed) to advance. Exhausted candidates block further
+        // navigation/web_fetch until set_candidates starts a new list.
+        const int MaxCandidateHostAttempts = 3;
+        var candidateHostAttempts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var candidateGuardInitialized = false;
+        var candidateGuardIndex = -1;
+        var candidateGuardLabel = "";
+        var currentCandidateHost = "";
+
         long RawEstimate(object[]? toolDefinitions) =>
             EstimatePromptTokens(messages) +
             (toolDefinitions is { Length: > 0 } ? EstimatePromptTokens(toolDefinitions) : 0);
@@ -2321,6 +2371,58 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                     }
                 }
 
+                // Candidate-loop guard 1: once every candidate is failed/blocked/skipped,
+                // refuse further navigation/web retrieval until set_candidates starts a
+                // new list; the task must report what was tried.
+                if (call.Name is not ("set_candidates" or "candidate_result") &&
+                    PcTools.IsTaskCandidateLoopExhausted &&
+                    (MayNavigate(call) || call.Name == "web_fetch"))
+                {
+                    if (NoteBlockedCall(call,
+                        "Error: all candidates exhausted — do not retry, report what was tried. " +
+                        "No further navigation or web_fetch attempts are allowed for this candidate list; " +
+                        "call set_candidates only if the user asks to try a new list."))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
+                // Candidate-loop guard 2: while a candidate is active, cap same-host
+                // web_fetch / site-search / same-host navigation attempts so the model
+                // must verify success or advance with candidate_result(failed).
+                var activeCandidateNow = PcTools.GetActiveTaskCandidate();
+                var activeCandidateIndexNow = PcTools.ActiveTaskCandidateIndex;
+                var activeCandidateLabelNow = activeCandidateNow?.Label ?? "";
+                if (!candidateGuardInitialized || activeCandidateIndexNow != candidateGuardIndex ||
+                    !string.Equals(activeCandidateLabelNow, candidateGuardLabel, StringComparison.Ordinal))
+                {
+                    candidateHostAttempts.Clear();
+                    candidateGuardInitialized = true;
+                    candidateGuardIndex = activeCandidateIndexNow;
+                    candidateGuardLabel = activeCandidateLabelNow;
+                    currentCandidateHost = NormalizeUrlHost(activeCandidateNow?.Target);
+                }
+                if (activeCandidateNow is not null &&
+                    TryGetCandidateRetrievalHost(call, currentCandidateHost, out var candidateAttemptHost) &&
+                    candidateAttemptHost.Length > 0 &&
+                    candidateHostAttempts.TryGetValue(candidateAttemptHost, out var candidateHostTries) &&
+                    candidateHostTries >= MaxCandidateHostAttempts)
+                {
+                    var candidateTotal = PcTools.SnapshotTaskCandidates().Length;
+                    var candidateNumber = PcTools.ActiveTaskCandidateIndex + 1;
+                    var hostLabel = candidateAttemptHost == "current-site" ? "the current site" : candidateAttemptHost;
+                    if (NoteBlockedCall(call,
+                        $"Error: already {candidateHostTries} web/site attempts on {hostLabel} for candidate #{candidateNumber}/{candidateTotal} ({activeCandidateNow.Label}). " +
+                        "Stop retrying the same host: verify whether it succeeded (read the result, take a screenshot or wait), " +
+                        "then call candidate_result(status='success', note=...) if it worked, or " +
+                        "candidate_result(status='failed', note=...) to advance to the next candidate."))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 // Verification guard 1: a step cannot be marked done while the previous
                 // navigation action is still unverified (its result said the page did not
                 // change or was still loading). Marking it done there reports success the
@@ -2427,6 +2529,34 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                     if (hasClickPoint) clickAttempts.Add((clickRegion, clickX, clickY));
                 }
 
+                // Candidate-loop bookkeeping: reset the per-host budget whenever a
+                // candidate changes (set_candidates / candidate_result), track the
+                // current site host from open_url, and count dispatched same-host
+                // web_fetch/site-search/navigation attempts for the active candidate.
+                if (toolSucceeded)
+                {
+                    if (call.Name is "set_candidates" or "candidate_result")
+                    {
+                        candidateHostAttempts.Clear();
+                        candidateGuardInitialized = false;
+                    }
+                    else if (!IsErrorText(result.Text))
+                    {
+                        if (call.Name == "open_url")
+                        {
+                            var openedCandidateHost = NormalizeUrlHost(GetStringArg(call.Arguments ?? "", "url"));
+                            if (openedCandidateHost.Length > 0) currentCandidateHost = openedCandidateHost;
+                        }
+                        if (activeCandidateNow is not null &&
+                            TryGetCandidateRetrievalHost(call, currentCandidateHost, out var triedHost) &&
+                            triedHost.Length > 0)
+                        {
+                            candidateHostAttempts.TryGetValue(triedHost, out var priorTriedHostCount);
+                            candidateHostAttempts[triedHost] = priorTriedHostCount + 1;
+                        }
+                    }
+                }
+
                 // Progress for the no-progress deadline: a plan step advancing
                 // (set_plan / status-changing update_plan) or a successful verified action
                 // resets the countdown shown in chat and the loop failure streak.
@@ -2471,7 +2601,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                     switch (call.Name)
                     {
                         case "screenshot" or "screenshot_blocks" or "mouse_move" or "list_windows" or "activate_window" or "display_info" or
-                             "get_volume" or "wait" or "set_plan" or "update_plan":
+                             "get_volume" or "wait" or "set_plan" or "update_plan" or "set_candidates" or "candidate_result":
                             // Observation/recovery only: retain lastActionUnverified,
                             // lastActionWasNavigation and consecutiveUnverifiedNavigation.
                             break;
@@ -2563,7 +2693,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                 // A fresh observation or a plan change re-arms the near-duplicate click
                 // guard: positions that were blocked before a re-screenshot may be the
                 // legitimate target now.
-                if (call.Name is "screenshot" or "screenshot_blocks" or "set_plan" or "update_plan")
+                if (call.Name is "screenshot" or "screenshot_blocks" or "set_plan" or "update_plan" or "set_candidates" or "candidate_result")
                 {
                     clickAttempts.Clear();
                 }
@@ -2679,6 +2809,16 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
 
                 planStatuses[stepNumber] = status;
                 return true;
+            }
+            case "set_candidates":
+                // A fresh candidate list advances the task (same role as set_plan).
+                return true;
+            case "candidate_result":
+            {
+                // Only a status-changing result advances the loop; exhausted/terminal
+                // and invalid calls return an Error result and are rejected at the top.
+                var candidateStatus = GetStringArg(call.Arguments, "status").Trim().ToLowerInvariant();
+                return candidateStatus is "success" or "succeeded" or "failed" or "blocked" or "skipped";
             }
             case "write_text_file" or "edit_text_file" or "append_text_file" or "create_directory" or
                  "copy_file" or "move_file" or "delete_file" or "download_file" or
@@ -2872,6 +3012,43 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
     /// "www."/"m."/"ww2."/"mobile.". Empty when the argument is not an absolute URL (then
     /// the hop is not blocked - the guard only compares real hosts).
     /// </summary>
+    /// <summary>
+    /// Host key for the candidate-loop same-host retrieval budget: web_fetch/open_url
+    /// URL host, or the current page host for a site search (typing into a page field
+    /// or pressing Enter to submit). False for unrelated calls.
+    /// </summary>
+    private static bool TryGetCandidateRetrievalHost(ToolCall call, string currentHost, out string host)
+    {
+        host = "";
+        switch (call.Name)
+        {
+            case "web_fetch":
+            case "open_url":
+            {
+                var urlHost = NormalizeUrlHost(GetStringArg(call.Arguments ?? "", "url"));
+                if (urlHost.Length == 0) return false;
+                host = urlHost;
+                return true;
+            }
+            case "type_text":
+            {
+                var target = GetStringArg(call.Arguments ?? "", "target").Trim().ToLowerInvariant();
+                if (target is not ("page_field" or "page field" or "field")) return false;
+                host = currentHost.Length > 0 ? currentHost : "current-site";
+                return true;
+            }
+            case "key_press":
+            {
+                var keys = GetStringArg(call.Arguments ?? "", "keys").Replace(" ", "").ToLowerInvariant();
+                if (keys is not ("enter" or "return")) return false;
+                host = currentHost.Length > 0 ? currentHost : "current-site";
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
     private static string NormalizeUrlHost(string? url)
     {
         var value = (url ?? "").Trim();
@@ -2980,7 +3157,8 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
         "screenshot" or "screenshot_blocks" or "display_info" or "list_windows" or "get_volume" or
         "system_info" or "list_directory" or "find_files" or "read_text_file" or
         "get_file_info" or "search_text_files" or "list_processes" or
-        "search_resources" or "read_resource" or "wait" => true,
+        "search_resources" or "read_resource" or "wait" or
+        "set_candidates" or "candidate_result" => true,
         _ => false
     };
 
@@ -2991,7 +3169,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
     /// prompt explicitly allows repeated waiting while a page loads.
     /// </summary>
     internal static bool IsConsecutiveObservationGuarded(string? toolName) =>
-        IsDuplicateGuardExempt(toolName) && toolName != "wait";
+        IsDuplicateGuardExempt(toolName) && toolName is not ("wait" or "set_candidates" or "candidate_result");
 
     /// <summary>
     /// Signature for the duplicate/loop guards. Bookmark/history lookups ignore the
@@ -3257,7 +3435,8 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
             : null;
     }
 
-    private static bool IsPlanTool(string? toolName) => toolName is "set_plan" or "update_plan";
+    private static bool IsPlanTool(string? toolName) =>
+        toolName is "set_plan" or "update_plan" or "set_candidates" or "candidate_result";
 
     /// <summary>
     /// Whether a turn ended in a way that means the model was stopped before it finished
@@ -3417,9 +3596,10 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                            ? "IMPORTANT: the user has turned OFF tool confirmations in Settings, so action tools run immediately without asking - do not ask for permission in your text, just proceed (carefully). "
                            : "") +
                        "For multi-step tasks, call set_plan with the ordered steps BEFORE the first action, execute ONE step at a time, call update_plan after verifying each step, and only claim success after verification. If a step is blocked (login wall, CAPTCHA, ambiguous choice), stop and ask. Only make changes the user explicitly asked for: no unrequested fullscreen, volume/mute, window resize/move/minimize, theme or layout changes. " +
+                       "Candidate loops: when trying a list (bookmarks, results, options, files, sites), call set_candidates with the ordered list first and work only on the active candidate. After each verified attempt call candidate_result(status='success', note=...) if it worked, or candidate_result(status='failed'|'blocked'|'skipped', note=...) to advance. Never retry a finished candidate; when all candidates are exhausted, stop and report what was tried; do not repeat web_fetch or site searches on the same host beyond the small retry budget. " +
                        "WAIT / CHECK LOOP: after ANY action (open_url, click_at, type_text, key_press, mouse_move, scroll_at, open_application, run_command) or pending state, either call wait (about once per second; it extends by another second while the browser still reports loading; repeated waits are allowed; the task's global inactivity timeout is what stops the request; a timeout is NEVER a reason to act or rush) or CHECK THE TASK RESULT and read it; if a step failed or is unverified, try a DIFFERENT approach. DO NOTHING applies to EVERY action/pending state. " +
                        "Computer use: read the live Display layout in the PC environment before any vision task - it gives every monitor's app number ('primary'/'1'/'2'...), relative position, orientation, resolution and Windows display number; layouts vary (a home PC may have two landscape monitors, this PC three with a portrait middle), so never assume. open_url/open_application report the exact monitor where the window opened and attach that monitor's screenshot; use that monitor for following screenshots/waits/typing instead of guessing primary. Then screenshot to look, then ONE action (mouse_move/click_at/type_text/key_press/scroll_at). Every mouse_move/click_at/scroll_at MUST pass the view_id returned with the exact screenshot/action image; a newer screenshot/action image makes older view_ids stale and they are rejected, and region alone is not sufficient; coordinates are normalized 0-1000 across the view identified by view_id. changed=false is only a hint and not proof of failure, and title stability is not proof of no navigation. If the task tab STILL reports loading, do not click or press yet - call wait and verify from the fresh screenshot. If the user declines, or a login/CAPTCHA/blocker appears, or you are unsure where to click, stop and ask. " + VisionTierGuidance + " " +
-                       "Browser tabs and safety: every browser task works in its own tab - never use or navigate a tab the user already had open; the first open_url creates the task tab, later calls reuse it; browser_back and browser_forward navigate within it; use open_url rather than run_command. Closing the assistant's tab: key_press 'ctrl+w' closes ONLY that exact assistant-opened tab, never the user's other tabs or windows; never close browser tabs or windows with run_command PowerShell/UIA scripts (Stop-Process, taskkill, CloseMainWindow, SendKeys, ctrl+w and similar are refused). A click/type/key/scroll outside the task tab, on browser chrome, or on the Local AI Server chat window is refused. Never use the browser address bar for searches or navigation: no key_press 'ctrl+l', no type_text with target=\"address_bar\", and no guessed search/filter URLs. Site searches use type_text target=\"page_field\" with verified readback; never use the browser's bookmarks sidebar, toolbar or manager and never click bookmarks in browser chrome. " +
+                       "Browser tabs and safety: every browser task works in its own tab - never use or navigate a tab the user already had open; the first open_url creates the task tab, later calls reuse it; browser_back and browser_forward navigate within it; use open_url rather than run_command. Closing the assistant's tab: key_press 'ctrl+w' closes ONLY that exact assistant-opened tab, never the user's other tabs or windows; never close browser tabs or windows with run_command PowerShell/UIA scripts (Stop-Process, taskkill, CloseMainWindow, SendKeys, ctrl+w and similar are refused). A click/type/key/scroll outside the task tab, on browser chrome, or on the Local AI Server chat window is refused. Never use the browser address bar for searches or navigation: no key_press 'ctrl+l', no type_text with target=\"address_bar\", and no guessed search/filter URLs. Site searches use type_text target=\"page_field\" with verified readback; never use the browser's bookmarks sidebar, toolbar or manager and never click bookmarks in browser chrome. Never invent or guess search/filter URLs or page slugs: if a site has a visible search box, search there with type_text target=\"page_field\"; web_fetch is only for URLs returned by search tools or supplied by the user, not for guessing site routes. Do not use site: queries as a substitute for a site's own search bar. " +
                        (hasResources
                            ? " For questions about products, devices, manuals or any topic the reference material may cover, ALWAYS check the Resources folder first with search_resources (and read_resource for the full file) before web search or general knowledge, and base your answer on what you find there. " +
                              KnowledgeAnswerPolicy

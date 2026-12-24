@@ -19,6 +19,7 @@ namespace LocalAiServer.Tests;
 /// refused/failed actions) and the tight-context tool-schema budget that frees room for
 /// screenshots/thinking on 16k-window models.
 /// </summary>
+[Collection("TaskCandidateState")]
 public sealed class AgentLoopGuardTests
 {
     private static readonly ChatTarget Target =
@@ -163,6 +164,108 @@ public sealed class AgentLoopGuardTests
         Assert.False(other.HasInjection);
     }
 
+    [Fact]
+    public async Task CandidateLoopGuard_ExhaustedCandidates_BlocksNavigationAndWebFetch()
+    {
+        PcTools.ResetTaskCandidateLoop();
+        try
+        {
+            PcTools.SetTaskCandidates(new[] { "siteA", "siteB" });
+            PcTools.MarkActiveTaskCandidate(PcTools.TaskCandidateStatus.Failed, "no result");
+            PcTools.MarkActiveTaskCandidate(PcTools.TaskCandidateStatus.Blocked, "login wall");
+            Assert.True(PcTools.IsTaskCandidateLoopExhausted);
+
+            var handler = new AlwaysToolHandler("web_fetch", "{\"url\":\"https://sitea.example/page\"}");
+            var executed = 0;
+            var chunks = new List<string>();
+            using var chat = new ChatClient(new ResourceStore(), handler);
+            await foreach (var chunk in chat.StreamWithToolsAsync(
+                               Target,
+                               new[] { new ChatTurn("user", "play my anime playlist from my bookmarks", Array.Empty<string>()) },
+                               new AppSettings(),
+                               (call, token) =>
+                               {
+                                   executed++;
+                                   return Task.FromResult(new ToolResult("Content: ok"));
+                               },
+                               CancellationToken.None))
+            {
+                chunks.Add(chunk);
+            }
+
+            Assert.Equal(0, executed);
+            Assert.True(chat.LastReplyStalled);
+            Assert.Contains(handler.RequestBodies,
+                body => body.Contains("all candidates exhausted", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(handler.RequestBodies,
+                body => body.Contains("No further navigation or web_fetch attempts", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            PcTools.ResetTaskCandidateLoop();
+        }
+    }
+
+    [Fact]
+    public async Task CandidateLoopGuard_SameHostBudget_BlocksAndAdvancingCandidateResetsIt()
+    {
+        PcTools.ResetTaskCandidateLoop();
+        try
+        {
+            PcTools.SetTaskCandidates(new[] { "siteA", "siteB" });
+            var handler = new ScriptedHandler(new[]
+            {
+                ToolCallSse("c1", "web_fetch", "{\"url\":\"https://sitea.example/page1\"}"),
+                ToolCallSse("c2", "web_fetch", "{\"url\":\"https://sitea.example/page2\"}"),
+                ToolCallSse("c3", "web_fetch", "{\"url\":\"https://sitea.example/page3\"}"),
+                ToolCallSse("c4", "web_fetch", "{\"url\":\"https://sitea.example/page4\"}"),
+                ToolCallSse("c5", "candidate_result", "{\"status\":\"failed\",\"note\":\"no match\"}"),
+                ToolCallSse("c6", "web_fetch", "{\"url\":\"https://sitea.example/page4\"}"),
+                AssistantSse("Done.")
+            });
+            var fetches = 0;
+            var candidateResults = 0;
+            var chunks = new List<string>();
+            using var chat = new ChatClient(new ResourceStore(), handler);
+            await foreach (var chunk in chat.StreamWithToolsAsync(
+                               Target,
+                               new[] { new ChatTurn("user", "play my anime playlist from my bookmarks", Array.Empty<string>()) },
+                               new AppSettings(),
+                               (call, token) =>
+                               {
+                                   if (call.Name == "candidate_result")
+                                   {
+                                       candidateResults++;
+                                       var next = PcTools.MarkActiveTaskCandidate(
+                                           PcTools.TaskCandidateStatus.Failed, "no match");
+                                       return Task.FromResult(new ToolResult(
+                                           $"Candidate #1/2 (siteA) marked failed. Active candidate #2/2: {next?.Label}"));
+                                   }
+
+                                   fetches++;
+                                   return Task.FromResult(new ToolResult($"Content of {call.Arguments}: ok", Dispatched: true));
+                               },
+                               CancellationToken.None))
+            {
+                chunks.Add(chunk);
+            }
+
+            Assert.Equal(4, fetches);
+            Assert.Equal(1, candidateResults);
+            Assert.Equal(1, PcTools.ActiveTaskCandidateIndex);
+            var entries = PcTools.SnapshotTaskCandidates();
+            Assert.Equal(PcTools.TaskCandidateStatus.Failed, entries[0].Status);
+            Assert.Equal(PcTools.TaskCandidateStatus.Active, entries[1].Status);
+            Assert.Contains(handler.RequestBodies,
+                body => body.Contains("already 3 web/site attempts", StringComparison.OrdinalIgnoreCase));
+            Assert.False(chat.LastReplyStalled);
+        }
+        finally
+        {
+            PcTools.ResetTaskCandidateLoop();
+        }
+    }
+
     private static string ToolCallSse(string id, string name, string argumentsJson)
     {
         var chunks = new object[]
@@ -192,6 +295,45 @@ public sealed class AgentLoopGuardTests
             new { choices = new object[] { new { delta = new { }, finish_reason = "tool_calls" } } }
         };
         return string.Concat(chunks.Select(c => "data: " + JsonSerializer.Serialize(c) + "\n\n")) + "data: [DONE]\n\n";
+    }
+
+    private static string AssistantSse(string content)
+    {
+        var chunks = new object[]
+        {
+            new { choices = new object[] { new { delta = new { content }, finish_reason = (string?)null } } },
+            new { choices = new object[] { new { delta = new { }, finish_reason = "stop" } } }
+        };
+        return string.Concat(chunks.Select(c => "data: " + JsonSerializer.Serialize(c) + "\n\n")) + "data: [DONE]\n\n";
+    }
+
+    private sealed class ScriptedHandler : HttpMessageHandler
+    {
+        private readonly Queue<string> _responses;
+
+        public ScriptedHandler(IEnumerable<string> responses)
+        {
+            _responses = new Queue<string>(responses);
+        }
+
+        public int Requests { get; private set; }
+
+        public List<string> RequestBodies { get; } = new();
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = request.Content is null
+                ? ""
+                : await request.Content.ReadAsStringAsync(cancellationToken);
+            RequestBodies.Add(body);
+            Requests++;
+            var sse = _responses.Count > 1 ? _responses.Dequeue() : _responses.Peek();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+            };
+        }
     }
 
     private sealed class AlwaysToolHandler : HttpMessageHandler

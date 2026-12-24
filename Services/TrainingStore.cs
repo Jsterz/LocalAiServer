@@ -139,9 +139,9 @@ public sealed class TaskOutcome
 
 public sealed record OutcomeResult(SkillRecord? Skill, ReflectionRecord? Reflection, bool Ignored);
 
-public sealed record TrainingInjection(SkillRecord? PrimarySkill, IReadOnlyList<ReflectionRecord> Reflections, string Text)
+public sealed record TrainingInjection(SkillRecord? PrimarySkill, IReadOnlyList<ReflectionRecord> Reflections, string Text, SkillRecord? PlaybookSkill = null)
 {
-    public bool HasInjection => PrimarySkill is not null || Reflections.Count > 0;
+    public bool HasInjection => PrimarySkill is not null || PlaybookSkill is not null || Reflections.Count > 0;
 }
 
 public sealed record GcResult(int SkillsRemoved, int ReflectionsRemoved);
@@ -163,6 +163,8 @@ public sealed class TrainingStore
     public const string SkillsFolderName = "Skills";
     public const string ReflectionsFolderName = "Reflections";
     public const int CurrentTemplateVersion = 1;
+    public const string GenericCandidatePlaybookKey = "generic.candidate_backtrack";
+    private const string GenericCandidatePlaybookCanonical = "generic-candidate-backtrack";
     private const string LegacySkillsFolderName = "skills";
     private const string LegacyReflectionsFolderName = "reflections";
     private const int MaxSkillSteps = 30;
@@ -1276,9 +1278,16 @@ public sealed class TrainingStore
 
             var now = NowUtc();
             var skills = LoadSkillsList().Select(x => x.Record).ToList();
+            var playbookSkill = skills
+                .Where(IsGenericCandidatePlaybook)
+                .OrderByDescending(s => s.SuccessCount)
+                .ThenByDescending(s => s.LastVerifiedUtc)
+                .ThenByDescending(s => s.LastUsedUtc)
+                .FirstOrDefault();
             var rankedSkills = new List<(SkillRecord Skill, int Score, bool SiteMatch)>();
             foreach (var skill in skills)
             {
+                if (IsGenericCandidatePlaybook(skill)) continue;
                 var (score, strong, siteMatch) = ScoreSkill(skill, combined, tokens);
                 if (strong && score > 0) rankedSkills.Add((skill, score, siteMatch));
             }
@@ -1336,11 +1345,12 @@ public sealed class TrainingStore
                     .ToList();
             }
 
-            if (bestSkill is null && pickedReflections.Count == 0) return EmptyInjection();
+            var injectPlaybook = playbookSkill is not null && HasCandidateLoopCues(combined);
+            if (bestSkill is null && pickedReflections.Count == 0 && !injectPlaybook) return EmptyInjection();
 
-            var text = BuildInjectionText(bestSkill, pickedReflections, combined);
+            var text = BuildInjectionText(bestSkill, pickedReflections, combined, injectPlaybook ? playbookSkill : null);
             if (text.Length == 0) return EmptyInjection();
-            return new TrainingInjection(bestSkill, pickedReflections, text);
+            return new TrainingInjection(bestSkill, pickedReflections, text, injectPlaybook ? playbookSkill : null);
         }
         finally
         {
@@ -1537,7 +1547,7 @@ public sealed class TrainingStore
         return (score, strong);
     }
 
-    private static string BuildInjectionText(SkillRecord? skill, List<ReflectionRecord> reflections, string query)
+    private static string BuildInjectionText(SkillRecord? skill, List<ReflectionRecord> reflections, string query, SkillRecord? playbook = null)
     {
         var sb = new StringBuilder();
         void Append(string? line)
@@ -1562,27 +1572,30 @@ public sealed class TrainingStore
             if (cut > 0) sb.Append(line, 0, cut);
         }
 
-        if (skill is not null)
+        void AppendSkillBlock(SkillRecord record, bool includeSlots)
         {
-            var keyLabel = string.IsNullOrWhiteSpace(skill.TemplateKey) ? skill.IntentKey : skill.TemplateKey;
-            Append($"Skill: {skill.Title} [{keyLabel}]");
+            var keyLabel = string.IsNullOrWhiteSpace(record.TemplateKey) ? record.IntentKey : record.TemplateKey;
+            Append($"Skill: {record.Title} [{keyLabel}]");
 
-            var slotLines = BuildCurrentSlotLines(skill, query);
-            if (slotLines.Count > 0)
+            if (includeSlots)
             {
-                Append("Slots: " + string.Join("; ", slotLines));
-            }
-
-            if (skill.Preconditions.Count > 0)
-            {
-                Append("Preconditions: " + string.Join("; ", skill.Preconditions));
-            }
-
-            if (skill.ActionSteps.Count > 0)
-            {
-                for (var i = 0; i < skill.ActionSteps.Count; i++)
+                var slotLines = BuildCurrentSlotLines(record, query);
+                if (slotLines.Count > 0)
                 {
-                    var step = skill.ActionSteps[i];
+                    Append("Slots: " + string.Join("; ", slotLines));
+                }
+            }
+
+            if (record.Preconditions.Count > 0)
+            {
+                Append("Preconditions: " + string.Join("; ", record.Preconditions));
+            }
+
+            if (record.ActionSteps.Count > 0)
+            {
+                for (var i = 0; i < record.ActionSteps.Count; i++)
+                {
+                    var step = record.ActionSteps[i];
                     var args = step.ArgumentsTemplate.Length > 0 ? step.ArgumentsTemplate : "-";
                     var verify = step.Verify.Length > 0 ? step.Verify : "-";
                     Append($"{i + 1}. {step.Tool}: {args} -> {verify}");
@@ -1590,18 +1603,21 @@ public sealed class TrainingStore
             }
             else
             {
-                for (var i = 0; i < skill.Steps.Count; i++)
+                for (var i = 0; i < record.Steps.Count; i++)
                 {
-                    var step = skill.Steps[i];
+                    var step = record.Steps[i];
                     var label = step.VisibleLabel.Length > 0 ? step.VisibleLabel : "-";
                     var expected = step.ExpectedState.Length > 0 ? step.ExpectedState : "-";
                     Append($"{i + 1}. {step.Tool}: {label} -> {expected}");
                 }
             }
 
-            if (skill.Verifier.Count > 0) Append("Verify: " + string.Join("; ", skill.Verifier));
-            if (skill.Gotchas.Count > 0) Append("Gotchas: " + string.Join("; ", skill.Gotchas));
+            if (record.Verifier.Count > 0) Append("Verify: " + string.Join("; ", record.Verifier));
+            if (record.Gotchas.Count > 0) Append("Gotchas: " + string.Join("; ", record.Gotchas));
         }
+
+        if (skill is not null) AppendSkillBlock(skill, includeSlots: true);
+        if (playbook is not null) AppendSkillBlock(playbook, includeSlots: false);
 
         foreach (var reflection in reflections)
         {
@@ -2192,6 +2208,33 @@ public sealed class TrainingStore
 
     private static bool SameIntent(string? left, string? right) =>
         Slug(left, 140).Equals(Slug(right, 140), StringComparison.OrdinalIgnoreCase);
+
+    public static bool IsGenericCandidatePlaybook(SkillRecord? skill)
+    {
+        if (skill is null) return false;
+        return CanonicalTemplateKey(skill.TemplateKey).Equals(GenericCandidatePlaybookCanonical, StringComparison.OrdinalIgnoreCase) ||
+               CanonicalTemplateKey(skill.IntentKey).Equals(GenericCandidatePlaybookCanonical, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool HasCandidateLoopCues(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var lower = text.ToLowerInvariant();
+        return lower.Contains("from my list", StringComparison.Ordinal) ||
+               lower.Contains("from my bookmarks", StringComparison.Ordinal) ||
+               lower.Contains("my list", StringComparison.Ordinal) ||
+               lower.Contains("my bookmarks", StringComparison.Ordinal) ||
+               lower.Contains("from the list", StringComparison.Ordinal) ||
+               lower.Contains("from list", StringComparison.Ordinal) ||
+               lower.Contains("options", StringComparison.Ordinal) ||
+               lower.Contains(" option ", StringComparison.Ordinal) ||
+               lower.Contains("alternative", StringComparison.Ordinal) ||
+               lower.Contains("try each", StringComparison.Ordinal) ||
+               lower.Contains("one by one", StringComparison.Ordinal) ||
+               lower.Contains("if not", StringComparison.Ordinal) ||
+               lower.Contains("candidates", StringComparison.Ordinal) ||
+               lower.Contains("fallback", StringComparison.Ordinal);
+    }
 
     private static List<string> Tokenize(string? text)
     {

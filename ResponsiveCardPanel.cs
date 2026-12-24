@@ -103,8 +103,10 @@ public sealed class ResponsiveCardPanel : Panel
     }
 
     /// <summary>
-    /// Prefer a column count that fills every row with the same number of cards, so a page
-    /// with four cards shows 2×2 rather than 3 + 1. Only engages when such a count fits.
+    /// Prefer a column count that fills every row evenly, so four cards show 2×2 rather
+    /// than 3+1, and five show 3+2 rather than 4+1. Only counts that fit the width are
+    /// used, and a lone card on the last row is avoided whenever another multi-column
+    /// count fits. The height-fitting fallback never switches to an unbalanced count.
     /// </summary>
     public bool BalanceRows
     {
@@ -166,6 +168,7 @@ public sealed class ResponsiveCardPanel : Panel
             var widthFit = WidthFitColumns(availableSize.Width);
             var candidates = Enumerable.Range(1, widthFit)
                 .Where(candidate => candidate != columns)
+                .Where(candidate => !BalanceRows || IsBalancedColumnCount(candidate, itemCount))
                 .OrderByDescending(candidate => itemCount % candidate == 0)
                 .ThenByDescending(candidate => candidate);
 
@@ -354,21 +357,46 @@ public sealed class ResponsiveCardPanel : Panel
 
     private (int Columns, double Width) ResolveColumns(double availableWidth, int itemCount)
     {
-        var columns = WidthFitColumns(availableWidth);
+        var widthFit = WidthFitColumns(availableWidth);
+        var columns = BalancedColumns(widthFit, itemCount, BalanceRows);
+        return (columns, ColumnWidthFor(availableWidth, columns));
+    }
 
-        if (BalanceRows && itemCount > 1)
+    /// <summary>
+    /// Column count to use for <paramref name="itemCount"/> cards when the panel can fit
+    /// up to <paramref name="widthFit"/> full-width columns. When <paramref name="balanceRows"/>
+    /// is on, this first prefers a count that divides the cards evenly (4 cards at 3
+    /// available columns → 2×2), then the widest count that avoids a lone card on the
+    /// last row (5 cards at 4 available columns → 3+2 rather than 4+1).
+    /// </summary>
+    internal static int BalancedColumns(int widthFit, int itemCount, bool balanceRows)
+    {
+        var columns = Math.Max(1, widthFit);
+        if (!balanceRows || itemCount <= 1) return columns;
+
+        for (var candidate = columns; candidate >= 2; candidate--)
         {
-            for (var candidate = columns; candidate >= 2; candidate--)
-            {
-                if (itemCount % candidate == 0)
-                {
-                    columns = candidate;
-                    break;
-                }
-            }
+            if (itemCount % candidate == 0) return candidate;
         }
 
-        return (columns, ColumnWidthFor(availableWidth, columns));
+        for (var candidate = columns; candidate >= 2; candidate--)
+        {
+            if (IsBalancedColumnCount(candidate, itemCount)) return candidate;
+        }
+
+        return columns;
+    }
+
+    /// <summary>
+    /// True when <paramref name="columns"/> does not leave a single orphaned card on the
+    /// last row (3 columns for 4 cards = 3+1 is rejected; 2 columns = 2+2 is fine).
+    /// A single-column stack is always allowed.
+    /// </summary>
+    internal static bool IsBalancedColumnCount(int columns, int itemCount)
+    {
+        if (columns <= 1 || itemCount <= 1) return true;
+        if (itemCount <= columns) return true;
+        return itemCount % columns != 1;
     }
 
     private int WidthFitColumns(double availableWidth)
@@ -469,14 +497,33 @@ public sealed class ResponsiveCardPanel : Panel
     }
 
     /// <summary>
-    /// Forwards a mouse-wheel tick over a card page to the page <see cref="ScrollViewer"/>,
-    /// even when the pointer is over a text box or combo box that would otherwise swallow
-    /// the wheel and leave cards below the fold unreachable. A multiline text box that can
-    /// still scroll in the wheel direction keeps the tick for itself.
+    /// Handles the mouse wheel for card pages. When the pointer is over an enabled
+    /// drop-down (ComboBox), the wheel scrolls that control's items instead of the page;
+    /// an open drop-down keeps its own list scrolling. A multiline text box that can
+    /// still scroll in the wheel direction keeps the tick for itself. Every other tick
+    /// scrolls the page <see cref="ScrollViewer"/> so cards below the fold stay reachable.
     /// </summary>
     public static void HandleMouseWheel(ScrollViewer viewer, MouseWheelEventArgs e)
     {
         if (viewer is null || e is null || e.Handled) return;
+
+        if (e.OriginalSource is DependencyObject controlSource
+            && FindAncestor<ComboBox>(controlSource, viewer) is { IsEnabled: true } combo)
+        {
+            // A drop-down keeps its own wheel: cycle the selection while closed (the
+            // open list is scrolled by its own popup ScrollViewer) and never let the
+            // page underneath scroll instead.
+            if (combo.IsDropDownOpen)
+            {
+                e.Handled = true;
+                return;
+            }
+
+            ScrollComboBoxSelection(combo, e.Delta);
+            e.Handled = true;
+            return;
+        }
+
         if (viewer.ExtentHeight <= viewer.ViewportHeight) return;
 
         // Only a multiline text box that can still scroll keeps the tick; single-line
@@ -494,6 +541,20 @@ public sealed class ResponsiveCardPanel : Panel
         var lines = Math.Max(1, SystemParameters.WheelScrollLines);
         viewer.ScrollToVerticalOffset(viewer.VerticalOffset - e.Delta / 120d * lines * 16d);
         e.Handled = true;
+    }
+
+    /// <summary>Moves a closed drop-down's selection by the wheel notches (down = next item).</summary>
+    private static void ScrollComboBoxSelection(ComboBox combo, int wheelDelta)
+    {
+        var count = combo.Items.Count;
+        if (count == 0 || wheelDelta == 0) return;
+
+        var steps = Math.Max(1, Math.Abs(wheelDelta) / 120) * (wheelDelta < 0 ? 1 : -1);
+        var current = combo.SelectedIndex;
+        var next = current < 0
+            ? (steps > 0 ? 0 : count - 1)
+            : Math.Clamp(current + steps, 0, count - 1);
+        if (next != current) combo.SelectedIndex = next;
     }
 
     private static T? FindAncestor<T>(DependencyObject child, DependencyObject stopAt)

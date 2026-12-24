@@ -596,10 +596,11 @@ public sealed class SettingsService
 
     /// <summary>
     /// Migrates the legacy ComfyUiEnabled toggle (true with a blank provider becomes
-    /// "comfyui" and the legacy flag is cleared) and canonicalizes the generic image
-    /// generation settings: the provider is trimmed and lowercased, "none" and blank
-    /// become "", and unknown non-empty provider ids are preserved so the tool can
-    /// report them. Base URL and model are trimmed. Returns true iff anything changed.
+    /// "comfyui" and the legacy flag is cleared), retires the removed Gemini selection
+    /// (maps to Off), and canonicalizes the generic image generation settings: the
+    /// provider is trimmed and lowercased, "none" and blank become "", and unknown
+    /// non-empty provider ids are preserved so the tool can report them. Base URL and
+    /// model are trimmed. Returns true iff anything changed.
     /// </summary>
     internal static bool NormalizeImageGenSettings(AppSettings settings)
     {
@@ -616,7 +617,7 @@ public sealed class SettingsService
             changed = true;
         }
 
-        var provider = providerRaw == "none" ? "" : providerRaw;
+        var provider = providerRaw is "none" or "gemini" ? "" : providerRaw;
         if (!string.Equals(settings.ImageGenProvider, provider, StringComparison.Ordinal))
         {
             settings.ImageGenProvider = provider;
@@ -636,6 +637,8 @@ public sealed class SettingsService
             settings.ImageGenModel = model;
             changed = true;
         }
+
+        settings.ImageGenModelCache ??= new System.Collections.Generic.List<string>();
 
         return changed;
     }

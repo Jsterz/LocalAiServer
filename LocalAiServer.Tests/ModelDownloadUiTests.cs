@@ -102,7 +102,7 @@ public sealed class ModelDownloadUiTests
         Assert.True(end > start);
         var body = MainWindowCode[start..end];
 
-        Assert.Contains("DownloadModelsBtn.IsEnabled = !remote && HasEngineInstalled;", body);
+        Assert.Contains("DownloadModelsBtn.IsEnabled = HasEngineInstalled;", body);
         Assert.Contains("DownloadModelsBtn.ToolTip", body);
     }
 

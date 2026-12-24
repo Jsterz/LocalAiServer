@@ -6,6 +6,7 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using LocalAiServer.Models;
 using LocalAiServer.Services;
 using Xunit;
 
@@ -16,6 +17,7 @@ namespace LocalAiServer.Tests;
 /// listing, file management tools, and the guarantee that every advertised
 /// tool definition has a dispatcher case.
 /// </summary>
+[Collection("TaskCandidateState")]
 public sealed class AgentToolsetTests
 {
     [Fact]
@@ -203,6 +205,129 @@ public sealed class AgentToolsetTests
             CancellationToken.None);
         Assert.Contains("not available in network chat", mutating.Text, StringComparison.OrdinalIgnoreCase);
         Assert.False(Directory.Exists(Path.Combine(models, "new")));
+    }
+
+    [Fact]
+    public void CandidateTools_AdvertisedWithSchemas_AndInToolHint()
+    {
+        var json = ChatClient.ToolContractsJsonForTests();
+        using var doc = JsonDocument.Parse(json);
+        var functions = doc.RootElement.EnumerateArray()
+            .Select(t => t.GetProperty("function"))
+            .ToDictionary(f => f.GetProperty("name").GetString()!, f => f, StringComparer.Ordinal);
+
+        Assert.True(functions.ContainsKey("set_candidates"));
+        Assert.True(functions.ContainsKey("candidate_result"));
+
+        var setCandidates = functions["set_candidates"].GetProperty("parameters");
+        var candidatesProp = setCandidates.GetProperty("properties").GetProperty("candidates");
+        Assert.Equal("array", candidatesProp.GetProperty("type").GetString());
+        Assert.Equal("string", candidatesProp.GetProperty("items").GetProperty("type").GetString());
+        Assert.Contains("candidates", setCandidates.GetProperty("required").EnumerateArray().Select(e => e.GetString()));
+
+        var candidateResult = functions["candidate_result"].GetProperty("parameters");
+        var props = candidateResult.GetProperty("properties");
+        Assert.True(props.TryGetProperty("status", out _));
+        Assert.True(props.TryGetProperty("note", out _));
+        Assert.Contains("status", candidateResult.GetProperty("required").EnumerateArray().Select(e => e.GetString()));
+
+        var hint = ChatClient.BuildToolHint(new AppSettings(), hasResources: true);
+        Assert.Contains("set_candidates", hint);
+        Assert.Contains("candidate_result", hint);
+        Assert.Contains("candidate loop", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("exhausted", hint, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("set_candidates", json);
+        Assert.Contains("candidate_result", json);
+    }
+
+    [Fact]
+    public async Task CandidateTools_DispatchThroughChatController_AdvanceBlockSkipSuccessAndExhaust()
+    {
+        PcTools.ResetTaskCandidateLoop();
+        using var server = new EngineServerManager();
+        var settingsService = new SettingsService();
+        var controller = new ChatController(
+            settingsService, server, new ResourceStore(), () => "test-model", () => null, _ => { });
+        try
+        {
+            var noList = await controller.ExecuteToolAsync(
+                new ToolCall("0", "candidate_result", JsonSerializer.Serialize(new { status = "failed" })),
+                CancellationToken.None);
+            Assert.Contains("no candidate list exists yet", noList.Text, StringComparison.OrdinalIgnoreCase);
+
+            var empty = await controller.ExecuteToolAsync(
+                new ToolCall("0b", "set_candidates", JsonSerializer.Serialize(new { candidates = Array.Empty<string>() })),
+                CancellationToken.None);
+            Assert.StartsWith("Error:", empty.Text);
+            Assert.Contains("at least one candidate", empty.Text, StringComparison.OrdinalIgnoreCase);
+
+            var set = await controller.ExecuteToolAsync(
+                new ToolCall("1", "set_candidates", JsonSerializer.Serialize(new
+                {
+                    goal = "try sites",
+                    candidates = new[] { "siteA", "siteB", "siteC" }
+                })),
+                CancellationToken.None);
+            Assert.Contains("Candidate #1/3 (active): siteA", set.Text);
+            Assert.Contains("Active candidate #1/3: siteA", set.Text);
+            Assert.Equal(0, PcTools.ActiveTaskCandidateIndex);
+            Assert.Equal("siteA", PcTools.GetActiveTaskCandidate()!.Label);
+
+            var failed = await controller.ExecuteToolAsync(
+                new ToolCall("2", "candidate_result", JsonSerializer.Serialize(new { status = "failed", note = "not there" })),
+                CancellationToken.None);
+            Assert.Contains("marked failed", failed.Text);
+            Assert.Contains("Active candidate #2/3: siteB", failed.Text);
+            var entries = PcTools.SnapshotTaskCandidates();
+            Assert.Equal(PcTools.TaskCandidateStatus.Failed, entries[0].Status);
+            Assert.Equal("not there", entries[0].Note);
+            Assert.Equal(1, entries[0].Attempts);
+
+            var blocked = await controller.ExecuteToolAsync(
+                new ToolCall("3", "candidate_result", JsonSerializer.Serialize(new { status = "blocked", note = "login wall" })),
+                CancellationToken.None);
+            Assert.Contains("marked blocked", blocked.Text);
+            Assert.Contains("Active candidate #3/3: siteC", blocked.Text);
+
+            var skipped = await controller.ExecuteToolAsync(
+                new ToolCall("4", "candidate_result", JsonSerializer.Serialize(new { status = "skipped", note = "wrong site" })),
+                CancellationToken.None);
+            Assert.StartsWith("Error:", skipped.Text);
+            Assert.Contains("all candidates exhausted", skipped.Text, StringComparison.OrdinalIgnoreCase);
+            Assert.True(PcTools.IsTaskCandidateLoopExhausted);
+            Assert.Equal(-1, PcTools.ActiveTaskCandidateIndex);
+
+            var afterExhausted = await controller.ExecuteToolAsync(
+                new ToolCall("5", "candidate_result", JsonSerializer.Serialize(new { status = "failed" })),
+                CancellationToken.None);
+            Assert.StartsWith("Error:", afterExhausted.Text);
+            Assert.Contains("exhausted", afterExhausted.Text, StringComparison.OrdinalIgnoreCase);
+
+            var invalidStatus = await controller.ExecuteToolAsync(
+                new ToolCall("6", "candidate_result", JsonSerializer.Serialize(new { status = "maybe" })),
+                CancellationToken.None);
+            Assert.StartsWith("Error:", invalidStatus.Text);
+            Assert.Contains("unknown candidate status", invalidStatus.Text, StringComparison.OrdinalIgnoreCase);
+
+            PcTools.SetTaskCandidates(new[] { "first", "second" });
+            var success = await controller.ExecuteToolAsync(
+                new ToolCall("7", "candidate_result", JsonSerializer.Serialize(new { status = "success", note = "verified" })),
+                CancellationToken.None);
+            Assert.Contains("succeeded", success.Text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("Loop complete", success.Text, StringComparison.OrdinalIgnoreCase);
+            Assert.True(PcTools.IsTaskCandidateLoopComplete);
+            Assert.False(PcTools.IsTaskCandidateLoopExhausted);
+
+            var afterComplete = await controller.ExecuteToolAsync(
+                new ToolCall("8", "candidate_result", JsonSerializer.Serialize(new { status = "failed" })),
+                CancellationToken.None);
+            Assert.StartsWith("Error:", afterComplete.Text);
+            Assert.Contains("already complete", afterComplete.Text, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            PcTools.ResetTaskCandidateLoop();
+        }
     }
 
     private static string FindRepoRoot()

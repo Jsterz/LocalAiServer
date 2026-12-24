@@ -102,11 +102,19 @@ public static class WebTools
             lines.Add($"{i + 1}. {title}\n   {href}\n   {snippet}");
         }
 
-        return "Web search results for \"" + query + "\":\n\n" + string.Join("\n\n", lines);
+        var result = "Web search results for \"" + query + "\":\n\n" + string.Join("\n\n", lines);
+        PcTools.NoteTaskObservedText(result);
+        return result;
     }
 
     public static Task<string> FetchAsync(string url, CancellationToken cancellationToken = default)
-        => FetchAsync(url, Http, Dns.GetHostAddressesAsync, cancellationToken);
+    {
+        var guessed = PcTools.GuessedSearchUrlConflict(url);
+        if (guessed is not null) return Task.FromResult(guessed);
+        var unobserved = PcTools.ObservedTaskUrlConflict(url);
+        if (unobserved is not null) return Task.FromResult(unobserved);
+        return FetchAsync(url, Http, Dns.GetHostAddressesAsync, cancellationToken);
+    }
 
     /// <summary>Testable core of <see cref="FetchAsync(string, CancellationToken)"/>: caller supplies the client and host resolver.</summary>
     internal static async Task<string> FetchAsync(

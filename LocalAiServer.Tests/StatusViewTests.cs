@@ -286,6 +286,34 @@ public sealed class StatusViewTests
         Assert.Contains("FlushLogCondenser();\n            FlushPendingLog();", main.Replace("\r\n", "\n"));
     }
 
+    [Theory]
+    [InlineData(3, 4, 2)]  // 4 cards, 3 columns fit -> 2x2 instead of 3+1
+    [InlineData(4, 4, 4)]  // 4 cards, 4 columns fit -> one balanced row
+    [InlineData(2, 4, 2)]  // 4 cards, 2 columns fit -> 2x2
+    [InlineData(4, 5, 3)]  // 5 cards, 4 columns fit -> 3+2 instead of 4+1
+    [InlineData(4, 7, 4)]  // 7 cards, 4 columns fit -> 4+3
+    [InlineData(4, 10, 2)] // 10 cards, exact divisor preferred -> 2x5
+    public void CardPanel_BalancedColumns_AvoidsOrphanedLastRow(int widthFit, int itemCount, int expected)
+    {
+        Assert.Equal(expected, ResponsiveCardPanel.BalancedColumns(widthFit, itemCount, balanceRows: true));
+    }
+
+    [Fact]
+    public void CardPanel_BalancedColumns_DoesNotEngageWhenBalanceRowsOff()
+    {
+        Assert.Equal(3, ResponsiveCardPanel.BalancedColumns(3, 4, balanceRows: false));
+    }
+
+    [Fact]
+    public void CardPanel_IsBalancedColumnCount_RejectsLoneLastCard()
+    {
+        Assert.False(ResponsiveCardPanel.IsBalancedColumnCount(3, 4));
+        Assert.True(ResponsiveCardPanel.IsBalancedColumnCount(2, 4));
+        Assert.False(ResponsiveCardPanel.IsBalancedColumnCount(4, 5));
+        Assert.True(ResponsiveCardPanel.IsBalancedColumnCount(3, 5));
+        Assert.True(ResponsiveCardPanel.IsBalancedColumnCount(1, 5));
+    }
+
     private static string ConstOf(string code, string name)
     {
         var match = System.Text.RegularExpressions.Regex.Match(code, $@"\b{name}\s*=\s*([0-9_]+)\s*;");

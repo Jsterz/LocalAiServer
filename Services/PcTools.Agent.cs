@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -73,6 +74,317 @@ public static partial class PcTools
     private const int MaxTaskPageHistoryChars = 560;
     internal readonly record struct TaskPageAttempt(int Id, string Title, string Url, int Count);
 
+    // Ordered candidates for the current task (sites to try, results to open, options to
+    // evaluate). The model kept losing track of which candidate it was on and which ones it
+    // had already ruled out, so the loop tracks the active candidate plus each candidate's
+    // status/note/attempt count. A compact ledger is injected into browser/web tool results
+    // (see PrependTaskPageHistory) so it survives context compaction/truncation. Reset when a
+    // new task starts or Clear is pressed; kept for an explicit continue of a paused/failed task.
+    private static readonly System.Collections.Generic.List<TaskCandidateEntry> TaskCandidates = new();
+    private static readonly object TaskCandidateLoopLock = new();
+    private static int _activeTaskCandidateIndex = -1;
+    private const int MaxTaskCandidates = 12;
+    private const int MaxTaskCandidateLabelChars = 60;
+    private const int MaxTaskCandidateHintChars = 120;
+    private const int MaxTaskCandidateTargetChars = 200;
+    private const int MaxTaskCandidateNoteChars = 80;
+    private const int MaxTaskCandidateLedgerChars = 560;
+
+    /// <summary>Status of one item in the task's candidate loop.</summary>
+    internal enum TaskCandidateStatus { Pending, Active, Succeeded, Failed, Blocked, Skipped }
+
+    /// <summary>Caller-supplied candidate: a label plus optional hint and target.</summary>
+    internal sealed record TaskCandidateItem(string Label, string? Hint = null, string? Target = null);
+
+    /// <summary>Tracked candidate with its current status, note and attempt count.</summary>
+    internal readonly record struct TaskCandidateEntry(
+        string Label, string? Hint, string? Target, TaskCandidateStatus Status, string Note, int Attempts);
+
+    /// <summary>Replaces the task's candidate list from plain labels; the first becomes active.</summary>
+    internal static void SetTaskCandidates(IEnumerable<string>? labels)
+    {
+        var items = new List<TaskCandidateItem>();
+        if (labels is not null)
+        {
+            foreach (var label in labels)
+            {
+                var clean = CleanTaskCandidateText(label, MaxTaskCandidateLabelChars);
+                if (clean.Length > 0) items.Add(new TaskCandidateItem(clean));
+            }
+        }
+        SetTaskCandidates(items);
+    }
+
+    /// <summary>
+    /// Replaces the task's candidate list (bounded in size and label/note length). The first
+    /// candidate is marked active; blanks and case-insensitive duplicate labels are skipped.
+    /// </summary>
+    internal static void SetTaskCandidates(IEnumerable<TaskCandidateItem>? candidates)
+    {
+        var entries = new List<TaskCandidateEntry>();
+        if (candidates is not null)
+        {
+            foreach (var candidate in candidates)
+            {
+                if (entries.Count >= MaxTaskCandidates) break;
+                var label = CleanTaskCandidateText(candidate.Label, MaxTaskCandidateLabelChars);
+                if (label.Length == 0) continue;
+                if (entries.Any(e => string.Equals(e.Label, label, StringComparison.OrdinalIgnoreCase))) continue;
+                entries.Add(new TaskCandidateEntry(
+                    label,
+                    NullIfEmpty(CleanTaskCandidateText(candidate.Hint, MaxTaskCandidateHintChars)),
+                    NullIfEmpty(CleanTaskCandidateText(candidate.Target, MaxTaskCandidateTargetChars)),
+                    TaskCandidateStatus.Pending,
+                    "",
+                    0));
+            }
+        }
+
+        lock (TaskCandidateLoopLock)
+        {
+            TaskCandidates.Clear();
+            TaskCandidates.AddRange(entries);
+            _activeTaskCandidateIndex = -1;
+            if (TaskCandidates.Count > 0)
+            {
+                TaskCandidates[0] = TaskCandidates[0] with { Status = TaskCandidateStatus.Active };
+                _activeTaskCandidateIndex = 0;
+            }
+        }
+    }
+
+    /// <summary>The candidate the task is currently working on, or null when none is active.</summary>
+    internal static TaskCandidateItem? GetActiveTaskCandidate()
+    {
+        lock (TaskCandidateLoopLock)
+        {
+            if (_activeTaskCandidateIndex < 0 || _activeTaskCandidateIndex >= TaskCandidates.Count) return null;
+            var entry = TaskCandidates[_activeTaskCandidateIndex];
+            return new TaskCandidateItem(entry.Label, entry.Hint, entry.Target);
+        }
+    }
+
+    /// <summary>Zero-based index of the active candidate, or -1 when none is active.</summary>
+    internal static int ActiveTaskCandidateIndex
+    {
+        get { lock (TaskCandidateLoopLock) return _activeTaskCandidateIndex; }
+    }
+
+    /// <summary>Whether the task has a candidate list (active, pending or finished).</summary>
+    internal static bool HasTaskCandidates
+    {
+        get { lock (TaskCandidateLoopLock) return TaskCandidates.Count > 0; }
+    }
+
+    /// <summary>Snapshot of the candidate entries (diagnostics/tests).</summary>
+    internal static TaskCandidateEntry[] SnapshotTaskCandidates()
+    {
+        lock (TaskCandidateLoopLock) return TaskCandidates.ToArray();
+    }
+
+    /// <summary>Total attempts recorded across all candidates so far.</summary>
+    internal static int GetTaskCandidateTotalAttempts()
+    {
+        lock (TaskCandidateLoopLock) return TaskCandidates.Sum(e => e.Attempts);
+    }
+
+    /// <summary>Progress counters: completed = candidates no longer pending/active.</summary>
+    internal static (int Completed, int Total, int Attempts) GetTaskCandidateProgress()
+    {
+        lock (TaskCandidateLoopLock)
+        {
+            var total = TaskCandidates.Count;
+            var completed = TaskCandidates.Count(e => e.Status is not (TaskCandidateStatus.Pending or TaskCandidateStatus.Active));
+            return (completed, total, TaskCandidates.Sum(e => e.Attempts));
+        }
+    }
+
+    /// <summary>
+    /// True when a candidate list exists, nothing is pending or active, and none succeeded
+    /// (every candidate failed/blocked/skipped).
+    /// </summary>
+    internal static bool IsTaskCandidateLoopExhausted
+    {
+        get
+        {
+            lock (TaskCandidateLoopLock)
+            {
+                if (TaskCandidates.Count == 0) return false;
+                return TaskCandidates.All(e => e.Status is not (TaskCandidateStatus.Pending or TaskCandidateStatus.Active or TaskCandidateStatus.Succeeded));
+            }
+        }
+    }
+
+    /// <summary>True when any candidate was marked succeeded.</summary>
+    internal static bool IsTaskCandidateLoopComplete
+    {
+        get { lock (TaskCandidateLoopLock) return TaskCandidates.Any(e => e.Status == TaskCandidateStatus.Succeeded); }
+    }
+
+    /// <summary>
+    /// Marks the active candidate with a terminal status and note, then advances to the next
+    /// pending candidate (returned; becomes active). Returns null when the loop is exhausted
+    /// or on success (no further candidate is activated).
+    /// </summary>
+    internal static TaskCandidateItem? MarkActiveTaskCandidate(TaskCandidateStatus status, string? note = null)
+    {
+        if (status is TaskCandidateStatus.Pending or TaskCandidateStatus.Active)
+            throw new ArgumentOutOfRangeException(nameof(status), "A finished candidate needs a terminal status.");
+
+        lock (TaskCandidateLoopLock)
+        {
+            if (_activeTaskCandidateIndex < 0 || _activeTaskCandidateIndex >= TaskCandidates.Count) return null;
+            var active = TaskCandidates[_activeTaskCandidateIndex];
+            TaskCandidates[_activeTaskCandidateIndex] = active with
+            {
+                Status = status,
+                Note = CleanTaskCandidateText(note, MaxTaskCandidateNoteChars),
+                Attempts = active.Attempts + 1
+            };
+            if (status == TaskCandidateStatus.Succeeded)
+            {
+                _activeTaskCandidateIndex = -1;
+                return null;
+            }
+            return AdvanceToNextPendingCandidateLocked();
+        }
+    }
+
+    /// <summary>Marks the active candidate succeeded (loop complete); false if none was active.</summary>
+    internal static bool MarkActiveTaskCandidateSucceeded(string? note = null)
+    {
+        lock (TaskCandidateLoopLock)
+        {
+            if (_activeTaskCandidateIndex < 0 || _activeTaskCandidateIndex >= TaskCandidates.Count) return false;
+            var active = TaskCandidates[_activeTaskCandidateIndex];
+            TaskCandidates[_activeTaskCandidateIndex] = active with
+            {
+                Status = TaskCandidateStatus.Succeeded,
+                Note = CleanTaskCandidateText(note, MaxTaskCandidateNoteChars),
+                Attempts = active.Attempts + 1
+            };
+            _activeTaskCandidateIndex = -1;
+            return true;
+        }
+    }
+
+    private static TaskCandidateItem? AdvanceToNextPendingCandidateLocked()
+    {
+        for (var i = 0; i < TaskCandidates.Count; i++)
+        {
+            if (TaskCandidates[i].Status != TaskCandidateStatus.Pending) continue;
+            var next = TaskCandidates[i] with { Status = TaskCandidateStatus.Active };
+            TaskCandidates[i] = next;
+            _activeTaskCandidateIndex = i;
+            return new TaskCandidateItem(next.Label, next.Hint, next.Target);
+        }
+        _activeTaskCandidateIndex = -1;
+        return null;
+    }
+
+    /// <summary>Clears the task's candidate loop (new task / Clear).</summary>
+    internal static void ResetTaskCandidateLoop()
+    {
+        lock (TaskCandidateLoopLock)
+        {
+            TaskCandidates.Clear();
+            _activeTaskCandidateIndex = -1;
+        }
+    }
+
+    private static string CleanTaskCandidateText(string? text, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var collapsed = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        if (collapsed.Length <= maxChars) return collapsed;
+        return maxChars > 3
+            ? collapsed[..(maxChars - 3)].TrimEnd() + "..."
+            : collapsed[..maxChars];
+    }
+
+    private static string? NullIfEmpty(string value) => value.Length == 0 ? null : value;
+
+    private static string TaskCandidateStatusText(TaskCandidateStatus status) => status switch
+    {
+        TaskCandidateStatus.Pending => "pending",
+        TaskCandidateStatus.Active => "active",
+        TaskCandidateStatus.Succeeded => "succeeded",
+        TaskCandidateStatus.Failed => "failed",
+        TaskCandidateStatus.Blocked => "blocked",
+        TaskCandidateStatus.Skipped => "skipped",
+        _ => "pending"
+    };
+
+    /// <summary>
+    /// A compact, bounded ledger of the task's candidate loop (e.g.
+    /// "Candidate #2/5 (active): siteB | #1 siteA failed: no result | #3 siteC pending"),
+    /// prepended to browser/web tool results so it survives context compaction. Returns ""
+    /// when the task has no candidate list.
+    /// </summary>
+    internal static string DescribeTaskCandidateLedger()
+    {
+        TaskCandidateEntry[] entries;
+        int activeIndex;
+        lock (TaskCandidateLoopLock)
+        {
+            if (TaskCandidates.Count == 0) return "";
+            entries = TaskCandidates.ToArray();
+            activeIndex = _activeTaskCandidateIndex;
+        }
+        return FormatTaskCandidateLedger(entries, activeIndex);
+    }
+
+    /// <summary>Formats the candidate ledger bounded to <see cref="MaxTaskCandidateLedgerChars"/>.</summary>
+    internal static string FormatTaskCandidateLedger(IReadOnlyList<TaskCandidateEntry> entries, int activeIndex)
+    {
+        if (entries.Count == 0) return "";
+        var total = entries.Count;
+        string header;
+        if (activeIndex >= 0 && activeIndex < total)
+        {
+            header = $"Candidate #{activeIndex + 1}/{total} (active): {entries[activeIndex].Label}";
+        }
+        else if (entries.Any(e => e.Status == TaskCandidateStatus.Succeeded))
+        {
+            header = $"Task candidates complete ({total}/{total})";
+        }
+        else
+        {
+            header = $"Task candidates exhausted ({total}/{total})";
+        }
+
+        const string prefix = "Task candidates (continue from the active/pending candidate; do not retry finished ones): ";
+        var parts = new List<string>();
+        for (var i = 0; i < total; i++)
+        {
+            if (i == activeIndex) continue;
+            var entry = entries[i];
+            var part = $"#{i + 1} {entry.Label} {TaskCandidateStatusText(entry.Status)}";
+            if (entry.Note.Length > 0) part += ": " + entry.Note;
+            if (entry.Attempts > 1) part += $" (x{entry.Attempts})";
+            parts.Add(part);
+        }
+
+        var suffix = parts.Count == 0 ? "" : " | " + string.Join(" | ", parts);
+        var full = prefix + header + suffix;
+        if (full.Length <= MaxTaskCandidateLedgerChars) return full;
+
+        // Keep the header (active candidate) and the earliest entries; drop the middle.
+        var kept = new List<string>();
+        var budget = MaxTaskCandidateLedgerChars - prefix.Length - header.Length;
+        foreach (var part in parts)
+        {
+            if (budget - part.Length - 3 < 0) break;
+            kept.Add(part);
+            budget -= part.Length + 3;
+        }
+        if (kept.Count < parts.Count) kept.Add("…");
+        var bounded = prefix + header + (kept.Count == 0 ? "" : " | " + string.Join(" | ", kept));
+        return bounded.Length <= MaxTaskCandidateLedgerChars
+            ? bounded
+            : bounded[..(MaxTaskCandidateLedgerChars - 3)] + "...";
+    }
+
     // Submitted site searches during this task, keyed by normalized host. The model kept
     // looping on the same site (retyping the same query, inventing search/filter URLs);
     // duplicate queries and excessive searches on one host are refused so it either uses
@@ -83,6 +395,15 @@ public static partial class PcTools
     private static string? _pendingPageFieldQuery;
     private static string? _pendingPageFieldHost;
     private const int MaxTaskSearchesPerSite = 2;
+
+    // URLs this task has actually observed: user-supplied text, list_bookmarks/list_history
+    // or web_search results, and real page/URL attempts. web_fetch may retrieve a URL on a
+    // task-visited host only when it matches an observed URL, so invented content slugs are
+    // refused too (not just guessed search/filter routes). Reset per task/Clear.
+    private static readonly HashSet<string> TaskObservedUrls = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly object TaskObservedUrlsLock = new();
+    private static readonly Regex ObservedUrlRegex = new(
+        @"https?://[^\s<>""'\)\]]+", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     // Known browser window process names (without ".exe", lower case). Chromium/Firefox
     // derivatives are included so the minimized-window protection and the "existing tab"
@@ -107,6 +428,7 @@ public static partial class PcTools
         ForgetTaskTab();
         ForgetLayoutToggles();
         ResetTaskPageHistory();
+        ResetTaskCandidateLoop();
         ResetTaskSiteSearches();
     }
 
@@ -169,6 +491,51 @@ public static partial class PcTools
             TaskPageAttempts.Clear();
             _nextTaskPageAttemptId = 1;
         }
+        ResetTaskObservedUrls();
+    }
+
+    /// <summary>Clears this task's observed-URL provenance set (new task / Clear).</summary>
+    internal static void ResetTaskObservedUrls()
+    {
+        lock (TaskObservedUrlsLock) TaskObservedUrls.Clear();
+    }
+
+    /// <summary>
+    /// Records every absolute http(s) URL appearing in task-visible text (user message,
+    /// bookmark/history/search results) as observed provenance for web_fetch.
+    /// </summary>
+    internal static void NoteTaskObservedText(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+        foreach (Match match in ObservedUrlRegex.Matches(text))
+        {
+            var raw = match.Value.TrimEnd('.', ',', ';', ':', ')', ']', '}', '"', '\'');
+            if (Uri.TryCreate(raw, UriKind.Absolute, out var uri)) NoteTaskObservedUrl(uri);
+        }
+    }
+
+    /// <summary>Records a URL supplied by the user/tools or actually attempted by this task.</summary>
+    internal static void NoteTaskObservedUrl(string? url)
+    {
+        if (Uri.TryCreate((url ?? "").Trim(), UriKind.Absolute, out var uri)) NoteTaskObservedUrl(uri);
+    }
+
+    private static void NoteTaskObservedUrl(Uri uri)
+    {
+        var key = NormalizeObservedUrl(uri);
+        if (key.Length == 0) return;
+        lock (TaskObservedUrlsLock) TaskObservedUrls.Add(key);
+    }
+
+    private static string NormalizeObservedUrl(Uri uri)
+    {
+        if (uri.Scheme is not ("http" or "https")) return "";
+        var host = NormalizeVisitedHost(uri.Host);
+        if (host.Length == 0) return "";
+        var port = uri.IsDefaultPort ? "" : ":" + uri.Port;
+        var path = (uri.AbsolutePath ?? "/").TrimEnd('/');
+        if (path.Length == 0) path = "/";
+        return uri.Scheme.ToLowerInvariant() + "://" + host + port + path + uri.Query;
     }
 
     /// <summary>Clears this task's submitted site-search ledger (new task / Clear / tab lost).</summary>
@@ -2113,6 +2480,7 @@ public static partial class PcTools
     {
         var host = NormalizeVisitedHost(uri?.Host);
         if (host.Length > 0) TaskVisitedHosts.Add(host);
+        if (uri is not null) NoteTaskObservedUrl(uri);
     }
 
     /// <summary>Stable identity for a task page, including any fragment (SPA navigation).</summary>
@@ -2276,8 +2644,13 @@ public static partial class PcTools
     /// </summary>
     internal static string PrependTaskPageHistory(string text)
     {
+        var ledger = DescribeTaskCandidateLedger();
         var history = DescribeTaskPageAttempts();
-        return history.Length == 0 ? text : history + "\n\n" + text;
+        if (ledger.Length == 0 && history.Length == 0) return text;
+        var prefix = ledger.Length == 0 ? history
+            : history.Length == 0 ? ledger
+            : ledger + "\n" + history;
+        return prefix + "\n\n" + text;
     }
 
     /// <summary>
@@ -2478,7 +2851,15 @@ public static partial class PcTools
         var path = (uri.AbsolutePath ?? "").ToLowerInvariant();
         foreach (var segment in path.Split('/', StringSplitOptions.RemoveEmptyEntries))
         {
-            if (segment is "search" or "filter" or "find" or "results" or "result") return true;
+            foreach (var token in segment.Split(new[] { '-', '_', '.' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (token is "search" or "searching" or "filter" or "filters" or "find" or "results" or
+                    "result" or "query" or "browse" or "explore" or "discover" or "topics" or "tags" or
+                    "genre" or "genres" or "categories" or "category")
+                {
+                    return true;
+                }
+            }
         }
 
         var query = uri.Query;
@@ -2486,12 +2867,38 @@ public static partial class PcTools
         foreach (var part in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             var key = part.Split('=', 2)[0].Trim().ToLowerInvariant();
-            if (key is "keyword" or "keywords" or "q" or "query" or "search" or "s" or "find" or "term" or "filter")
+            if (key is "keyword" or "keywords" or "key" or "q" or "query" or "search" or "search_query" or
+                "searchq" or "searchterm" or "search_term" or "s" or "find" or "term" or "terms" or
+                "filter" or "filters" or "facet" or "facets" or "category" or "categories" or
+                "tag" or "tags" or "genre" or "genres" or "sort" or "order" or "orderby")
             {
                 return true;
             }
         }
         return false;
+    }
+
+    /// <summary>
+    /// Strict provenance follow-up for a task: web_fetch on a host this task already visited
+    /// is allowed only for URLs actually observed in this task (user text, bookmarks/history,
+    /// web_search results, or real page attempts). Refuses invented content slugs/routes;
+    /// unaffected when there is no live task tab (network chat) or on unvisited hosts.
+    /// </summary>
+    internal static string? ObservedTaskUrlConflict(string? url)
+    {
+        if (!Uri.TryCreate((url ?? "").Trim(), UriKind.Absolute, out var uri)) return null;
+        if (uri.Scheme is not ("http" or "https")) return null;
+        if (!HasLiveTaskTab()) return null;
+        var host = NormalizeVisitedHost(uri.Host);
+        if (host.Length == 0 || !TaskVisitedHosts.Contains(host)) return null;
+        var key = NormalizeObservedUrl(uri);
+        if (key.Length == 0) return null;
+        lock (TaskObservedUrlsLock)
+        {
+            if (TaskObservedUrls.Contains(key)) return null;
+        }
+        return $"Refused: do not guess or invent the page URL \"{uri.AbsoluteUri}\" on {host}. " +
+               "use the site's search box or a visible result link instead (or a URL supplied by the user or returned by web_search, list_bookmarks or list_history).";
     }
 
     /// <summary>

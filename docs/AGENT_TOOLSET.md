@@ -26,7 +26,8 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
 
 ## Toolset snapshot
 
-- Planning: `set_plan`, `update_plan`.
+- Planning: `set_plan`, `update_plan`, `set_candidates`, `candidate_result`
+  (candidate loop state is plan state; all are always advertised and free).
 - Files/folders: list/find/search/read/info + write/append/edit/copy/move/delete/
   create_directory/download/open (`open_file`).
 - PC/windows/input/media: system/process/display/window tools, screenshots,
@@ -82,9 +83,11 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
   Engines, Resources and Training folders. Mutating tools, `run_macro` and
   `list_macros` are never offered/executed there.
 - Browser task-tab guard (only the task's own tab), own-window guard, chrome
-  guard, address-bar refusal, guessed search URL refusal, loading gate, stale
-  view/crop conflicts, and confirmation revalidation (`RestoreAndRevalidate`)
-  run in `ChatController`/`PcTools.Agent`.
+  guard, address-bar refusal, guessed search/filter URL refusal for both
+  `open_url` and `web_fetch` (`GuessedSearchUrlConflict`), observed-URL
+  provenance on task-visited hosts (`ObservedTaskUrlConflict`: per-task observed
+  URLs only), loading gate, stale view/crop conflicts, and confirmation
+  revalidation (`RestoreAndRevalidate`) run in `ChatController`/`PcTools.Agent`.
 
 ## Loop circuit-breaker and guards
 
@@ -97,6 +100,12 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
   a fresh screenshot/plan change re-arms it.
 - Blind-hop + unverified navigation + step-done blockers + bounded navigation
   retries; repeated site search ledger (`MaxTaskSearchesPerSite = 2`).
+- Candidate loop guards: per-candidate same-host attempt budget
+  (`MaxCandidateHostAttempts = 3`) with refusal recovery text (verify success
+  or call `candidate_result(status='failed')` to advance), and
+  exhausted-candidate blocking that refuses further navigation/`web_fetch`
+  ("all candidates exhausted — do not retry, report what was tried") until
+  `set_candidates` starts a new list.
 - Stall warning at `StallWarningThreshold = 3` consecutive failed/refused
   calls with no progress; stall stop at `StallStopThreshold = 5`
   (`LastReplyStalled`) and keeps its compact continuation summary.
@@ -104,7 +113,9 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
   (`MaxCutoffContinuations = 3`), inactivity deadline (no-progress reset only
   on real progress), context compaction (`CompactionThreshold = 0.65`, kept
   recent results, 300-char compacted results), duplicate plan status not
-  counted as progress.
+  counted as progress. Continuation summaries include the candidate ledger and
+  preserve the active candidate index (resume the same candidate; do not
+  restart finished candidates).
 - On small/medium context windows (e.g. 16k), `FitToolsToContext` shortens tool
   descriptions (`ToolSchemaBudgetFraction = 0.35`) while keeping every tool
   name/parameter schema.
@@ -116,6 +127,12 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
   from the real action trace (macro steps preferred), merged by template key
   (`SuccessCount`, examples), noise-filtered, draft/established TTL 14/30 days,
   GC caps `MaxSkills=200`/`MaxReflections=300`, injection capped at 1500 chars.
+- Generic candidate playbook (`generic.candidate_backtrack`): promoted only on
+  verified success after a failed/blocked/skipped `candidate_result` transition
+  followed by success (failures/timeouts never promote); merged by template
+  key; retrieved via `HasCandidateLoopCues` list/fallback cues alongside at
+  most one site-specific skill; the baseline candidate playbook is included in
+  `BuildToolHint`.
 - `LogCondenser` condenses UI/export logs (~512-char lines, progress/repeat
   collapsing) while keeping errors/refusals/outcomes/training/confirmations;
   typed text and clipboard contents are never logged.

@@ -58,7 +58,7 @@
                 <Border Style="{StaticResource AppCard}">
                     <StackPanel>
                         <Grid Margin="0,0,0,4">
-                            <TextBlock Text="App Status" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
+                            <TextBlock Text="APP STATUS" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
                             <Border HorizontalAlignment="Right" VerticalAlignment="Center" Background="{DynamicResource SuccessPillBrush}" CornerRadius="10" Padding="9,3">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                     <Ellipse Width="8" Height="8" Fill="{DynamicResource SuccessBrush}" VerticalAlignment="Center" />
@@ -88,7 +88,7 @@
                 <Border Style="{StaticResource AppCard}">
                     <StackPanel>
                         <Grid Margin="0,0,0,4">
-                            <TextBlock Text="Engine / Remote API" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
+                            <TextBlock Text="ENGINE / REMOTE API" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
                             <Border x:Name="EngineStatePill" HorizontalAlignment="Right" VerticalAlignment="Center" Background="{DynamicResource ErrorPillBrush}" CornerRadius="10" Padding="9,3">
                                 <TextBlock x:Name="EngineStatePillText" Text="Stopped" Foreground="{DynamicResource DangerBrush}" FontSize="11" FontWeight="SemiBold" />
                             </Border>
@@ -111,7 +111,7 @@
                 <Border Style="{StaticResource AppCard}">
                     <StackPanel>
                         <Grid Margin="0,0,0,4">
-                            <TextBlock Text="Network Chat" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
+                            <TextBlock Text="NETWORK CHAT" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
                             <Border x:Name="NetworkOnlinePill" HorizontalAlignment="Right" VerticalAlignment="Center" Background="{DynamicResource SuccessPillBrush}" CornerRadius="10" Padding="9,3">
                                 <TextBlock x:Name="NetworkOnlinePillText" Text="Online Mode: ON" Foreground="{DynamicResource SuccessBrush}" FontSize="11" FontWeight="SemiBold" />
                             </Border>
@@ -166,7 +166,7 @@
                 <Border Style="{StaticResource AppCard}">
                     <StackPanel>
                         <Grid Margin="0,0,0,2">
-                            <TextBlock Text="PC Environment" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
+                            <TextBlock Text="PC ENVIRONMENT" Style="{StaticResource SectionLabel}" FontSize="14" VerticalAlignment="Center" />
                         </Grid>
                         <!-- One continuous list: the hardware specs (OS/CPU/GPU/RAM/storage)
                              first, then the live session facts (machine/time, displays,

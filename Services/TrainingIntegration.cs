@@ -77,6 +77,11 @@ public static class TrainingIntegration
                 log?.Invoke($"[app] training: matched skill {skill.IntentKey} (success x{skill.SuccessCount})");
             }
 
+            if (injection.PlaybookSkill is { } playbook)
+            {
+                log?.Invoke($"[app] training: matched generic playbook {playbook.IntentKey} (success x{playbook.SuccessCount})");
+            }
+
             if (injection.Reflections.Count > 0)
             {
                 log?.Invoke($"[app] training: matched {injection.Reflections.Count} reflection(s)");
@@ -442,6 +447,22 @@ public static class TrainingIntegration
                 log?.Invoke($"[app] training: recorded reflection for {result.Reflection.IntentKey}");
             }
 
+            if (outcome.Kind == OutcomeKind.VerifiedSuccess && UsedCandidateBacktracking(evidence))
+            {
+                var playbookResult = store.RecordOutcome(BuildCandidatePlaybookOutcome());
+                if (playbookResult.Skill is { } playbookSkill)
+                {
+                    if (playbookSkill.SuccessCount > 1)
+                    {
+                        log?.Invoke($"[app] training: merged generic playbook {TrainingStore.GenericCandidatePlaybookKey} (success x{playbookSkill.SuccessCount})");
+                    }
+                    else
+                    {
+                        log?.Invoke($"[app] training: promoted generic playbook {TrainingStore.GenericCandidatePlaybookKey}");
+                    }
+                }
+            }
+
             var gc = store.RunGc();
             var deletedFailures = removedOnWrite + gc.ReflectionsRemoved;
             if (deletedFailures > 0)
@@ -461,6 +482,86 @@ public static class TrainingIntegration
             log?.Invoke($"[app] training: record failed: {ex.Message}");
             return new TrainingRecordResult(null, null, false, false);
         }
+    }
+
+    /// <summary>
+    /// True when the trace shows a candidate list started, at least one failed/blocked/skipped
+    /// candidate_result, and a later candidate_result success (candidate backtracking).
+    /// </summary>
+    public static bool UsedCandidateBacktracking(TrainingTaskEvidence? evidence)
+    {
+        var trace = evidence?.ActionTrace;
+        if (trace is null || trace.Count == 0) return false;
+        var sawSetCandidates = false;
+        var sawFailureTransition = false;
+        foreach (var step in trace)
+        {
+            var tool = (step.Tool ?? "").Trim();
+            if (tool.Equals("set_candidates", StringComparison.OrdinalIgnoreCase))
+            {
+                sawSetCandidates = true;
+                continue;
+            }
+
+            if (!tool.Equals("candidate_result", StringComparison.OrdinalIgnoreCase)) continue;
+            var args = step.Arguments ?? "";
+            var failed = args.Contains("status=failed", StringComparison.OrdinalIgnoreCase) ||
+                         args.Contains("status=blocked", StringComparison.OrdinalIgnoreCase) ||
+                         args.Contains("status=skipped", StringComparison.OrdinalIgnoreCase);
+            if (failed)
+            {
+                sawFailureTransition = true;
+                continue;
+            }
+
+            if (args.Contains("status=success", StringComparison.OrdinalIgnoreCase) && sawFailureTransition)
+            {
+                return sawSetCandidates;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Site-agnostic candidate playbook record: canonical steps and gotchas only, no
+    /// site/anime/bookmark entities. Merged under generic.candidate_backtrack on success.
+    /// </summary>
+    public static TaskOutcome BuildCandidatePlaybookOutcome()
+    {
+        return new TaskOutcome
+        {
+            Kind = OutcomeKind.VerifiedSuccess,
+            Reason = FailureReason.Actionable,
+            TemplateKey = TrainingStore.GenericCandidatePlaybookKey,
+            Title = "Candidate backtrack",
+            TaskPattern = "",
+            Tags = new List<string> { "candidates", "backtrack", "playbook" },
+            Preconditions = new List<string>
+            {
+                "Request involves trying items from a list (bookmarks, results, options, files, sites)"
+            },
+            ActionSteps = new List<SkillActionStep>
+            {
+                new() { Tool = "set_candidates", ArgumentsTemplate = "candidates={candidate_list}", Verify = "ordered candidates recorded; first candidate active" },
+                new() { Tool = "attempt", ArgumentsTemplate = "active_candidate={active_candidate}", Verify = "candidate result verified from screen/result" },
+                new() { Tool = "candidate_result", ArgumentsTemplate = "status=success|failed|blocked|skipped; note={result_note}", Verify = "failed/blocked/skipped advances to returned next candidate; success or exhaustion stops the loop" }
+            },
+            Verifier = new List<string>
+            {
+                "Active candidate result verified before reporting",
+                "Failed/blocked/skipped candidate never retried",
+                "Success or exhaustion ends the candidate loop"
+            },
+            Gotchas = new List<string>
+            {
+                "do not invent search/filter URLs; use visible site search",
+                "never retry a failed candidate; move to the returned next candidate",
+                "stop on success or exhaustion; report what was tried"
+            },
+            Evidence = "Structured candidate loop evidence: failed/blocked transition followed by verified success",
+            SourceEvidence = "candidate_result failed/blocked followed by verified success"
+        };
     }
 
     public static TaskOutcome? BuildOutcome(TrainingTaskEvidence evidence)

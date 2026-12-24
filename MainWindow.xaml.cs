@@ -19,6 +19,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using LocalAiServer.Models;
 using LocalAiServer.Services;
+using LocalAiServer.Services.Harness.ImageGen;
 using Microsoft.Win32;
 
 namespace LocalAiServer;
@@ -687,8 +688,9 @@ public partial class MainWindow : Window
         _ => false
     };
 
-    // Wheel over any card control (text box, combo box, ...) scrolls the page, so cards
-    // below the fold are always reachable; a scrollable text box keeps its own wheel first.
+    // Wheel over card pages scrolls the page so cards below the fold are always reachable;
+    // a drop-down keeps the wheel to scroll its own items, and a scrollable multiline text
+    // box keeps it first.
     private void PageScrollViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
         if (sender is ScrollViewer viewer) ResponsiveCardPanel.HandleMouseWheel(viewer, e);
@@ -1026,7 +1028,6 @@ public partial class MainWindow : Window
         var remoteSettings = _settingsService.Settings;
         if (remoteSettings.IsRemoteMode)
         {
-            PortBox.Text = "(remote)";
             var reason = ChatTargetResolver.UnavailableReason(remoteSettings, localRunning: true);
             var host = "";
             try { host = new Uri(ChatTargetResolver.Resolve(remoteSettings, 0, "").BaseUrl).Host; } catch { /* keep empty */ }
@@ -1106,7 +1107,7 @@ public partial class MainWindow : Window
         ToggleBtn.IsEnabled = canStart;
         ToggleBtn.ToolTip = isUp || canStart
             ? null
-            : "Select a model first (use Download next to AI engine in the AI panel).";
+            : "Select a model first (use Download in Models & Connection in the AI panel).";
         UpdateEngineSettingsLock();
     }
 
@@ -1310,34 +1311,8 @@ public partial class MainWindow : Window
             UpdateEngineAvailabilityUi();
             UpdateServerUi();
 
-            var remoteSettings = _settingsService.Settings;
-            if (remoteSettings.IsRemoteMode)
-            {
-                var remoteItems = (remoteSettings.RemoteModelCache ?? new List<string>())
-                    .Where(m => !string.IsNullOrWhiteSpace(m))
-                    .Select(m => new ModelItem { Path = m, Display = m })
-                    .ToList();
-                if (!string.IsNullOrWhiteSpace(remoteSettings.RemoteModel) &&
-                    !remoteItems.Any(i => string.Equals(i.Path, remoteSettings.RemoteModel, StringComparison.OrdinalIgnoreCase)))
-                {
-                    remoteItems.Insert(0, new ModelItem { Path = remoteSettings.RemoteModel, Display = remoteSettings.RemoteModel });
-                }
-
-                ModelCombo.ItemsSource = remoteItems;
-                var remoteSelected = remoteItems.FirstOrDefault(i =>
-                    string.Equals(i.Path, remoteSettings.RemoteModel, StringComparison.OrdinalIgnoreCase));
-                _suppressAutoLoad = true;
-                try { ModelCombo.SelectedItem = remoteSelected; }
-                finally { _suppressAutoLoad = false; }
-
-                NoModelsHint.Text = "No remote models cached yet. Open Settings → AI settings, check the API key, and press Refresh (or type a model id manually).";
-                NoModelsHintBorder.Visibility = remoteItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-                UpdateModelPlaceholder();
-                UpdateServerUi();
-                UpdateNoModelBanner();
-                return;
-            }
-
+            // The Local Engine card always shows the locally detected models, even while
+            // the Remote API source is active (remote models live in RemoteModelCombo).
             var settings = _settingsService.Settings;
             var descriptor = EngineCatalog.Get(settings.EngineKindValue);
             var items = new List<ModelItem>();
@@ -1441,20 +1416,6 @@ public partial class MainWindow : Window
         if (ModelCombo.SelectedItem is not ModelItem item) return;
 
         var settings = _settingsService.Settings;
-
-        if (settings.IsRemoteMode)
-        {
-            settings.RemoteModel = item.Path;
-            settings.RemoteModelCache ??= new List<string>();
-            if (!settings.RemoteModelCache.Contains(item.Path)) settings.RemoteModelCache.Add(item.Path);
-            _settingsService.Save();
-            AutoTuneLocalLaunch(settings, modelPath: null);
-            LoadSettingsIntoPanel();
-            UpdateServerUi();
-            _chatController.RefreshAvailability();
-            return;
-        }
-
         var modelChanged = !string.Equals(settings.LastModelPath, item.Path, StringComparison.OrdinalIgnoreCase);
 
         settings.LastModelPath = item.Path;
@@ -1464,7 +1425,8 @@ public partial class MainWindow : Window
         UpdateServerUi();
 
         // Picking another model while the server is up loads it right away - no terminal needed.
-        if (!_suppressAutoLoad && modelChanged && _server.State is ServerState.Running or ServerState.Starting)
+        if (!settings.IsRemoteMode &&
+            !_suppressAutoLoad && modelChanged && _server.State is ServerState.Running or ServerState.Starting)
         {
             _ = ReloadModelAsync(item.Path);
         }
@@ -1525,19 +1487,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RefreshModels_Click(object sender, RoutedEventArgs e)
-    {
-        if (_settingsService.Settings.IsRemoteMode)
-        {
-            _ = RefreshRemoteModelsAsync(testOnly: false);
-            return;
-        }
-        _ = RefreshModelsAsync();
-    }
-
     /// <summary>
-    /// Download (next to the AI engine picker, Local source only): opens the model
-    /// browser for the selected engine (Basalt/llama.cpp), where "Recommended"
+    /// Download button in the Local Engine card: refreshes model detection, then opens
+    /// the model browser for the selected engine (Basalt/llama.cpp), where "Recommended"
     /// shortlists the model that best fits this PC's RAM/VRAM and the selected model is
     /// downloaded into the Models folder. A successfully downloaded model is selected in
     /// the model picker afterwards (which reloads it if the server is running).
@@ -1545,7 +1497,9 @@ public partial class MainWindow : Window
     private async void DownloadModels_Click(object sender, RoutedEventArgs e)
     {
         var settings = _settingsService.Settings;
-        if (settings.IsRemoteMode) return;
+
+        // Clicking Download refreshes model detection as well as opening the download page.
+        await RefreshModelsAsync();
 
         var kind = EngineCombo.SelectedItem is EngineChoice { Kind: { } selectedKind }
             ? selectedKind
@@ -2057,7 +2011,7 @@ public partial class MainWindow : Window
 
         if (scrollToInstall)
         {
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => EngineInstallCard.BringIntoView()));
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => LocalEngineCard.BringIntoView()));
         }
     }
 
@@ -2143,17 +2097,15 @@ public partial class MainWindow : Window
     private void OpenInstallGuide_Click(object sender, RoutedEventArgs e) => ShowAiPanel(scrollToInstall: true);
 
     /// <summary>
-    /// Reflects which of the engines offered on About are already available on
-    /// this PC. Installed engines offer Uninstall; the others offer Install.
+    /// Reflects whether the engine selected in the AI engine dropdown is installed on
+    /// this PC. The button next to the dropdown offers Install when the selected engine
+    /// is missing and Uninstall when it is installed.
     /// </summary>
     private void RefreshEngineInstallUi()
     {
         var settings = _settingsService.Settings;
         var hardware = PcHardware.Detect();
-        var basalt = IsEngineInstalled(InstallableEngine.Basalt, settings);
-        var llama = IsEngineInstalled(InstallableEngine.LlamaCpp, settings);
         var strataPath = StrataLocator.FindStrata(settings.EnginesFolder, settings.StrataExePath);
-        var strata = strataPath is not null;
         if (strataPath is not null &&
             !string.Equals(strataPath, settings.StrataExePath, StringComparison.OrdinalIgnoreCase))
         {
@@ -2161,18 +2113,36 @@ public partial class MainWindow : Window
             _settingsService.Save();
         }
 
-        if (BasaltBadgeText is not null)
-        {
-            BasaltBadgeText.Text = EngineInstallCatalog.BadgeFor(InstallableEngine.Basalt, hardware);
-            var issue = EngineInstallService.CheckBasaltCompatibility(hardware);
-            InstallBasaltButton.ToolTip = issue
-                ?? $"Install Basalt for {hardware.GpuName} (CUDA runtime libraries are installed automatically).";
-        }
+        var selectedKind = EngineCombo.SelectedItem is EngineChoice { Kind: { } kind }
+            ? kind
+            : settings.EngineKindValue;
+        var engine = ToInstallableEngine(selectedKind);
+        var installed = IsEngineInstalled(engine, settings);
+        SetInstallButton(EngineInstallButton, engine, installed);
 
-        SetInstallButton(InstallBasaltButton, InstallableEngine.Basalt, basalt);
-        SetInstallButton(InstallLlamaCppButton, InstallableEngine.LlamaCpp, llama);
-        SetInstallButton(InstallStrataButton, InstallableEngine.Strata, strata);
+        var name = EngineInstallCatalog.DisplayName(engine);
+        var issue = engine == InstallableEngine.Basalt
+            ? EngineInstallService.CheckBasaltCompatibility(hardware)
+            : null;
+        EngineInstallButton.ToolTip = issue
+            ?? (installed
+                ? $"Uninstall {name} from the Engines folder."
+                : $"Install {name} into the Engines folder.");
     }
+
+    private static InstallableEngine ToInstallableEngine(EngineKind kind) => kind switch
+    {
+        EngineKind.LlamaCpp => InstallableEngine.LlamaCpp,
+        EngineKind.Strata => InstallableEngine.Strata,
+        _ => InstallableEngine.Basalt
+    };
+
+    private static EngineKind ToEngineKind(InstallableEngine engine) => engine switch
+    {
+        InstallableEngine.LlamaCpp => EngineKind.LlamaCpp,
+        InstallableEngine.Strata => EngineKind.Strata,
+        _ => EngineKind.Basalt
+    };
 
     private static bool IsEngineInstalled(InstallableEngine engine, AppSettings settings) => engine switch
     {
@@ -2219,11 +2189,10 @@ public partial class MainWindow : Window
 
     private async void EngineAction_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string tag } ||
-            !Enum.TryParse<InstallableEngine>(tag, out var engine))
-        {
-            return;
-        }
+        var selectedKind = EngineCombo.SelectedItem is EngineChoice { Kind: { } kind }
+            ? kind
+            : _settingsService.Settings.EngineKindValue;
+        var engine = ToInstallableEngine(selectedKind);
 
         if (_engineOperationInProgress)
         {
@@ -2304,7 +2273,11 @@ public partial class MainWindow : Window
                 settings.StrataExePath = StrataLocator.FindStrata(root, null) ?? "";
             }
 
-            AlignEngineKindWithDetected(detected);
+            // The engine picked in the AI engine dropdown is the one that was just
+            // installed, so make it the active local engine.
+            var installedKind = ToEngineKind(engine);
+            settings.EngineKind = installedKind.ToString();
+            settings.Port = EngineCatalog.Get(installedKind).DefaultPort;
 
             _settingsService.Save();
             UpdateEngineAvailabilityUi(detected);
@@ -2444,6 +2417,7 @@ public partial class MainWindow : Window
         EnginesBrowseBtn.IsEnabled = false;
         EngineInstallStatusText.Visibility = Visibility.Visible;
         EngineInstallStatusText.Text = status;
+        UpdateEngineSettingsLock();
     }
 
     private void EndEngineOperation()
@@ -2454,6 +2428,7 @@ public partial class MainWindow : Window
         _engineInstallStopping = false;
         _engineInstallCts = null;
         RefreshEngineInstallUi();
+        UpdateEngineSettingsLock();
         EnginesFolderBox.IsEnabled = true;
         EnginesBrowseBtn.IsEnabled = true;
     }
@@ -2754,7 +2729,6 @@ public partial class MainWindow : Window
         ModelCombo.IsEnabled = !missing;
         // Managing the model folder and reading/exporting the log works without an engine
         // (and is exactly what you need while installing one), so these stay available.
-        RefreshModelsBtn.IsEnabled = true;
         OpenModelsFolderBtn.IsEnabled = true;
 
         MainChatView.NoEngineInstalled = missing;
@@ -2838,7 +2812,7 @@ public partial class MainWindow : Window
     /// Re-detects installed engines and refreshes the AI engine picker: when the stored
     /// engine is not installed, the first detected engine is selected automatically (and
     /// its settings saved). Called when the Local engine AI source is selected so the
-    /// engine picker always reflects the first engine detected as installed.
+    /// engine picker always reflects an engine installed on this PC.
     /// </summary>
     private void SyncDetectedEngineSelection()
     {
@@ -2847,46 +2821,56 @@ public partial class MainWindow : Window
         if (AlignEngineKindWithDetected(detected)) _settingsService.Save();
         var choices = EngineCatalog.SelectableEngines(detected);
 
-        if (choices.Count == 0)
-        {
-            if (EngineCombo.Items.Count != 1 ||
-                EngineCombo.Items[0] is not EngineChoice { Kind: null })
-            {
-                EngineCombo.Items.Clear();
-                EngineCombo.Items.Add(new EngineChoice { Label = "No engine installed" });
-                EngineCombo.SelectedIndex = 0;
-            }
-            UpdateEngineAvailabilityUi(detected);
-            return;
-        }
-
+        // The AI engine dropdown always lists every engine so an uninstalled one can be
+        // picked for installation. Rebuild it when it is missing entries.
         var listed = EngineCombo.Items.OfType<EngineChoice>().Select(c => c.Kind).ToList();
-        var inSync = listed.Count == choices.Count &&
-                     listed.SequenceEqual(choices.Select(k => (EngineKind?)k));
+        var allKinds = Enum.GetValues<EngineKind>();
+        var inSync = listed.Count == allKinds.Length &&
+                     listed.SequenceEqual(allKinds.Select(k => (EngineKind?)k));
         if (!inSync)
         {
-            EngineCombo.Items.Clear();
-            foreach (var kind in choices)
+            var wasLoading = _loadingSettings;
+            _loadingSettings = true;
+            try
             {
-                EngineCombo.Items.Add(new EngineChoice
+                EngineCombo.Items.Clear();
+                foreach (var kind in allKinds)
                 {
-                    Kind = kind,
-                    Label = EngineCatalog.Get(kind).DisplayName
-                });
+                    EngineCombo.Items.Add(new EngineChoice
+                    {
+                        Kind = kind,
+                        Label = EngineCatalog.Get(kind).DisplayName
+                    });
+                }
+            }
+            finally
+            {
+                _loadingSettings = wasLoading;
             }
         }
 
-        var selectedKind = EngineCatalog.ResolveSelection(settings.EngineKindValue, choices);
+        var selectedKind = EngineCatalog.ResolveSelection(settings.EngineKindValue, choices)
+                           ?? settings.EngineKindValue;
         var selectedItem = EngineCombo.Items
             .OfType<EngineChoice>()
             .FirstOrDefault(c => c.Kind == selectedKind)
             ?? EngineCombo.Items[0];
         if (!ReferenceEquals(EngineCombo.SelectedItem, selectedItem))
         {
-            EngineCombo.SelectedItem = selectedItem;
+            var wasLoading = _loadingSettings;
+            _loadingSettings = true;
+            try
+            {
+                EngineCombo.SelectedItem = selectedItem;
+            }
+            finally
+            {
+                _loadingSettings = wasLoading;
+            }
         }
 
         UpdateEngineAvailabilityUi(detected);
+        RefreshEngineInstallUi();
     }
 
     private void LoadSettingsIntoPanel()
@@ -2899,29 +2883,21 @@ public partial class MainWindow : Window
         var detected = EngineCatalog.Detect(settings);
         if (AlignEngineKindWithDetected(detected)) _settingsService.Save();
 
+        // The AI engine dropdown lists every installable engine so an uninstalled one can
+        // be selected and installed with the button next to it.
         EngineCombo.Items.Clear();
-        var choices = EngineCatalog.SelectableEngines(detected);
-        if (choices.Count == 0)
+        foreach (var kind in Enum.GetValues<EngineKind>())
         {
-            EngineCombo.Items.Add(new EngineChoice { Label = "No engine installed" });
-            EngineCombo.SelectedIndex = 0;
-        }
-        else
-        {
-            foreach (var kind in choices)
+            EngineCombo.Items.Add(new EngineChoice
             {
-                EngineCombo.Items.Add(new EngineChoice
-                {
-                    Kind = kind,
-                    Label = EngineCatalog.Get(kind).DisplayName
-                });
-            }
-            var selectedKind = EngineCatalog.ResolveSelection(settings.EngineKindValue, choices);
-            EngineCombo.SelectedItem = EngineCombo.Items
-                .OfType<EngineChoice>()
-                .FirstOrDefault(c => c.Kind == selectedKind)
-                ?? EngineCombo.Items[0];
+                Kind = kind,
+                Label = EngineCatalog.Get(kind).DisplayName
+            });
         }
+        EngineCombo.SelectedItem = EngineCombo.Items
+            .OfType<EngineChoice>()
+            .FirstOrDefault(c => c.Kind == settings.EngineKindValue)
+            ?? EngineCombo.Items[0];
 
         ModelsFolderBox.Text = SettingsService.DisplayPath(settings.ModelsFolder);
         EnginesFolderBox.Text = SettingsService.DisplayPath(settings.EnginesFolder);
@@ -2994,11 +2970,11 @@ public partial class MainWindow : Window
             ImageGenProviderCombo.Items.Add("Off");
             ImageGenProviderCombo.Items.Add("ComfyUI");
             ImageGenProviderCombo.Items.Add("OpenAI-compatible API");
-            ImageGenProviderCombo.Items.Add("Gemini");
         }
         ImageGenProviderCombo.SelectedIndex = ImageGenProviderIndex(settings.ImageGenProvider);
         ImageGenBaseUrlBox.Text = settings.ImageGenBaseUrl ?? "";
-        ImageGenModelBox.Text = settings.ImageGenModel ?? "";
+        PopulateImageGenModelCombo(settings.ImageGenModelCache, settings.ImageGenModel);
+        ImageGenStatusText.Text = "Press Refresh for models, or type one.";
         var imagePlainKey = RemoteApiKeyProtector.Unprotect(settings.ImageGenApiKeyProtected);
         ImageGenApiKeyBox.Password = imagePlainKey;
         ImageGenApiKeyTextBox.Text = imagePlainKey;
@@ -3018,33 +2994,25 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Shows/hides the remote profile in the AI panel. The local server settings are
-    /// merged into the AI SOURCE/Models panels: in Local mode the AI engine, model
-    /// picker, port, max context, temperature and max tokens show; in Remote mode
-    /// they hide (the folder settings in Settings → General and the other settings
-    /// apply in both modes).
+    /// Applies the active AI source (Local engine or Remote API) to the shared header and
+    /// AI panel. Both the Local Engine and Remote API cards always stay visible so either
+    /// profile can be viewed and edited regardless of the active source.
     /// </summary>
     private void UpdateAiSourceUi()
     {
         var remote = _settingsService.Settings.IsRemoteMode;
-        var remoteVisibility = remote ? Visibility.Visible : Visibility.Collapsed;
-        RemotePanel.Visibility = remoteVisibility;
-        RemoteModelsPanel.Visibility = remoteVisibility;
-        ToggleBtn.Visibility = remote ? Visibility.Collapsed : Visibility.Visible;
-        var localVisibility = remote ? Visibility.Collapsed : Visibility.Visible;
-        EngineLabel.Visibility = localVisibility;
-        EngineCombo.Visibility = localVisibility;
-        EngineGrid.Visibility = localVisibility;
+
+        // Both profile cards always show, independent of the AI source picked in Settings.
+        LocalEngineCard.Visibility = Visibility.Visible;
+        RemoteApiCard.Visibility = Visibility.Visible;
+        RemoteModelsPanel.Visibility = Visibility.Visible;
+        ModelSectionPanel.Visibility = Visibility.Visible;
+        LocalConnectionRow.Visibility = Visibility.Visible;
         DownloadModelsBtn.Visibility = Visibility.Visible;
-        ModelDownloadStatusText.Visibility = remote || string.IsNullOrWhiteSpace(ModelDownloadStatusText.Text)
+        ToggleBtn.Visibility = remote ? Visibility.Collapsed : Visibility.Visible;
+        ModelDownloadStatusText.Visibility = string.IsNullOrWhiteSpace(ModelDownloadStatusText.Text)
             ? Visibility.Collapsed
             : Visibility.Visible;
-        ModelSectionPanel.Visibility = localVisibility;
-        // ServerSectionHint removed; its text lives in the EngineCombo/PortBox tooltips.
-        PortLabel.Visibility = localVisibility;
-        PortBox.Visibility = localVisibility;
-        TempLabel.Visibility = localVisibility;
-        TempBox.Visibility = localVisibility;
         // The Engines, Models and Resources folders are app-wide settings independent
         // of the running engine / AI source, so they stay editable like Resources.
         ModelsFolderBox.IsEnabled = true;
@@ -3059,7 +3027,7 @@ public partial class MainWindow : Window
         TrainingClearBtn.IsEnabled = true;
         LogFolderBox.IsEnabled = true;
         LogBrowseBtn.IsEnabled = true;
-        PortBox.IsEnabled = !remote;
+        PortBox.IsEnabled = true;
         UpdateEngineSettingsLock();
         _chatController.RefreshAvailability();
         (System.Windows.Application.Current as App)?.Tray?.SetRemoteMode(remote);
@@ -3073,22 +3041,19 @@ public partial class MainWindow : Window
     /// </summary>
     private void UpdateEngineSettingsLock()
     {
-        var remote = _settingsService.Settings.IsRemoteMode;
-        var locked = !remote && _server.State is ServerState.Running or ServerState.Starting;
+        var locked = _server.State is ServerState.Running or ServerState.Starting;
 
-        EngineCombo.IsEnabled = !remote && !locked && HasEngineInstalled;
+        EngineCombo.IsEnabled = !locked && !_engineOperationInProgress;
         AiSourceCombo.IsEnabled = !locked;
 
         EngineCombo.ToolTip = locked
             ? "Stop the server to change the AI engine."
-            : !HasEngineInstalled
-                ? "No local AI engine installed. Use Local Engines above to install one."
-                : null;
+            : "Pick a local AI engine. Installed engines can be used right away; install or uninstall the selected engine with the button next to it.";
 
-        DownloadModelsBtn.IsEnabled = !remote && HasEngineInstalled;
+        DownloadModelsBtn.IsEnabled = HasEngineInstalled;
         DownloadModelsBtn.ToolTip = !HasEngineInstalled
-            ? "No local AI engine installed. Install one above to download models."
-            : "Browse and download models for the selected AI engine.";
+            ? "No local AI engine installed. Install one with the AI engine button first."
+            : "Open the model download page and refresh model detection for the selected AI engine.";
     }
 
     private void PopulateRemoteModelCombo(List<string>? models, string? selectedModel)
@@ -3347,7 +3312,14 @@ public partial class MainWindow : Window
         if (_loadingSettings) return;
         if (EngineCombo.SelectedItem is not EngineChoice { Kind: { } selectedKind }) return;
 
+        // Highlight whether the newly picked engine is installed (Install / Uninstall).
+        RefreshEngineInstallUi();
+
         var settings = _settingsService.Settings;
+        // Uninstalled engines are listed so they can be installed; do not switch the
+        // active local engine to one that is not on this PC yet.
+        if (!IsEngineInstalled(ToInstallableEngine(selectedKind), settings)) return;
+
         var kind = selectedKind.ToString();
         if (string.Equals(kind, settings.EngineKind, StringComparison.OrdinalIgnoreCase)) return;
 
@@ -3953,7 +3925,6 @@ public partial class MainWindow : Window
             "" => 0,
             "comfyui" => 1,
             "openai" => 2,
-            "gemini" => 3,
             _ => -1
         };
 
@@ -3962,7 +3933,6 @@ public partial class MainWindow : Window
         {
             1 => "comfyui",
             2 => "openai",
-            3 => "gemini",
             _ => "" // 0 = Off; -1 / out-of-range also maps to empty
         };
 
@@ -3970,7 +3940,7 @@ public partial class MainWindow : Window
     {
         var provider = (_settingsService.Settings.ImageGenProvider ?? "").Trim().ToLowerInvariant();
         var comfy = provider == "comfyui";
-        var remote = provider is "openai" or "gemini";
+        var remote = provider == "openai";
         ImageGenComfyPanel.Visibility = comfy ? Visibility.Visible : Visibility.Collapsed;
         ImageGenRemotePanel.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -3985,6 +3955,7 @@ public partial class MainWindow : Window
         {
             settings.ImageGenProvider = provider;
             _settingsService.Save();
+            ImageGenStatusText.Text = "Press Refresh for models, or type one.";
         }
         UpdateImageGenUi();
     }
@@ -3992,28 +3963,121 @@ public partial class MainWindow : Window
     private void ImageGenBaseUrlBox_LostFocus(object sender, RoutedEventArgs e)
     {
         if (_loadingSettings) return;
-        var settings = _settingsService.Settings;
-        var text = (ImageGenBaseUrlBox.Text ?? "").Trim();
-        if (!string.Equals(text, settings.ImageGenBaseUrl, StringComparison.Ordinal))
-        {
-            settings.ImageGenBaseUrl = text;
-            _settingsService.Save();
-        }
-        ImageGenBaseUrlBox.Text = text;
+        ApplyImageGenBaseUrl(ImageGenBaseUrlBox.Text);
     }
 
-    private void ImageGenModelBox_LostFocus(object sender, RoutedEventArgs e)
+    private void ApplyImageGenBaseUrl(string? text)
     {
-        if (_loadingSettings) return;
         var settings = _settingsService.Settings;
-        var text = (ImageGenModelBox.Text ?? "").Trim();
-        if (!string.Equals(text, settings.ImageGenModel, StringComparison.Ordinal))
+        var normalized = RemoteModelService.NormalizeBaseUrl(text);
+        if (normalized.Length == 0)
         {
-            settings.ImageGenModel = text;
+            ImageGenBaseUrlBox.Text = settings.ImageGenBaseUrl ?? "";
+            return;
+        }
+        if (!string.Equals(normalized, settings.ImageGenBaseUrl, StringComparison.Ordinal))
+        {
+            settings.ImageGenBaseUrl = normalized;
             _settingsService.Save();
         }
-        ImageGenModelBox.Text = text;
+        ImageGenBaseUrlBox.Text = normalized;
     }
+
+    private void PopulateImageGenModelCombo(List<string>? models, string? selectedModel)
+    {
+        ImageGenModelCombo.Items.Clear();
+        if (models is not null)
+        {
+            foreach (var model in models)
+            {
+                if (!string.IsNullOrWhiteSpace(model)) ImageGenModelCombo.Items.Add(model);
+            }
+        }
+        ImageGenModelCombo.Text = selectedModel ?? "";
+    }
+
+    private void ImageGenModelCombo_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyImageGenModel(ImageGenModelCombo.Text);
+    }
+
+    private void ApplyImageGenModel(string? text)
+    {
+        var settings = _settingsService.Settings;
+        var model = (text ?? "").Trim();
+        if (!string.Equals(model, settings.ImageGenModel, StringComparison.Ordinal))
+        {
+            settings.ImageGenModel = model;
+            _settingsService.Save();
+        }
+        ImageGenModelCombo.Text = model;
+    }
+
+    /// <summary>Saves whatever is currently typed in the image-generation controls (used before Refresh/Test).</summary>
+    private void ApplyImageGenControlsToSettings()
+    {
+        ApplyImageGenBaseUrl(ImageGenBaseUrlBox.Text);
+        ApplyImageGenApiKey(CurrentImageGenApiKeyText());
+        ApplyImageGenModel(ImageGenModelCombo.Text);
+    }
+
+    private void ImageGenRefreshModels_Click(object sender, RoutedEventArgs e) =>
+        _ = RefreshImageGenModelsAsync(testOnly: false);
+
+    private void ImageGenTest_Click(object sender, RoutedEventArgs e) =>
+        _ = RefreshImageGenModelsAsync(testOnly: true);
+
+    private async Task RefreshImageGenModelsAsync(bool testOnly)
+    {
+        if (_loadingSettings) return;
+        ApplyImageGenControlsToSettings();
+
+        var settings = _settingsService.Settings;
+        ImageGenRefreshModelsBtn.IsEnabled = false;
+        ImageGenTestBtn.IsEnabled = false;
+        var providerName = ImageGenProviderCombo.SelectedItem as string ?? "OpenAI-compatible API";
+        ImageGenStatusText.Text = $"Contacting {providerName}…";
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            var plainKey = RemoteApiKeyProtector.Unprotect(settings.ImageGenApiKeyProtected);
+            var baseUrl = string.IsNullOrWhiteSpace(settings.ImageGenBaseUrl)
+                ? OpenAiImageProvider.DefaultBaseUrl
+                : settings.ImageGenBaseUrl;
+            var models = await RemoteModelService.FetchModelsAsync(
+                baseUrl, plainKey, "Custom");
+            stopwatch.Stop();
+
+            settings.ImageGenModelCache = models;
+            if (string.IsNullOrWhiteSpace(settings.ImageGenModel) && models.Count > 0)
+            {
+                settings.ImageGenModel =
+                    models.FirstOrDefault(m => m.Contains("image", StringComparison.OrdinalIgnoreCase)) ??
+                    models[0];
+            }
+            _settingsService.Save();
+            PopulateImageGenModelCombo(models, settings.ImageGenModel);
+            ImageGenStatusText.Text = testOnly
+                ? $"OK: {models.Count} models in {stopwatch.ElapsedMilliseconds} ms."
+                : $"Loaded {models.Count} models.";
+            AppendLog($"[app] Image {(testOnly ? "connection test" : "model refresh")} OK: {models.Count} model(s) from {providerName} in {stopwatch.ElapsedMilliseconds} ms.");
+        }
+        catch (Exception ex)
+        {
+            stopwatch.Stop();
+            ImageGenStatusText.Text = ex.Message;
+            AppendLog($"[app] Image {(testOnly ? "connection test" : "model refresh")} failed: {ex.Message}");
+        }
+        finally
+        {
+            ImageGenRefreshModelsBtn.IsEnabled = true;
+            ImageGenTestBtn.IsEnabled = true;
+        }
+    }
+
+    private string CurrentImageGenApiKeyText() =>
+        ImageGenApiKeyTextBox.Visibility == Visibility.Visible ? ImageGenApiKeyTextBox.Text : ImageGenApiKeyBox.Password;
 
     private void ApplyImageGenApiKey(string? plainKey)
     {
@@ -4255,6 +4319,7 @@ public partial class MainWindow : Window
         settings.ImageGenProvider = defaults.ImageGenProvider;
         settings.ImageGenBaseUrl = defaults.ImageGenBaseUrl;
         settings.ImageGenModel = defaults.ImageGenModel;
+        settings.ImageGenModelCache = new List<string>(defaults.ImageGenModelCache);
         settings.ImageGenApiKeyProtected = defaults.ImageGenApiKeyProtected;
         settings.AllowBrowserPcRead = defaults.AllowBrowserPcRead;
         settings.WebChatPort = defaults.WebChatPort;
