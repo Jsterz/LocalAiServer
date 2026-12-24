@@ -13,6 +13,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using LocalAiServer.Models;
+using Harness = LocalAiServer.Services.Harness;
 
 namespace LocalAiServer.Services;
 
@@ -90,7 +91,7 @@ internal static class ImageCostRegistry
 /// Talks to an OpenAI-compatible /v1/chat/completions endpoint (the local engine on
 /// 127.0.0.1, or a remote cloud provider, see <see cref="ChatTargetResolver"/>) and streams tokens.
 /// </summary>
-public sealed class ChatClient : IDisposable
+public sealed class ChatClient : Harness.IChatModelClient, IDisposable
 {
     // Dependent tool rounds per reply (open -> wait -> act -> verify chains) before
     // a final tool-less round forces the answer. Agent tasks plan + verify, so they
@@ -214,7 +215,7 @@ public sealed class ChatClient : IDisposable
         "display_info", "list_windows", "get_volume", "screenshot", "screenshot_blocks"
     };
 
-    private const string VisionTierGuidance =
+    internal const string VisionTierGuidance =
         "Vision tiers: (1) take an overview screenshot first; (2) use screenshot with crop_* (or a chained view_id) " +
         "for one small control/label; (3) use screenshot_blocks when the overview is too small/ambiguous or when " +
         "scanning several areas/items. For a block scan, use each block's own view_id for click_at/scroll_at/mouse_move; " +
@@ -233,64 +234,6 @@ public sealed class ChatClient : IDisposable
 
     private static readonly object[] PcToolDefinitions =
     [
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "system_info",
-                description = "Get detailed specifications of the user's PC: operating system, CPU, RAM (total, free and modules), GPU(s) including NVIDIA VRAM, motherboard, BIOS, disks and drive free space, and uptime. Use this whenever the user asks about this computer's hardware or specifications.",
-                parameters = new { type = "object", properties = new { } }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "list_directory",
-                description = "List the files and folders in a directory on the user's PC.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new { path = new { type = "string", description = "Folder path (default: the user profile folder)" } }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "find_files",
-                description = "Search a folder tree on the user's PC for files whose names match a pattern such as '*.pdf' or '*report*'.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        folder = new { type = "string", description = "Folder to search in" },
-                        pattern = new { type = "string", description = "File name pattern, e.g. *.pdf or *report*" }
-                    },
-                    required = new[] { "folder", "pattern" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "read_text_file",
-                description = "Read the text content of a text file on the user's PC (notes, code, logs, config).",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new { path = new { type = "string", description = "Full path of the text file" } },
-                    required = new[] { "path" }
-                }
-            }
-        },
         new
         {
             type = "function",
@@ -325,208 +268,6 @@ public sealed class ChatClient : IDisposable
                         media_only = new { type = "boolean", description = "True to return only known music/video streaming sites (YouTube, Spotify, SoundCloud, etc.)" },
                         limit = new { type = "number", description = "Maximum results (default 30, max 300)" }
                     }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "get_file_info",
-                description = "Get metadata for one file or folder on the user's PC: full path, size, created/modified/accessed timestamps, attributes and read-only state. READ-ONLY.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new { path = new { type = "string", description = "Full path of the file or folder" } },
-                    required = new[] { "path" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "search_text_files",
-                description = "Search the text contents of files under a folder on the user's PC and return matching file:line snippets. Use this to find code, logs, notes or configuration by content before reading whole files; results are bounded. READ-ONLY.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        folder = new { type = "string", description = "Folder to search recursively" },
-                        query = new { type = "string", description = "Text to find in file contents" },
-                        pattern = new { type = "string", description = "Optional file name wildcard, e.g. *.cs or *.log (default *)" },
-                        max_results = new { type = "integer", description = "Maximum matching lines to return (default 50, max 200)" },
-                        case_sensitive = new { type = "boolean", description = "True for a case-sensitive search (default false)" }
-                    },
-                    required = new[] { "folder", "query" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "list_processes",
-                description = "List running processes on the user's PC with PID, process name, memory use and main window title when present, ordered by memory use. Optionally filter by process name (e.g. 'chrome'). READ-ONLY.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        name = new { type = "string", description = "Optional process name filter (case-insensitive)" },
-                        limit = new { type = "integer", description = "Maximum processes to list (default 50, max 200)" }
-                    }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "write_text_file",
-                description = "Create a new text file or completely overwrite an existing one with the given content. The user is asked to confirm before anything is written.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        path = new { type = "string", description = "Full path of the file to create or overwrite" },
-                        content = new { type = "string", description = "The full text content to write" }
-                    },
-                    required = new[] { "path", "content" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "edit_text_file",
-                description = "Replace an exact snippet of text in an existing file. old_text must occur exactly once in the file. The user is asked to confirm before editing.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        path = new { type = "string", description = "Full path of the file to edit" },
-                        old_text = new { type = "string", description = "The exact text to find and replace" },
-                        new_text = new { type = "string", description = "The text to replace it with" }
-                    },
-                    required = new[] { "path", "old_text", "new_text" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "create_directory",
-                description = "Create a folder (including parent folders) on the user's PC. The user is asked to confirm before creating it.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new { path = new { type = "string", description = "Full path of the folder to create" } },
-                    required = new[] { "path" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "copy_file",
-                description = "Copy a file to a new location on the user's PC. Fails if the destination exists unless overwrite is true. The user is asked to confirm first.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        source = new { type = "string", description = "Full path of the existing source file" },
-                        destination = new { type = "string", description = "Full path of the copy to create" },
-                        overwrite = new { type = "boolean", description = "True to replace an existing destination file (default false)" }
-                    },
-                    required = new[] { "source", "destination" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "move_file",
-                description = "Move or rename a file on the user's PC. Fails if the destination exists unless overwrite is true. The user is asked to confirm first.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        source = new { type = "string", description = "Full path of the existing source file" },
-                        destination = new { type = "string", description = "New full path (folder and file name)" },
-                        overwrite = new { type = "boolean", description = "True to replace an existing destination file (default false)" }
-                    },
-                    required = new[] { "source", "destination" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "append_text_file",
-                description = "Append text to the end of a file on the user's PC, creating the file and parent folders if needed. The user is asked to confirm before appending.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        path = new { type = "string", description = "Full path of the file" },
-                        content = new { type = "string", description = "Text to append" }
-                    },
-                    required = new[] { "path", "content" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "delete_file",
-                description = "Permanently delete a file from the user's PC. The user is asked to confirm before anything is deleted.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new { path = new { type = "string", description = "Full path of the file to delete" } },
-                    required = new[] { "path" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "download_file",
-                description = "Download a file from a URL to a destination path on the user's PC. If url is omitted, generates a random 1 MiB test file at the destination instead. The user is asked to confirm before downloading.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        url = new { type = "string", description = "The URL to download (omit to generate a 1 MiB test file)" },
-                        destination = new { type = "string", description = "Full path where the file should be saved" }
-                    },
-                    required = new[] { "destination" }
                 }
             }
         },
@@ -574,21 +315,6 @@ public sealed class ChatClient : IDisposable
             type = "function",
             function = new
             {
-                name = "open_file",
-                description = "Open a local file or folder on the user's PC with its default Windows application (for example a document in its editor or a folder in File Explorer). The user is asked to confirm before opening.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new { path = new { type = "string", description = "Full path of the file or folder to open" } },
-                    required = new[] { "path" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
                 name = "run_command",
                 description = "Run a PowerShell command on the user's PC and return its output (exit code, stdout, stderr; 120 second timeout). Use for tasks no other tool covers. The user is asked to confirm the exact command before it runs. Do not use PowerShell/UIA scripts to close browser tabs or windows (Stop-Process, taskkill, CloseMainWindow, SendKeys, ctrl+w and similar are refused); to close the assistant's browser tab call key_press 'ctrl+w' instead.",
                 parameters = new
@@ -615,29 +341,6 @@ public sealed class ChatClient : IDisposable
                         monitor = new { type = "string", description = "Which physical monitor to watch/screenshot: 'primary', '1', '2', … or 'virtual' for all monitors (default: the monitor of your last screenshot, else primary). Use the live Display layout from the PC environment: the numbers are app monitor numbers (Screen order), not Windows Settings display numbers; relative positions/orientations and both numbers are listed there." }
                     },
                     required = new[] { "seconds" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "screenshot",
-                description = "Take a screenshot and look at it (the image is returned to you to see). Every screenshot and action result returns a view_id bound to its region, crop, physical bounds, target window, task epoch and selected-tab identity. Call this before clicking anything and after actions that change the screen, to verify the result. Coordinates for click_at/scroll_at are normalized 0-1000 across the returned image and MUST be passed with that image's view_id: a newer screenshot/action image makes older view_ids stale and they are rejected (an older crop/view is never silently reused). Before choosing a monitor, read the live Display layout in the PC environment (it lists every monitor's app number, relative position, orientation, resolution, and Windows display number; do not assume a 3-monitor or portrait layout). Use monitor to target one physical display ('primary', '1', '2', ... for the 2nd monitor, etc., see display_info for the layout) or region 'virtual' for all monitors at once. The default is the PRIMARY monitor only: if the app/window you need is not visible there, it is most likely on another monitor (or behind this app), NOT failed to open - use open_url/open_application's reported monitor, or check list_windows (each window is labelled with its monitor) and display_info, activate the window, and screenshot its monitor. To read a small control (a dropdown label, a bookmark name), pass crop_x/crop_y/crop_width/crop_height (normalized 0-1000 over the chosen monitor) to get a zoomed view; the zoom/crop belongs to that returned view_id, so pass the view_id with click_at/scroll_at and omit crop_* (conflicting crop_* values are rejected). For a chained zoom (a tighter crop of the current image), pass view_id (the parent screenshot's view_id) together with crop_x/crop_y/crop_width/crop_height normalized 0-1000 over that parent view; the result carries a fresh view_id and parent_view_id, and stale/unknown parent view_ids are rejected. The overview is downscaled to a token-light cap while crops are taken from the native bitmap and upscaled within the cap. " + VisionTierGuidance,
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        region = new { type = "string", description = "Legacy screen choice: 'primary' (default) or 'virtual' (all monitors). Ignored when monitor is given." },
-                        monitor = new { type = "string", description = "Which physical monitor: 'primary', '1', '2', … (1 = first/primary monitor; app monitor numbers, not Windows display numbers - see the live Display layout). Takes precedence over region." },
-                        view_id = new { type = "string", description = "Optional parent view_id for chained zoom: with crop_*, the crop is normalized 0-1000 over that parent view's bounds instead of the full monitor. Stale/unknown view_ids are rejected. Omit for a normal screenshot." },
-                        crop_x = new { type = "number", description = "Optional zoom crop: left edge, normalized 0-1000 over the chosen monitor (omit all crop_* for a full-monitor screenshot)" },
-                        crop_y = new { type = "number", description = "Optional zoom crop: top edge, normalized 0-1000 over the chosen monitor" },
-                        crop_width = new { type = "number", description = "Optional zoom crop: width in normalized units (default: to the monitor's right edge)" },
-                        crop_height = new { type = "number", description = "Optional zoom crop: height in normalized units (default: to the monitor's bottom edge)" }
-                    }
                 }
             }
         },
@@ -864,26 +567,6 @@ public sealed class ChatClient : IDisposable
             type = "function",
             function = new
             {
-                name = "display_info",
-                description = "Describe the PC's displays (every monitor: number, primary flag, resolution, position, working area), the default audio output and its current volume/mute, and the default browser. Use before moving windows/fullscreening anything on a multi-monitor setup, or before setting volume.",
-                parameters = new { type = "object", properties = new { } }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "list_windows",
-                description = "List the visible top-level windows on this PC (title, app/pid, position/size, state, which is active, and which monitor). Minimized windows are listed with the monitor they will restore on. Identify windows by title (the numbering can change as windows open/close). Use it before activate_window/move_window/set_window_state, or to check what is already open.",
-                parameters = new { type = "object", properties = new { } }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
                 name = "activate_window",
                 description = "Bring a window to the front and give it keyboard focus; a minimized window is restored first (and the result says which monitor it is on). Identify it by the title text list_windows showed (or its 1-based number). For a browser window, activating is safe: a minimized browser gets a dedicated NEW TAB for this task automatically (so the page the user already had open is never used), and a visible browser's existing tab is reported as protected - create the task tab with open_url or key_press 'ctrl+t' before clicking or typing there. The user confirms first.",
                 parameters = new
@@ -956,16 +639,6 @@ public sealed class ChatClient : IDisposable
             type = "function",
             function = new
             {
-                name = "get_volume",
-                description = "Get the default audio output's current master volume (0-100 percent) and mute state.",
-                parameters = new { type = "object", properties = new { } }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
                 name = "set_volume",
                 description = "Set the default audio output's master volume to an exact percent (0-100; e.g. 2 for a quiet 2%). Use ONLY when the user explicitly asked to change the volume in this request - never change volume as an unrequested finishing step. The user confirms first.",
                 parameters = new
@@ -1020,44 +693,8 @@ public sealed class ChatClient : IDisposable
                     required = new[] { "query" }
                 }
             }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "list_macros",
-                description = "List built-in task macros with names, argument hints and confirmation policy. Read-only; call before run_macro when unsure of a macro name or its arguments.",
-                parameters = new { type = "object", properties = new { } }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "run_macro",
-                description = "Run a built-in deterministic task macro by name (for example open_bookmark, open_history, play_playlist, search_and_open, news_brief, reminder_create/reminder_list/reminder_delete, open_settings_page, clipboard_copy/clipboard_read, notification_show). Pass arguments as a JSON object string (for example name play_playlist with arguments {\"name\":\"anime playlist\",\"site\":\"youtube\"}). Mutating macros follow normal confirmation; sensitive/always-ask macros confirm every time. Call list_macros for names and argument hints.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        name = new { type = "string", description = "Macro name from list_macros" },
-                        arguments = new { type = "string", description = "JSON object string of macro arguments, for example {\"query\":\"anime\"}" }
-                    },
-                    required = new[] { "name" }
-                }
-            }
         }
     ];
-
-    // Read-only subset of the PC tools offered to network chat (see BrowserReadToolNames).
-    private static readonly object[] BrowserReadToolDefinitions =
-        SelectTools(PcToolDefinitions, BrowserReadToolNames);
-
-    private static object[] SelectTools(object[] source, IReadOnlySet<string> names) =>
-        source.Where(tool => ToolNameOf(tool) is { } name && names.Contains(name)).ToArray();
 
     private static string? ToolNameOf(object tool)
     {
@@ -1475,83 +1112,194 @@ public sealed class ChatClient : IDisposable
         return JsonSerializer.Serialize(new { path, offset = Math.Max(0, offset) });
     }
 
-    private static readonly object[] WebToolDefinitions =
-    [
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "web_search",
-                description = "Search the web for current information. For questions about products, devices or manuals, only use this AFTER search_resources finds no relevant answer in the user's Resources folder. Use it whenever the question needs up-to-date facts, news, prices, releases, or anything that may have changed since your training data. If search results do not give a clear answer, say you don't know.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new { query = new { type = "string", description = "Search query" } },
-                    required = new[] { "query" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "web_fetch",
-                description = "Fetch and read the text content of a web page URL (typically one returned by web_search).",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new { url = new { type = "string", description = "The URL to fetch" } },
-                    required = new[] { "url" }
-                }
-            }
-        }
-    ];
+    private const string ClipboardReadToolName = "clipboard_read";
 
-    private static readonly object[] ResourceToolDefinitions =
-    [
-        new
+    private static readonly string[] WebToolNames = ["web_search", "web_fetch"];
+
+    private static readonly string[] ResourceToolNames = ["search_resources", "read_resource"];
+
+    private static readonly HashSet<string> AlwaysAskToolNames = new(StringComparer.Ordinal)
+    {
+        "move_window", "set_window_state", "video_fullscreen", "set_volume", "set_mute", "media_control"
+    };
+
+    private static readonly HashSet<string> MutatingOrInputToolNames = new(StringComparer.Ordinal)
+    {
+        "write_text_file", "append_text_file", "edit_text_file", "delete_file", "copy_file", "move_file",
+        "create_directory", "download_file", "open_file", "open_application", "open_url", "run_command",
+        "mouse_move", "click_at", "type_text", "key_press", "browser_back", "browser_forward", "scroll_at",
+        "activate_window"
+    };
+
+    private static readonly Harness.ToolRegistry DefinitionRegistry =
+        BuildRegistry(dispatcher: null, resources: new ResourceStore());
+
+    // Read-only subset of the PC tools offered to network chat (see BrowserReadToolNames).
+    private static readonly object[] BrowserReadToolDefinitions =
+        DefinitionRegistry.GetAll()
+            .Where(tool => BrowserReadToolNames.Contains(tool.Name))
+            .Select(tool => ToToolObject(tool.Definition))
+            .ToArray();
+
+    internal Harness.ToolRegistry Registry { get; }
+
+    internal Func<ToolCall, CancellationToken, bool, Task<ToolResult>>? ToolDispatcher { get; set; }
+
+    private static object[] SelectTools(Harness.ToolRegistry registry, bool networkReadOnlyOnly) =>
+        registry.GetDefinitions(networkReadOnlyOnly).Select(ToToolObject).ToArray();
+
+    private static object[] DefinitionsFor(IEnumerable<string> names) =>
+        names.Select(name => DefinitionRegistry.Get(name))
+            .Where(tool => tool is not null)
+            .Select(tool => ToToolObject(tool!.Definition))
+            .ToArray();
+
+    private static object ToToolObject(Harness.ToolDefinition definition) => new
+    {
+        type = "function",
+        function = new
         {
-            type = "function",
-            function = new
-            {
-                name = "search_resources",
-                description = "Search the reference material in the user's Resources folder and all its subfolders (manuals and documents). The folder is indexed recursively, not preloaded, and searched on demand. ALWAYS use this first for questions about topics the material may cover (e.g. a named product, device or manual) before web search or general knowledge, so answers come from the user's own documents. If nothing relevant is found, use web_search, and if that has no clear answer say you don't know.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new { query = new { type = "string", description = "Search terms, e.g. the product/model name plus what you need to know" } },
-                    required = new[] { "query" }
-                }
-            }
-        },
-        new
-        {
-            type = "function",
-            function = new
-            {
-                name = "read_resource",
-                description = "Read one reference file from the Resources folder on demand, in chunks (by the path search_resources returned). Files are not preloaded, so read only what you need; the result says which offset to use next to continue.",
-                parameters = new
-                {
-                    type = "object",
-                    properties = new
-                    {
-                        path = new { type = "string", description = "Resource path exactly as listed by search_resources" },
-                        offset = new { type = "integer", description = "Character offset to continue from (the value the previous result said to use next). Omit or 0 to start at the beginning." }
-                    },
-                    required = new[] { "path" }
-                }
-            }
+            name = definition.Name,
+            description = definition.Description,
+            parameters = definition.Parameters
         }
-    ];
+    };
+
+    private static JsonElement EmptyParameters()
+    {
+        using var document = JsonDocument.Parse("{\"type\":\"object\",\"properties\":{}}");
+        return document.RootElement.Clone();
+    }
+
+    private static Harness.ToolDefinition ToToolDefinition(object tool)
+    {
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(tool));
+        var function = document.RootElement.GetProperty("function");
+        var name = function.TryGetProperty("name", out var nameElement) ? nameElement.GetString() ?? "" : "";
+        var description = function.TryGetProperty("description", out var descriptionElement)
+            ? descriptionElement.GetString() ?? ""
+            : "";
+        var parameters = function.TryGetProperty("parameters", out var parametersElement)
+            ? parametersElement.Clone()
+            : EmptyParameters();
+        return new Harness.ToolDefinition(name, description, parameters);
+    }
+
+    private static (Harness.RiskLevel Risk, bool AlwaysAsk) ClassifyTool(string name)
+    {
+        if (AlwaysAskToolNames.Contains(name) || string.Equals(name, ClipboardReadToolName, StringComparison.Ordinal))
+        {
+            return (Harness.RiskLevel.RequiresApproval, true);
+        }
+
+        if (MutatingOrInputToolNames.Contains(name))
+        {
+            return (Harness.RiskLevel.RequiresApproval, false);
+        }
+
+        return (Harness.RiskLevel.ReadOnly, false);
+    }
+
+    private static Harness.ToolRegistry BuildRegistry(
+        Func<ToolCall, CancellationToken, bool, Task<ToolResult>>? dispatcher,
+        ResourceStore resources)
+    {
+        var registry = new Harness.ToolRegistry();
+        foreach (var fileTool in Harness.Tools.FileTools.All())
+        {
+            registry.Register(fileTool);
+        }
+
+        foreach (var webResourceTool in Harness.Tools.WebResourceTools.All(resources))
+        {
+            registry.Register(webResourceTool);
+        }
+
+        foreach (var systemTool in Harness.Tools.SystemTools.All())
+        {
+            registry.Register(systemTool);
+        }
+
+        foreach (var macroTool in Harness.Tools.MacroTools.All())
+        {
+            registry.Register(macroTool);
+        }
+
+        registry.Register(new Harness.Tools.GenerateImageTool());
+
+        foreach (var raw in PcToolDefinitions)
+        {
+            RegisterBridgeTool(registry, ToToolDefinition(raw), dispatcher);
+        }
+
+        if (ToolMacros.TryGet(ClipboardReadToolName, out var clipboardRead))
+        {
+            var definition = new Harness.ToolDefinition(clipboardRead.Name, clipboardRead.Summary, EmptyParameters());
+            RegisterBridgeTool(registry, definition, dispatcher, macroBridge: true);
+        }
+
+        return registry;
+    }
+
+    private static void RegisterBridgeTool(
+        Harness.ToolRegistry registry,
+        Harness.ToolDefinition definition,
+        Func<ToolCall, CancellationToken, bool, Task<ToolResult>>? dispatcher,
+        bool macroBridge = false)
+    {
+        var name = definition.Name;
+        var (risk, alwaysAsk) = ClassifyTool(name);
+        var networkAvailable = BrowserReadToolNames.Contains(name);
+        registry.Register(new Harness.GenericTool(definition, risk, alwaysAsk, networkAvailable, async (args, context, ct) =>
+        {
+            var original = Harness.BridgeCallStates.GetCall(context);
+            var call = original ?? new ToolCall($"bridge-{name}", name,
+                args.ValueKind == JsonValueKind.Undefined ? "{}" : args.GetRawText());
+            if (macroBridge && string.Equals(call.Name, ClipboardReadToolName, StringComparison.Ordinal))
+            {
+                var runMacro = registry.Get("run_macro");
+                if (runMacro is not null)
+                {
+                    using var document = JsonDocument.Parse(JsonSerializer.Serialize(new
+                    {
+                        name = ClipboardReadToolName,
+                        arguments = call.Arguments
+                    }));
+                    var macroResult = await runMacro.ExecuteAsync(document.RootElement.Clone(), context, ct).ConfigureAwait(false);
+                    var text = macroResult.Ok ? macroResult.Summary : (macroResult.Error ?? macroResult.Summary);
+                    var richMacro = new ToolResult(text);
+                    Harness.BridgeCallStates.SetResult(context, richMacro);
+                    return new Harness.ToolResult(true, richMacro.Text);
+                }
+            }
+
+            var rich = dispatcher is null
+                ? new ToolResult($"Error: tool \"{call.Name}\" is not wired up for dispatch.")
+                : await dispatcher(call, ct, Harness.BridgeCallStates.GetRecordDesktopReplyState(context)).ConfigureAwait(false);
+            Harness.BridgeCallStates.SetResult(context, rich);
+            return new Harness.ToolResult(true, rich.Text);
+        }));
+    }
+
+    private Task<ToolResult> DispatchFromRegistry(ToolCall call, CancellationToken cancellationToken, bool recordDesktopReplyState)
+    {
+        var dispatcher = ToolDispatcher;
+        return dispatcher is not null
+            ? dispatcher(call, cancellationToken, recordDesktopReplyState)
+            : Task.FromResult(new ToolResult($"Error: tool \"{call.Name}\" is not wired up."));
+    }
+
+    private static Harness.ToolRegistry BuildInstanceRegistry(ChatClient client) =>
+        BuildRegistry(
+            (call, ct, recordDesktopReplyState) => client.DispatchFromRegistry(call, ct, recordDesktopReplyState),
+            client._resources);
 
     private readonly ResourceStore _resources;
 
     public ChatClient(ResourceStore? resources = null)
     {
         _resources = resources ?? new ResourceStore();
+        Registry = BuildInstanceRegistry(this);
 
         var handler = new SocketsHttpHandler
         {
@@ -1569,10 +1317,107 @@ public sealed class ChatClient : IDisposable
     internal ChatClient(ResourceStore resources, HttpMessageHandler handler)
     {
         _resources = resources;
+        Registry = BuildInstanceRegistry(this);
         _http = new HttpClient(handler)
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
+    }
+
+    public async Task<Harness.ChatModelCompletion> CompleteOpenAiAsync(
+        ChatTarget target,
+        IReadOnlyDictionary<string, object?> payload,
+        Action<string>? log,
+        CancellationToken cancellationToken)
+    {
+        var json = JsonSerializer.SerializeToUtf8Bytes(payload);
+        using var request = new HttpRequestMessage(HttpMethod.Post, target.ChatUrl)
+        {
+            Content = new ByteArrayContent(json)
+        };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        if (!string.IsNullOrWhiteSpace(target.ApiKey))
+        {
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", target.ApiKey);
+        }
+        if (target.IsRemote)
+        {
+            request.Headers.TryAddWithoutValidation("X-Title", "Local AI Server");
+            if (string.Equals(target.ProviderName, "OpenRouter", StringComparison.OrdinalIgnoreCase))
+            {
+                request.Headers.TryAddWithoutValidation("HTTP-Referer", "http://localhost/");
+            }
+        }
+
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            var where = target.IsRemote ? $"{target.ProviderName} API" : "Server";
+            throw new InvalidOperationException(
+                $"{where} returned {(int)response.StatusCode} {response.ReasonPhrase}. {ExtractError(body)}".Trim());
+        }
+
+        var collector = new ToolCallCollector { Log = log };
+        var text = new StringBuilder();
+        var trimmed = body.TrimStart();
+        if (trimmed.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
+            body.Contains("\ndata:", StringComparison.Ordinal))
+        {
+            using var reader = new System.IO.StringReader(body);
+            string? line;
+            while ((line = reader.ReadLine()) is not null)
+            {
+                if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) continue;
+                var data = line[5..].Trim();
+                if (data.Length == 0) continue;
+                if (data == "[DONE]") break;
+                var chunk = ParseDelta(data, collector);
+                if (!string.IsNullOrEmpty(chunk)) text.Append(chunk);
+            }
+        }
+        else
+        {
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var element in root.EnumerateArray())
+                {
+                    if (element.ValueKind != JsonValueKind.Object) continue;
+                    var chunk = ParseObjectChunk(element, collector, log);
+                    if (!string.IsNullOrEmpty(chunk)) text.Append(chunk);
+                }
+            }
+            else if (root.ValueKind == JsonValueKind.Object)
+            {
+                var chunk = ParseObjectChunk(root, collector, log);
+                if (!string.IsNullOrEmpty(chunk)) text.Append(chunk);
+            }
+            else
+            {
+                throw new InvalidOperationException("response is not a JSON object");
+            }
+        }
+
+        return new Harness.ChatModelCompletion(text.ToString(), collector.Build());
+    }
+
+    public async IAsyncEnumerable<string> StreamOpenAiAsync(
+        ChatTarget target,
+        IReadOnlyDictionary<string, object?> payload,
+        Action<string>? log,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var collector = new ToolCallCollector { Log = log };
+        await foreach (var chunk in StreamCore(
+                           target,
+                           new Dictionary<string, object?>(payload),
+                           collector,
+                           cancellationToken).ConfigureAwait(false))
+        {
+            yield return chunk;
+        }
     }
 
     /// <summary>
@@ -1607,18 +1452,29 @@ public sealed class ChatClient : IDisposable
                     "You cannot access the user's files, screen or commands in this chat (PC tools are disabled here).",
                 resourceContext: resourceContext, hasResources: hasResources, trainingContext: trainingContext);
 
+        var webTools = DefinitionsFor(WebToolNames);
+        var resourceTools = DefinitionsFor(ResourceToolNames);
+        var systemTools = Harness.Tools.SystemTools.All()
+            .Select(tool => ToToolObject(tool.Definition))
+            .ToArray();
+        var macroTools = Harness.Tools.MacroTools.All()
+            .Select(tool => ToToolObject(tool.Definition))
+            .ToArray();
+        var imageTools = new[] { new Harness.Tools.GenerateImageTool() }
+            .Select(tool => ToToolObject(tool.Definition))
+            .ToArray();
         object[] tools;
         if (includePcTools)
         {
             tools = hasResources
-                ? PcToolDefinitions.Concat(ResourceToolDefinitions).Concat(WebToolDefinitions).ToArray()
-                : PcToolDefinitions.Concat(WebToolDefinitions).ToArray();
+                ? PcToolDefinitions.Concat(systemTools).Concat(macroTools).Concat(imageTools).Concat(resourceTools).Concat(webTools).ToArray()
+                : PcToolDefinitions.Concat(systemTools).Concat(macroTools).Concat(imageTools).Concat(webTools).ToArray();
         }
         else
         {
             tools = hasResources
-                ? ResourceToolDefinitions.Concat(WebToolDefinitions).ToArray()
-                : WebToolDefinitions;
+                ? resourceTools.Concat(webTools).ToArray()
+                : webTools;
         }
 
         // Fallback prompt used only when the full one cannot fit the model's window.
@@ -1735,36 +1591,18 @@ public sealed class ChatClient : IDisposable
                                        return await readOnlyToolExecutor(call, token);
                                    }
 
-                                   switch (call.Name)
+                                   var registered = Registry.Get(call.Name);
+                                   if (registered is { NetworkAvailable: true })
                                    {
-                                       case "web_search":
+                                       if (readOnlyToolExecutor is not null)
                                        {
-                                           var query = GetStringArg(call.Arguments, "query");
-                                           log?.Invoke($"[app] web_search (browser): \"{query}\"");
-                                           return await WebTools.SearchAsync(query, token);
+                                           return await readOnlyToolExecutor(call, token);
                                        }
-                                       case "web_fetch":
-                                       {
-                                           var url = GetStringArg(call.Arguments, "url");
-                                           log?.Invoke($"[app] web_fetch (browser): {url}");
-                                           return await WebTools.FetchAsync(url, token);
-                                        }
-                                        case "search_resources":
-                                        {
-                                            var resourceQuery = GetStringArg(call.Arguments, "query");
-                                            log?.Invoke($"[app] search_resources (browser): \"{resourceQuery}\"");
-                                            return await _resources.SearchAsync(resourceQuery, token);
-                                        }
-                                        case "read_resource":
-                                        {
-                                            var resourcePath = GetStringArg(call.Arguments, "path");
-                                            var offset = (int)Math.Max(0, GetNumberArg(call.Arguments, "offset", 0));
-                                            log?.Invoke($"[app] read_resource (browser): {resourcePath}");
-                                            return await _resources.ReadAsync(resourcePath, offset, ct: token);
-                                        }
-                                        default:
-                                            return $"Error: tool \"{call.Name}\" is not available in network chat. Network chat is read-only and cannot write, edit, delete, download, open, run or click anything.";
-                                    }
+
+                                       return await ExecuteNetworkToolAsync(registered, call, settings, log, token);
+                                   }
+
+                                   return $"Error: tool \"{call.Name}\" is not available in network chat. Network chat is read-only and cannot write, edit, delete, download, open, run or click anything.";
                                 }
                                 catch (OperationCanceledException)
                                 {
@@ -1782,6 +1620,48 @@ public sealed class ChatClient : IDisposable
         {
             yield return chunk;
         }
+    }
+
+    private static async Task<ToolResult> ExecuteNetworkToolAsync(
+        Harness.ITool tool,
+        ToolCall call,
+        AppSettings settings,
+        Action<string>? log,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var args = ParseNetworkToolArguments(call.Arguments);
+        var context = new Harness.ToolContext(
+            confirm: (_, _, _, _) => Task.FromResult(false),
+            log: log ?? (_ => { }),
+            allowedFolders: null,
+            networkReadOnly: true,
+            artifacts: null!,
+            settings: settings);
+        var result = await tool.ExecuteAsync(args, context, cancellationToken).ConfigureAwait(false);
+        return result.Ok ? new ToolResult(result.Summary) : new ToolResult("Error: " + (result.Error ?? result.Summary));
+    }
+
+    private static JsonElement ParseNetworkToolArguments(string? arguments)
+    {
+        if (!string.IsNullOrWhiteSpace(arguments))
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(arguments);
+                if (document.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    return document.RootElement.Clone();
+                }
+            }
+            catch (JsonException)
+            {
+                // Malformed arguments are treated as an empty object; the tool reports the problem.
+            }
+        }
+
+        using var empty = JsonDocument.Parse("{}");
+        return empty.RootElement.Clone();
     }
 
     /// <summary>
@@ -3482,11 +3362,25 @@ public sealed class ChatClient : IDisposable
     }
 
     /// <summary>Serialized tool definitions for prompt/contract tests.</summary>
-    internal static string ToolContractsJsonForTests() => JsonSerializer.Serialize(PcToolDefinitions);
+    internal static string ToolContractsJsonForTests() =>
+        JsonSerializer.Serialize(PcToolDefinitions
+            .Concat(Harness.Tools.SystemTools.All().Select(tool => ToToolObject(tool.Definition)))
+            .Concat(Harness.Tools.FileTools.All().Select(tool => ToToolObject(tool.Definition)))
+            .Concat(Harness.Tools.MacroTools.All().Select(tool => ToToolObject(tool.Definition)))
+            .Concat(new[] { new Harness.Tools.GenerateImageTool() }.Select(tool => ToToolObject(tool.Definition)))
+            .Concat(DefinitionsFor(ResourceToolNames))
+            .Concat(DefinitionsFor(WebToolNames)));
 
     /// <summary>Full desktop agent tool list (PC, Resources and web tools) for tests.</summary>
     internal static object[] AllToolDefinitionsForTests() =>
-        PcToolDefinitions.Concat(ResourceToolDefinitions).Concat(WebToolDefinitions).ToArray();
+        PcToolDefinitions
+            .Concat(Harness.Tools.SystemTools.All().Select(tool => ToToolObject(tool.Definition)))
+            .Concat(Harness.Tools.FileTools.All().Select(tool => ToToolObject(tool.Definition)))
+            .Concat(Harness.Tools.MacroTools.All().Select(tool => ToToolObject(tool.Definition)))
+            .Concat(new[] { new Harness.Tools.GenerateImageTool() }.Select(tool => ToToolObject(tool.Definition)))
+            .Concat(DefinitionsFor(ResourceToolNames))
+            .Concat(DefinitionsFor(WebToolNames))
+            .ToArray();
 
     /// <summary>
     /// Tool definitions offered to LAN network chat for the current settings and resource
@@ -3499,8 +3393,8 @@ public sealed class ChatClient : IDisposable
     {
         var browserTools = new List<object>();
         browserTools.AddRange(BrowserReadToolDefinitions);
-        if (hasResources) browserTools.AddRange(ResourceToolDefinitions);
-        browserTools.AddRange(WebToolDefinitions);
+        if (hasResources) browserTools.AddRange(DefinitionsFor(ResourceToolNames));
+        browserTools.AddRange(DefinitionsFor(WebToolNames));
         return browserTools.ToArray();
     }
 
@@ -3959,7 +3853,11 @@ public sealed class ChatClient : IDisposable
             collector.FinishReason = frEl.GetString();
         }
 
-        if (!TryGetObjectProperty(choice, "delta", out var delta)) return null;
+        if (!TryGetObjectProperty(choice, "delta", out var delta) &&
+            !TryGetObjectProperty(choice, "message", out delta))
+        {
+            return null;
+        }
 
         // tool_calls: array or single object
         if (delta.TryGetProperty("tool_calls", out var toolCalls))

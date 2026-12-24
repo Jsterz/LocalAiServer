@@ -74,8 +74,12 @@ public sealed class ChatCommandsTests
         {
             Assert.Contains(command.Name, desktop);
             Assert.Contains(command.Usage, desktop);
+            // One bulleted line per command ("• /usage — summary") so the list stays
+            // readable in the chat bubble's proportional font (no column padding).
+            Assert.Contains("• " + command.Usage + " — " + command.Summary, desktop);
         }
         Assert.Contains("/export", desktop);
+        Assert.DoesNotContain("  " + ChatCommands.All[0].Usage + " ", desktop);
 
         var network = ChatCommands.HelpText(networkChat: true);
         Assert.Contains("/help", network);

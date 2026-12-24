@@ -186,6 +186,7 @@ Browser navigation itself uses the PC tools above (`open_url`, `click_at`,
 | `read_resource` | none | read-only | `path`, `offset` | Path must be a resource from `search_resources`; missing/offset out of range; chunked with next offset. |
 | `list_bookmarks` | none | read-only | `query`, `limit` | Firefox/Chromium bookmark backups; no matches message; safe in network chat. |
 | `list_history` | none | read-only | `query`, `media_only`, `limit` | Browser history; paging-only variations ignored by repeat signatures; no matches message. |
+| `generate_image` | none | read-only | `prompt`, `provider`, `model`, `size`, `seed`, `negative_prompt` | Generates an image through the configured provider (ComfyUI, OpenAI-compatible images API or Gemini) and saves it as an artifact; refused when no provider or required workflow/API key is configured; never in network chat. |
 
 ### 2.5 Training
 
@@ -390,6 +391,7 @@ Statuses: `covered` (direct tools), `macro-covered` (deterministic macro),
 | Apps, processes, commands | `open_application`, `list_processes`, `run_command`, `system_info` | covered |
 | Windows / monitors / fullscreen | `list_windows`, `activate_window`, `move_window`, `set_window_state`, `display_info`, `video_fullscreen` | covered |
 | Vision / mouse / keyboard / clipboard / notifications | `screenshot`, `screenshot_blocks`, `mouse_move`, `click_at`, `scroll_at`, `type_text`, `key_press`, `wait`, `clipboard_copy`, `clipboard_read`, `notification_show` | covered / macro-covered |
+| Image generation (provider-agnostic: ComfyUI / OpenAI-compatible / Gemini) | `generate_image` | covered |
 | Audio and media controls | `get_volume`, `set_volume`, `set_mute`, `media_control` | covered |
 | Windows settings (display/sound/bluetooth/network/notifications/apps/about/update/privacy/time-language) | `open_settings_page` | macro-covered |
 | Power / lock workstation | `lock_workstation`; sleep/shutdown/restart: gap -> deferred (destructive system-wide actions are not default tools; use `run_command` with explicit confirmation if truly required). Suggested next tool: guarded `power_action` macro with always-ask | macro-covered / gap -> deferred |

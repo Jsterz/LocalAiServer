@@ -775,6 +775,76 @@
                                     </Grid>
                                 </StackPanel>
 
+                                <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,12,0,12" />
+
+                                <TextBlock Text="IMAGE GENERATION" Style="{StaticResource FieldLabel}" FontWeight="SemiBold" Margin="0,0,0,12" />
+
+                                <TextBlock Text="Provider" Style="{StaticResource FieldLabel}" />
+                                <ComboBox x:Name="ImageGenProviderCombo"
+                                          SelectionChanged="ImageGenProviderCombo_SelectionChanged"
+                                          ToolTip="Image provider used by the generate_image chat tool (images save to the Artifacts folder)." />
+
+                                <StackPanel x:Name="ImageGenComfyPanel">
+                                    <TextBlock Text="ComfyUI base URL" Style="{StaticResource FieldLabel}" />
+                                    <TextBox x:Name="ComfyUiBaseUrlBox"
+                                             LostFocus="ComfyUiBaseUrlBox_LostFocus"
+                                             ToolTip="ComfyUI HTTP base URL (default http://127.0.0.1:8188)." />
+
+                                    <TextBlock Text="Workflow JSON (API format)" Style="{StaticResource FieldLabel}" />
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="ComfyUiWorkflowPathBox"
+                                                 LostFocus="ComfyUiWorkflowPathBox_LostFocus"
+                                                 ToolTip="Path to a ComfyUI API-format workflow export; empty disables generation." />
+                                        <Button x:Name="ComfyUiWorkflowBrowseBtn"
+                                                Grid.Column="1"
+                                                Content="Browse"
+                                                MinWidth="96"
+                                                Style="{StaticResource BaseButton}"
+                                                Margin="8,0,0,0"
+                                                Click="ComfyUiWorkflowBrowse_Click" />
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel x:Name="ImageGenRemotePanel">
+                                    <TextBlock Text="API base URL (optional)" Style="{StaticResource FieldLabel}" />
+                                    <TextBox x:Name="ImageGenBaseUrlBox"
+                                             LostFocus="ImageGenBaseUrlBox_LostFocus"
+                                             ToolTip="Leave empty for the provider default: OpenAI-compatible https://api.openai.com/v1 · Gemini https://generativelanguage.googleapis.com/v1beta" />
+
+                                    <TextBlock Text="Model (optional)" Style="{StaticResource FieldLabel}" />
+                                    <TextBox x:Name="ImageGenModelBox"
+                                             LostFocus="ImageGenModelBox_LostFocus"
+                                             ToolTip="Leave empty for the provider default: gpt-image-1 (OpenAI-compatible) · gemini-2.5-flash-image (Gemini)" />
+
+                                    <TextBlock Text="API key" Style="{StaticResource FieldLabel}" />
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <PasswordBox x:Name="ImageGenApiKeyBox"
+                                                     Grid.Column="0"
+                                                     LostFocus="ImageGenApiKeyBox_LostFocus"
+                                                     ToolTip="Stored encrypted (Windows DPAPI) for this user, never in plain text in the settings file" />
+                                        <TextBox x:Name="ImageGenApiKeyTextBox"
+                                                 Grid.Column="0"
+                                                 Visibility="Collapsed"
+                                                 LostFocus="ImageGenApiKeyTextBox_LostFocus" />
+                                        <CheckBox x:Name="ImageGenShowKeyCheck"
+                                                  Grid.Column="1"
+                                                  Content="Show" Foreground="{DynamicResource LabelBrush}"
+                                                  VerticalAlignment="Center"
+                                                  MinWidth="96"
+                                                  Margin="8,0,0,0"
+                                                  Checked="ImageGenShowKeyCheck_Changed"
+                                                  Unchecked="ImageGenShowKeyCheck_Changed" />
+                                    </Grid>
+                                </StackPanel>
+
                                 <TextBlock x:Name="EngineLabel" Text="AI engine" Style="{StaticResource FieldLabel}" />
                                 <Grid x:Name="EngineGrid">
                                     <Grid.ColumnDefinitions>

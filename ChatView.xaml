@@ -23,6 +23,9 @@
             <MenuItem Header="Copy selected text" Click="CopySelectedText_Click" />
             <MenuItem Header="Copy message" Click="CopyMessageText_Click" />
         </ContextMenu>
+
+        <!-- Renders [artifact:<id>] <relativePath> references as clickable image cards. -->
+        <local:ArtifactCardConverter x:Key="ArtifactCardsConverter" />
     </UserControl.Resources>
 
     <!-- Chat (shared by the main window and the quick-chat popup: identical UI, shared state) -->
@@ -189,6 +192,38 @@
                                                                 <MenuItem Header="Copy image" Click="CopyImage_Click" />
                                                             </ContextMenu>
                                                         </Border.ContextMenu>
+                                                        <Image Source="{Binding Thumbnail}"
+                                                               Height="150"
+                                                               Stretch="Uniform"
+                                                               RenderOptions.BitmapScalingMode="HighQuality" />
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+
+                                        <!-- Generated image artifacts (compact [artifact:<id>] <relativePath> refs
+                                             stay in the message text; only kind image becomes a card). -->
+                                        <ItemsControl>
+                                            <ItemsControl.ItemsSource>
+                                                <MultiBinding Converter="{StaticResource ArtifactCardsConverter}">
+                                                    <Binding Path="Text" />
+                                                    <Binding Path="IsUser" />
+                                                </MultiBinding>
+                                            </ItemsControl.ItemsSource>
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <WrapPanel />
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border Margin="0,0,6,6"
+                                                            CornerRadius="6"
+                                                            ClipToBounds="True"
+                                                            Background="{DynamicResource ImageThumbnailBrush}"
+                                                            Cursor="Hand"
+                                                            ToolTip="Click to open artifact"
+                                                            MouseLeftButtonDown="ArtifactImage_Click">
                                                         <Image Source="{Binding Thumbnail}"
                                                                Height="150"
                                                                Stretch="Uniform"

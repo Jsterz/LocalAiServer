@@ -83,6 +83,12 @@ public sealed class AppSettings
     /// next to the exe (stored relative, resolved on load; created when missing).
     /// </summary>
     public string LogFolder { get; set; } = "Log";
+    /// <summary>
+    /// Artifact folder: full tool outputs (generated images, long dumps) saved as files
+    /// while chat history keeps only a compact reference. Defaults to Artifacts next to
+    /// the exe (stored relative, resolved on load; created on demand).
+    /// </summary>
+    public string ArtifactsFolder { get; set; } = "Artifacts";
     public string LastModelPath { get; set; } = "";
 
     public int Port { get; set; } = 8080;
@@ -323,6 +329,12 @@ public sealed class AppSettings
     public bool WebChatUseHttps { get; set; } = true;
 
     /// <summary>
+    /// Optional bearer token required on <c>/v1/*</c> API requests (Authorization: Bearer token).
+    /// Empty (default) means no auth, matching the LAN chat posture.
+    /// </summary>
+    public string LocalApiToken { get; set; } = "";
+
+    /// <summary>
     /// Retained only so old LocalAiServer.json files still deserialize. Network chat
     /// is always reachable from the LAN; loopback-only mode was removed from Settings.
     /// </summary>
@@ -358,6 +370,30 @@ public sealed class AppSettings
     /// monochrome palette; other values select one of the built-in themes.
     /// </summary>
     public string Theme { get; set; } = "Default";
+
+    /// <summary>
+    /// Legacy ComfyUI toggle: kept so old settings files still load; a true value
+    /// with a blank <see cref="ImageGenProvider"/> migrates to "comfyui" on load.
+    /// </summary>
+    public bool ComfyUiEnabled { get; set; }
+
+    /// <summary>ComfyUI HTTP base URL (default http://127.0.0.1:8188).</summary>
+    public string ComfyUiBaseUrl { get; set; } = "http://127.0.0.1:8188";
+
+    /// <summary>Path to a ComfyUI API-format workflow JSON export used by the ComfyUI image provider; empty disables ComfyUI generation.</summary>
+    public string ComfyUiWorkflowJsonPath { get; set; } = "";
+
+    /// <summary>Image generation provider: "" (off), "comfyui", "openai" (OpenAI-compatible /images/generations) or "gemini" (Google Generative Language API).</summary>
+    public string ImageGenProvider { get; set; } = "";
+
+    /// <summary>Base URL for remote image providers; empty uses the provider default (openai: https://api.openai.com/v1, gemini: https://generativelanguage.googleapis.com/v1beta).</summary>
+    public string ImageGenBaseUrl { get; set; } = "";
+
+    /// <summary>Model id for remote image providers; empty uses the provider default (openai: gpt-image-1, gemini: gemini-2.5-flash-image).</summary>
+    public string ImageGenModel { get; set; } = "";
+
+    /// <summary>Remote image provider API key, DPAPI-encrypted (base64) for the current Windows user; never stored in plain text.</summary>
+    public string ImageGenApiKeyProtected { get; set; } = "";
 
     /// <summary>
     /// Automatically check for and install newer releases of installed local AI engines

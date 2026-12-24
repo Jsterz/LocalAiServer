@@ -1,6 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Specialized;
+using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
+using System.Windows.Data;
+using System.Windows.Media.Imaging;
 using System.Net.Http;
 using System.ComponentModel;
 using System.IO;
@@ -35,6 +40,9 @@ public partial class ChatView : UserControl
     private bool _hasCamera;
     private readonly DispatcherTimer _agentDeadlineTimer;
     private readonly DispatcherTimer _mediaHintTimer;
+
+    /// <summary>Folder artifact references resolve against (AppSettings.ArtifactsFolder, set by the main window).</summary>
+    public static string? ArtifactsRoot { get; set; }
 
     public ChatView()
     {
@@ -649,6 +657,27 @@ public partial class ChatView : UserControl
         }
     }
 
+    private void ArtifactImage_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: ArtifactCard card }) return;
+        e.Handled = true;
+
+        try
+        {
+            var image = ArtifactCardConverter.LoadBitmap(card.FullPath, decodeWidth: 0);
+            if (image is null)
+            {
+                _controller?.AddSystemMessage("Could not open artifact: " + card.RelativePath);
+                return;
+            }
+            ShowImageViewer(image, Path.GetFileName(card.RelativePath));
+        }
+        catch (Exception ex)
+        {
+            _controller?.AddSystemMessage("Could not open artifact: " + ex.Message);
+        }
+    }
+
     private void ShowImageViewer(ImageSource source, string? title)
     {
         var viewer = new ImageViewerWindow(source, title);
@@ -724,5 +753,99 @@ public partial class ChatView : UserControl
         }
 
         e.Handled = true;
+    }
+}
+
+/// <summary>One generated-image artifact card in an assistant bubble.</summary>
+public sealed class ArtifactCard
+{
+    public ArtifactCard(string relativePath, string fullPath, BitmapImage thumbnail)
+    {
+        RelativePath = relativePath;
+        FullPath = fullPath;
+        Thumbnail = thumbnail;
+    }
+
+    public string RelativePath { get; }
+    public string FullPath { get; }
+    public BitmapImage Thumbnail { get; }
+}
+
+/// <summary>
+/// Finds compact [artifact:<id>] <relativePath> references in assistant message text and
+/// turns kind "image" entries into cards loaded from AppSettings.ArtifactsFolder.
+/// </summary>
+public sealed class ArtifactCardConverter : IMultiValueConverter
+{
+    private static readonly Regex ArtifactRegex = new(
+        @"\[artifact:(?<id>[0-9A-Fa-f]+)\]\s+(?<path>[^\s()]+)",
+        RegexOptions.Compiled);
+
+    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
+    {
+        if (values.Length < 2 || values[1] is true || values[0] is not string text || text.Length == 0)
+            return Array.Empty<ArtifactCard>();
+
+        var root = ChatView.ArtifactsRoot;
+        if (string.IsNullOrWhiteSpace(root))
+            root = Path.Combine(AppContext.BaseDirectory, "Artifacts");
+
+        List<ArtifactCard>? cards = null;
+        foreach (Match match in ArtifactRegex.Matches(text))
+        {
+            var relative = match.Groups["path"].Value;
+            if (!relative.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) continue;
+
+            var fullPath = ResolveArtifactPath(root, relative);
+            if (fullPath is null) continue;
+
+            var thumbnail = LoadBitmap(fullPath, decodeWidth: 320);
+            if (thumbnail is null) continue;
+
+            cards ??= new List<ArtifactCard>();
+            if (cards.Any(c => string.Equals(c.FullPath, fullPath, StringComparison.OrdinalIgnoreCase))) continue;
+            cards.Add(new ArtifactCard(relative, fullPath, thumbnail));
+        }
+
+        return cards is null ? Array.Empty<ArtifactCard>() : cards;
+    }
+
+    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture) =>
+        throw new NotSupportedException();
+
+    internal static BitmapImage? LoadBitmap(string fullPath, int decodeWidth)
+    {
+        try
+        {
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.CreateOptions = BitmapCreateOptions.IgnoreImageCache;
+            if (decodeWidth > 0) image.DecodePixelWidth = decodeWidth;
+            image.UriSource = new Uri(fullPath, UriKind.Absolute);
+            image.EndInit();
+            image.Freeze();
+            return image;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? ResolveArtifactPath(string root, string relativePath)
+    {
+        try
+        {
+            var rootFull = Path.GetFullPath(root.Trim());
+            var prefix = rootFull.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var candidate = Path.GetFullPath(Path.Combine(rootFull, relativePath.Replace('/', Path.DirectorySeparatorChar)));
+            if (!candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+            return File.Exists(candidate) ? candidate : null;
+        }
+        catch
+        {
+            return null;
+        }
     }
 }

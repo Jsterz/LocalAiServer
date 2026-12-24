@@ -195,6 +195,7 @@ public partial class MainWindow : Window
             trainingStore: (System.Windows.Application.Current as App)?.TrainingStore,
             systemLogExportProvider: BuildSystemLogExportForCommand);
         MainChatView.Controller = _chatController;
+        ChatView.ArtifactsRoot = SettingsService.ResolveRuntimePath(_settingsService.Settings.ArtifactsFolder);
 
         // Network chat on the LAN (page served while the app is open).
         _webChat = new WebChatServer(
@@ -2987,6 +2988,29 @@ public partial class MainWindow : Window
             ? "Remote mode is on."
             : "Press Refresh for models, or type one.";
 
+        // --- Image generation ---
+        if (ImageGenProviderCombo.Items.Count == 0)
+        {
+            ImageGenProviderCombo.Items.Add("Off");
+            ImageGenProviderCombo.Items.Add("ComfyUI");
+            ImageGenProviderCombo.Items.Add("OpenAI-compatible API");
+            ImageGenProviderCombo.Items.Add("Gemini");
+        }
+        ImageGenProviderCombo.SelectedIndex = ImageGenProviderIndex(settings.ImageGenProvider);
+        ImageGenBaseUrlBox.Text = settings.ImageGenBaseUrl ?? "";
+        ImageGenModelBox.Text = settings.ImageGenModel ?? "";
+        var imagePlainKey = RemoteApiKeyProtector.Unprotect(settings.ImageGenApiKeyProtected);
+        ImageGenApiKeyBox.Password = imagePlainKey;
+        ImageGenApiKeyTextBox.Text = imagePlainKey;
+        ImageGenShowKeyCheck.IsChecked = false;
+        ImageGenApiKeyTextBox.Visibility = Visibility.Collapsed;
+        ImageGenApiKeyBox.Visibility = Visibility.Visible;
+        ComfyUiBaseUrlBox.Text = settings.ComfyUiBaseUrl ?? "";
+        ComfyUiWorkflowPathBox.Text = string.IsNullOrWhiteSpace(settings.ComfyUiWorkflowJsonPath)
+            ? ""
+            : SettingsService.DisplayPath(settings.ComfyUiWorkflowJsonPath);
+        UpdateImageGenUi();
+
         _loadingSettings = false;
         ThemeManager.Apply(settings.Theme);
         UpdateAiSourceUi();
@@ -3923,6 +3947,200 @@ public partial class MainWindow : Window
         }
     }
 
+    private static int ImageGenProviderIndex(string? provider) =>
+        (provider ?? "").Trim().ToLowerInvariant() switch
+        {
+            "" => 0,
+            "comfyui" => 1,
+            "openai" => 2,
+            "gemini" => 3,
+            _ => -1
+        };
+
+    private static string ImageGenProviderId(int index) =>
+        index switch
+        {
+            1 => "comfyui",
+            2 => "openai",
+            3 => "gemini",
+            _ => "" // 0 = Off; -1 / out-of-range also maps to empty
+        };
+
+    private void UpdateImageGenUi()
+    {
+        var provider = (_settingsService.Settings.ImageGenProvider ?? "").Trim().ToLowerInvariant();
+        var comfy = provider == "comfyui";
+        var remote = provider is "openai" or "gemini";
+        ImageGenComfyPanel.Visibility = comfy ? Visibility.Visible : Visibility.Collapsed;
+        ImageGenRemotePanel.Visibility = remote ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ImageGenProviderCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        if (ImageGenProviderCombo.SelectedIndex < 0) return;
+        var settings = _settingsService.Settings;
+        var provider = ImageGenProviderId(ImageGenProviderCombo.SelectedIndex);
+        if (!string.Equals(provider, settings.ImageGenProvider, StringComparison.Ordinal))
+        {
+            settings.ImageGenProvider = provider;
+            _settingsService.Save();
+        }
+        UpdateImageGenUi();
+    }
+
+    private void ImageGenBaseUrlBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        var settings = _settingsService.Settings;
+        var text = (ImageGenBaseUrlBox.Text ?? "").Trim();
+        if (!string.Equals(text, settings.ImageGenBaseUrl, StringComparison.Ordinal))
+        {
+            settings.ImageGenBaseUrl = text;
+            _settingsService.Save();
+        }
+        ImageGenBaseUrlBox.Text = text;
+    }
+
+    private void ImageGenModelBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        var settings = _settingsService.Settings;
+        var text = (ImageGenModelBox.Text ?? "").Trim();
+        if (!string.Equals(text, settings.ImageGenModel, StringComparison.Ordinal))
+        {
+            settings.ImageGenModel = text;
+            _settingsService.Save();
+        }
+        ImageGenModelBox.Text = text;
+    }
+
+    private void ApplyImageGenApiKey(string? plainKey)
+    {
+        var settings = _settingsService.Settings;
+        var trimmed = (plainKey ?? "").Trim();
+        var current = RemoteApiKeyProtector.Unprotect(settings.ImageGenApiKeyProtected);
+        if (string.Equals(trimmed, current, StringComparison.Ordinal)) return;
+        settings.ImageGenApiKeyProtected = RemoteApiKeyProtector.Protect(trimmed);
+        _settingsService.Save();
+        AppendLog(trimmed.Length == 0
+            ? "[app] Image generation API key cleared."
+            : "[app] Image generation API key saved (encrypted with Windows DPAPI for this user).");
+    }
+
+    private void ImageGenApiKeyBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyImageGenApiKey(ImageGenApiKeyBox.Password);
+        ImageGenApiKeyTextBox.Text = ImageGenApiKeyBox.Password;
+    }
+
+    private void ImageGenApiKeyTextBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyImageGenApiKey(ImageGenApiKeyTextBox.Text);
+        ImageGenApiKeyBox.Password = ImageGenApiKeyTextBox.Text;
+    }
+
+    private void ImageGenShowKeyCheck_Changed(object sender, RoutedEventArgs e)
+    {
+        var show = ImageGenShowKeyCheck.IsChecked == true;
+        if (show)
+        {
+            ImageGenApiKeyTextBox.Text = ImageGenApiKeyBox.Password;
+            ImageGenApiKeyTextBox.Visibility = Visibility.Visible;
+            ImageGenApiKeyBox.Visibility = Visibility.Collapsed;
+            ImageGenApiKeyTextBox.Focus();
+            ImageGenApiKeyTextBox.SelectAll();
+        }
+        else
+        {
+            ImageGenApiKeyBox.Password = ImageGenApiKeyTextBox.Text;
+            ImageGenApiKeyBox.Visibility = Visibility.Visible;
+            ImageGenApiKeyTextBox.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void ComfyUiBaseUrlBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        var settings = _settingsService.Settings;
+        var text = (ComfyUiBaseUrlBox.Text ?? "").Trim();
+        if (text.Length == 0)
+        {
+            ComfyUiBaseUrlBox.Text = settings.ComfyUiBaseUrl ?? "";
+            return;
+        }
+        if (!string.Equals(text, settings.ComfyUiBaseUrl, StringComparison.Ordinal))
+        {
+            settings.ComfyUiBaseUrl = text;
+            _settingsService.Save();
+        }
+        ComfyUiBaseUrlBox.Text = text;
+    }
+
+    private void ComfyUiWorkflowPathBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+        ApplyComfyUiWorkflowPath(ComfyUiWorkflowPathBox.Text);
+    }
+
+    private void ComfyUiWorkflowBrowse_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Select a ComfyUI API-format workflow JSON",
+            Filter = "Workflow JSON (*.json)|*.json|All files (*.*)|*.*",
+            CheckFileExists = true
+        };
+
+        try
+        {
+            var current = SettingsService.ResolveRuntimePath(
+                string.IsNullOrWhiteSpace(ComfyUiWorkflowPathBox.Text)
+                    ? _settingsService.Settings.ComfyUiWorkflowJsonPath
+                    : ComfyUiWorkflowPathBox.Text);
+            var dir = Path.GetDirectoryName(current);
+            if (File.Exists(current) && !string.IsNullOrEmpty(dir)) dialog.InitialDirectory = dir;
+        }
+        catch
+        {
+            // Invalid typed path: open the dialog in its default folder.
+        }
+
+        if (dialog.ShowDialog(this) != true) return;
+        ComfyUiWorkflowPathBox.Text = SettingsService.DisplayPath(dialog.FileName);
+        ApplyComfyUiWorkflowPath(dialog.FileName);
+    }
+
+    private void ApplyComfyUiWorkflowPath(string? text)
+    {
+        var settings = _settingsService.Settings;
+        var trimmed = (text ?? "").Trim().Trim('"');
+        var resolved = "";
+        if (trimmed.Length > 0)
+        {
+            try
+            {
+                resolved = SettingsService.ResolveRuntimePath(trimmed);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                ComfyUiWorkflowPathBox.Text = string.IsNullOrWhiteSpace(settings.ComfyUiWorkflowJsonPath)
+                    ? ""
+                    : SettingsService.DisplayPath(settings.ComfyUiWorkflowJsonPath);
+                return;
+            }
+        }
+
+        if (!string.Equals(resolved, settings.ComfyUiWorkflowJsonPath ?? "", StringComparison.OrdinalIgnoreCase))
+        {
+            settings.ComfyUiWorkflowJsonPath = resolved;
+            _settingsService.Save();
+        }
+        ComfyUiWorkflowPathBox.Text = resolved.Length == 0 ? "" : SettingsService.DisplayPath(resolved);
+    }
+
     private void SystemPromptBox_LostFocus(object sender, RoutedEventArgs e)
     {
         if (_loadingSettings) return;
@@ -4010,6 +4228,7 @@ public partial class MainWindow : Window
         settings.ResourcesFolder = defaults.ResourcesFolder;
         settings.TrainingFolder = SettingsService.EnsureTrainingFolder(defaults.TrainingFolder);
         settings.LogFolder = SettingsService.EnsureLogFolder(defaults.LogFolder);
+        settings.ArtifactsFolder = SettingsService.ResolveRuntimePath(defaults.ArtifactsFolder);
         settings.LastModelPath = defaults.LastModelPath;
         settings.Port = defaults.Port;
         settings.ContextSize = defaults.ContextSize;
@@ -4029,6 +4248,14 @@ public partial class MainWindow : Window
         settings.WebChatEnabled = defaults.WebChatEnabled;
         settings.WebChatLoopbackOnly = defaults.WebChatLoopbackOnly;
         settings.WebChatUseHttps = defaults.WebChatUseHttps;
+        settings.LocalApiToken = defaults.LocalApiToken;
+        settings.ComfyUiEnabled = defaults.ComfyUiEnabled;
+        settings.ComfyUiBaseUrl = defaults.ComfyUiBaseUrl;
+        settings.ComfyUiWorkflowJsonPath = defaults.ComfyUiWorkflowJsonPath;
+        settings.ImageGenProvider = defaults.ImageGenProvider;
+        settings.ImageGenBaseUrl = defaults.ImageGenBaseUrl;
+        settings.ImageGenModel = defaults.ImageGenModel;
+        settings.ImageGenApiKeyProtected = defaults.ImageGenApiKeyProtected;
         settings.AllowBrowserPcRead = defaults.AllowBrowserPcRead;
         settings.WebChatPort = defaults.WebChatPort;
         settings.QuickChatHotkey = defaults.QuickChatHotkey;

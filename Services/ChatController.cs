@@ -14,6 +14,7 @@ using System.Speech.Synthesis;
 using System.Windows;
 using System.Windows.Media.Imaging;
 using LocalAiServer.Models;
+using Harness = LocalAiServer.Services.Harness;
 
 namespace LocalAiServer.Services;
 
@@ -55,7 +56,10 @@ public sealed class ChatController : INotifyPropertyChanged
     private readonly SettingsService _settingsService;
     private readonly EngineServerManager _server;
     private readonly ResourceStore _resources;
-    private readonly ChatClient _chat;
+    private readonly Harness.IChatModelClient _chat;
+    private readonly ChatClient _chatClient;
+    private readonly Harness.PolicyGate _policyGate = new();
+    private readonly Harness.IArtifactStore _artifactStore;
     private TrainingStore? _trainingStore;
 
     public void SetTrainingStore(TrainingStore? store) => _trainingStore = store;
@@ -241,7 +245,10 @@ public sealed class ChatController : INotifyPropertyChanged
         _settingsService = settingsService;
         _server = server;
         _resources = resources;
-        _chat = new ChatClient(resources);
+        _chatClient = new ChatClient(resources);
+        _chat = _chatClient;
+        _chatClient.ToolDispatcher = DispatchBridgeToolAsync;
+        _artifactStore = new Harness.ArtifactStore(_settingsService.Settings.ArtifactsFolder);
         _trainingStore = trainingStore;
         _modelNameForChat = modelNameForChat;
         _ownerProvider = ownerProvider;
@@ -586,7 +593,7 @@ public sealed class ChatController : INotifyPropertyChanged
                 lastPaint.Restart();
             }
 
-            stalled = _chat.LastReplyStalled;
+            stalled = _chatClient.LastReplyStalled;
 
             // Final paint shows the full result (not the 2-sentence progress preview).
             assistant.Text = FormatAssistantFinalDisplay(builder.ToString());
@@ -2152,7 +2159,8 @@ public sealed class ChatController : INotifyPropertyChanged
     /// </summary>
     public async Task<ToolResult> ExecuteBrowserReadToolAsync(ToolCall call, CancellationToken cancellationToken)
     {
-        if (!ChatClient.BrowserReadToolNames.Contains(call.Name))
+        if (!ChatClient.BrowserReadToolNames.Contains(call.Name) &&
+            _chatClient.Registry.Get(call.Name) is not { NetworkAvailable: true })
         {
             _log($"[app] {call.Name} (browser) refused: network chat is read-only");
             return $"Error: tool \"{call.Name}\" is not available in network chat. Network chat is read-only: " +
@@ -2207,7 +2215,9 @@ public sealed class ChatController : INotifyPropertyChanged
         bool recordDesktopReplyState = true,
         IReadOnlyList<string>? allowedFolders = null)
     {
-        var result = await ExecuteToolCoreAsync(call, cancellationToken, recordDesktopReplyState, allowedFolders);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var result = await ExecuteThroughPolicyGateAsync(call, cancellationToken, recordDesktopReplyState, allowedFolders);
         if (recordDesktopReplyState)
         {
             TrainingIntegration.RecordActionTrace(_taskActionTrace, call.Name, call.Arguments, result);
@@ -2216,14 +2226,102 @@ public sealed class ChatController : INotifyPropertyChanged
         return result;
     }
 
-    private async Task<ToolResult> ExecuteToolCoreAsync(
+    private sealed record BridgeInvocation(bool RecordDesktopReplyState, IReadOnlyList<string>? AllowedFolders);
+
+    private static readonly AsyncLocal<BridgeInvocation?> CurrentBridgeInvocation = new();
+
+    /// <summary>
+    /// Legacy switch cases that still perform their own ConfirmToolAsync call (with
+    /// argument-specific details and pre-confirmation validation) this slice. The policy
+    /// gate defers to those cases instead of prompting twice; names leave this set as
+    /// they become real ITool implementations in later slices.
+    /// </summary>
+    private static readonly HashSet<string> SwitchSelfConfirmingTools = new(StringComparer.Ordinal)
+    {
+        "open_application",
+        "open_url", "run_command", "mouse_move", "click_at", "type_text", "key_press",
+        "browser_back", "browser_forward", "scroll_at", "activate_window", "move_window",
+        "set_window_state", "video_fullscreen", "set_volume", "set_mute", "media_control",
+        "run_macro", "clipboard_read"
+    };
+
+    private async Task<ToolResult> DispatchBridgeToolAsync(
+        ToolCall call,
+        CancellationToken cancellationToken,
+        bool recordDesktopReplyState)
+    {
+        var allowedFolders = CurrentBridgeInvocation.Value?.AllowedFolders;
+        return await ExecuteToolCoreAsync(call, cancellationToken, recordDesktopReplyState, allowedFolders);
+    }
+
+    private Task<bool> ConfirmFromPolicyGateAsync(
+        string toolName,
+        string action,
+        string detail,
+        bool alwaysAsk,
+        CancellationToken cancellationToken)
+    {
+        if (SwitchSelfConfirmingTools.Contains(toolName) &&
+            string.Equals(action, toolName, StringComparison.Ordinal))
+        {
+            // Legacy self-confirming switch cases: the gate's own pre-confirmation is
+            // skipped because the case asks with its own argument-specific detail.
+            // A migrated tool (run_macro) calls context.ConfirmAsync with the resolved
+            // action text, which is intentionally not bypassed.
+            return Task.FromResult(true);
+        }
+
+        return ConfirmToolAsync(action, detail, alwaysAsk);
+    }
+
+    private static JsonElement ParseToolArguments(string? arguments)
+    {
+        if (!string.IsNullOrWhiteSpace(arguments))
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(arguments);
+                if (document.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    return document.RootElement.Clone();
+                }
+            }
+            catch (JsonException)
+            {
+                // Malformed arguments are reported by the tool/switch as before.
+            }
+        }
+
+        using var empty = JsonDocument.Parse("{}");
+        return empty.RootElement.Clone();
+    }
+
+    private Harness.ITool ResolveBridgeTool(ToolCall call)
+    {
+        var registered = _chatClient.Registry.Get(call.Name);
+        if (registered is not null)
+        {
+            return registered;
+        }
+
+        // Unknown names still flow through the gate and then the legacy switch, which
+        // returns today's "unknown tool" error text.
+        var definition = new Harness.ToolDefinition(call.Name, "", ParseToolArguments("{}"));
+        return new Harness.GenericTool(definition, Harness.RiskLevel.ReadOnly, false, true, async (_, context, ct) =>
+        {
+            var original = Harness.BridgeCallStates.GetCall(context) ?? call;
+            var rich = await DispatchBridgeToolAsync(original, ct, Harness.BridgeCallStates.GetRecordDesktopReplyState(context));
+            Harness.BridgeCallStates.SetResult(context, rich);
+            return new Harness.ToolResult(true, rich.Text);
+        });
+    }
+
+    private async Task<ToolResult> ExecuteThroughPolicyGateAsync(
         ToolCall call,
         CancellationToken cancellationToken,
         bool recordDesktopReplyState,
         IReadOnlyList<string>? allowedFolders)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-
         if (recordDesktopReplyState)
         {
             // Any tool call marks this reply as an agent task: when it finishes the epoch
@@ -2238,73 +2336,79 @@ public sealed class ChatController : INotifyPropertyChanged
             }
         }
 
+        var tool = ResolveBridgeTool(call);
+        var arguments = ParseToolArguments(call.Arguments);
+        var context = new Harness.ToolContext(
+            confirm: (action, detail, alwaysAsk, ct) => ConfirmFromPolicyGateAsync(tool.Name, action, detail, alwaysAsk, ct),
+            log: _log,
+            allowedFolders: allowedFolders,
+            networkReadOnly: false,
+            artifacts: _artifactStore,
+            settings: _settingsService.Settings);
+        Harness.BridgeCallStates.SetCall(context, call);
+        Harness.BridgeCallStates.SetRecordDesktopReplyState(context, recordDesktopReplyState);
+
+        var previous = CurrentBridgeInvocation.Value;
+        CurrentBridgeInvocation.Value = new BridgeInvocation(recordDesktopReplyState, allowedFolders);
+        var previousScreenshotHook = Harness.Tools.SystemTools.ScreenshotRegionHook.Value;
+        Harness.Tools.SystemTools.ScreenshotRegionHook.Value = (region, result) => RememberScreenshotRegion(region, result);
+        var previousMacroContextFactory = Harness.Tools.MacroTools.MacroContextFactory.Value;
+        Harness.Tools.MacroTools.MacroContextFactory.Value = CreateMacroContext;
+        Harness.ToolResult gateResult;
+        try
+        {
+            gateResult = await _policyGate.GateAsync(tool, arguments, context, cancellationToken);
+        }
+        finally
+        {
+            Harness.Tools.MacroTools.MacroContextFactory.Value = previousMacroContextFactory;
+            Harness.Tools.SystemTools.ScreenshotRegionHook.Value = previousScreenshotHook;
+            CurrentBridgeInvocation.Value = previous;
+        }
+
+        if (gateResult.Ok && Harness.BridgeCallStates.TryGetResult(context, out var rich))
+        {
+            return rich;
+        }
+
+        if (gateResult.ErrorKind == "cancelled" || cancellationToken.IsCancellationRequested)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new ToolResult("Error: cancelled.");
+        }
+
+        if (gateResult.ErrorKind == "denied")
+        {
+            return ToolDenied(call.Name);
+        }
+
+        if (!gateResult.Ok)
+        {
+            if (gateResult.ErrorKind == "refused")
+            {
+                return new ToolResult("Error: " + (gateResult.Error ?? "refused"));
+            }
+
+            _log($"[app] {call.Name} failed: {gateResult.Error}");
+            if (recordDesktopReplyState) SetActionStatus($"✗ {call.Name}: {gateResult.Error}");
+            return new ToolResult($"Error: {call.Name} failed: {gateResult.Error}");
+        }
+
+        return new ToolResult(gateResult.Summary);
+    }
+
+    private async Task<ToolResult> ExecuteToolCoreAsync(
+        ToolCall call,
+        CancellationToken cancellationToken,
+        bool recordDesktopReplyState,
+        IReadOnlyList<string>? allowedFolders)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
         try
         {
             switch (call.Name)
             {
-                case "web_search":
-                {
-                    var query = GetStringArg(call.Arguments, "query");
-                    _log($"[app] web_search: \"{query}\"");
-                    return await WebTools.SearchAsync(query, cancellationToken);
-                }
-                case "web_fetch":
-                {
-                    var url = GetStringArg(call.Arguments, "url");
-                    _log($"[app] web_fetch: {url}");
-                    return await WebTools.FetchAsync(url, cancellationToken);
-                }
-                case "system_info":
-                    _log("[app] system_info");
-                    return await PcTools.SystemInfoAsync(cancellationToken);
-                case "list_directory":
-                {
-                    var path = GetStringArg(call.Arguments, "path");
-                    _log($"[app] list_directory: {path}");
-                    if (allowedFolders is not null && string.IsNullOrWhiteSpace(path))
-                    {
-                        return WithStatus("list_directory",
-                            "Error: a path is required. Network chat can only read inside: " +
-                            string.Join(", ", allowedFolders));
-                    }
-                    return PcTools.ListDirectory(path, allowedFolders);
-                }
-                case "find_files":
-                {
-                    var folder = GetStringArg(call.Arguments, "folder");
-                    var pattern = GetStringArg(call.Arguments, "pattern");
-                    _log($"[app] find_files: \"{pattern}\" in {folder}");
-                    return PcTools.FindFiles(folder, pattern, allowedFolders);
-                }
-                case "read_text_file":
-                {
-                    var filePath = GetStringArg(call.Arguments, "path");
-                    _log($"[app] read_text_file: {filePath}");
-                    return PcTools.ReadTextFile(filePath, allowedFolders);
-                }
-                case "get_file_info":
-                {
-                    var filePath = GetStringArg(call.Arguments, "path");
-                    _log($"[app] get_file_info: {filePath}");
-                    return PcTools.GetFileInfo(filePath, allowedFolders);
-                }
-                case "search_text_files":
-                {
-                    var folder = GetStringArg(call.Arguments, "folder");
-                    var query = GetStringArg(call.Arguments, "query");
-                    var pattern = GetStringArg(call.Arguments, "pattern");
-                    var maxResults = (int)GetNumberArg(call.Arguments, "max_results", 50);
-                    var caseSensitive = GetBoolArg(call.Arguments, "case_sensitive");
-                    _log($"[app] search_text_files: \"{query}\" in {folder} pattern={pattern}");
-                    return PcTools.SearchTextFiles(folder, query, pattern, maxResults, caseSensitive, allowedFolders);
-                }
-                case "list_processes":
-                {
-                    var nameFilter = GetStringArg(call.Arguments, "name");
-                    var limit = (int)GetNumberArg(call.Arguments, "limit", 50);
-                    _log($"[app] list_processes: name=\"{nameFilter}\" limit={limit}");
-                    return PcTools.ListProcesses(nameFilter, limit);
-                }
                 case "list_bookmarks":
                 {
                     var query = GetStringArg(call.Arguments, "query");
@@ -2319,131 +2423,6 @@ public sealed class ChatController : INotifyPropertyChanged
                     var mediaOnly = GetBoolArg(call.Arguments, "media_only");
                     _log($"[app] list_history: \"{query}\" media_only={mediaOnly} limit={limit:0}");
                     return PcTools.ListHistory(query, (int)Math.Clamp(limit <= 0 ? 30 : limit, 1, 300), mediaOnly);
-                }
-                case "write_text_file":
-                {
-                    var path = GetStringArg(call.Arguments, "path");
-                    var content = GetStringArg(call.Arguments, "content");
-                    if (!await ConfirmToolAsync("Write file",
-                            $"Path: {path}\n\n--- content ({content.Length} chars) ---\n{Truncate(content, 2000)}"))
-                    {
-                        _log($"[app] write_text_file: {path} (denied)");
-                        return ToolDenied(call.Name);
-                    }
-
-                    _log($"[app] write_text_file: {path}");
-                    return WithStatus("write_text_file", PcTools.WriteTextFile(path, content));
-                }
-                case "append_text_file":
-                {
-                    var path = GetStringArg(call.Arguments, "path");
-                    var content = GetStringArg(call.Arguments, "content");
-                    if (!await ConfirmToolAsync("Append to file",
-                            $"Path: {path}\n\n--- text to append ({content.Length} chars) ---\n{Truncate(content, 2000)}"))
-                    {
-                        _log($"[app] append_text_file: {path} (denied)");
-                        return ToolDenied(call.Name);
-                    }
-
-                    _log($"[app] append_text_file: {path}");
-                    return WithStatus("append_text_file", PcTools.AppendTextFile(path, content));
-                }
-                case "create_directory":
-                {
-                    var path = GetStringArg(call.Arguments, "path");
-                    if (!await ConfirmToolAsync("Create folder", $"Path: {path}"))
-                    {
-                        _log($"[app] create_directory: {path} (denied)");
-                        return ToolDenied(call.Name);
-                    }
-
-                    _log($"[app] create_directory: {path}");
-                    return WithStatus("create_directory", PcTools.CreateDirectory(path));
-                }
-                case "copy_file":
-                {
-                    var source = GetStringArg(call.Arguments, "source");
-                    var destination = GetStringArg(call.Arguments, "destination");
-                    var overwrite = GetBoolArg(call.Arguments, "overwrite");
-                    if (!await ConfirmToolAsync("Copy file",
-                            $"Source: {source}\nDestination: {destination}" + (overwrite ? "\n(overwrite existing destination)" : "")))
-                    {
-                        _log($"[app] copy_file: {source} -> {destination} (denied)");
-                        return ToolDenied(call.Name);
-                    }
-
-                    _log($"[app] copy_file: {source} -> {destination}");
-                    return WithStatus("copy_file", PcTools.CopyFile(source, destination, overwrite));
-                }
-                case "move_file":
-                {
-                    var source = GetStringArg(call.Arguments, "source");
-                    var destination = GetStringArg(call.Arguments, "destination");
-                    var overwrite = GetBoolArg(call.Arguments, "overwrite");
-                    if (!await ConfirmToolAsync("Move file",
-                            $"Source: {source}\nDestination: {destination}" + (overwrite ? "\n(overwrite existing destination)" : "")))
-                    {
-                        _log($"[app] move_file: {source} -> {destination} (denied)");
-                        return ToolDenied(call.Name);
-                    }
-
-                    _log($"[app] move_file: {source} -> {destination}");
-                    return WithStatus("move_file", PcTools.MoveFile(source, destination, overwrite));
-                }
-                case "edit_text_file":
-                {
-                    var path = GetStringArg(call.Arguments, "path");
-                    var oldText = GetStringArg(call.Arguments, "old_text");
-                    var newText = GetStringArg(call.Arguments, "new_text");
-                    if (!await ConfirmToolAsync("Edit file",
-                            $"Path: {path}\n\n--- replace ---\n{Truncate(oldText, 500)}\n\n--- with ---\n{Truncate(newText, 500)}"))
-                    {
-                        _log($"[app] edit_text_file: {path} (denied)");
-                        return ToolDenied(call.Name);
-                    }
-
-                    _log($"[app] edit_text_file: {path}");
-                    return WithStatus("edit_text_file", PcTools.EditTextFile(path, oldText, newText));
-                }
-                case "delete_file":
-                {
-                    var path = GetStringArg(call.Arguments, "path");
-                    if (!await ConfirmToolAsync("Delete file", $"Path: {path}\n\nThis permanently deletes the file."))
-                    {
-                        _log($"[app] delete_file: {path} (denied)");
-                        return ToolDenied(call.Name);
-                    }
-
-                    _log($"[app] delete_file: {path}");
-                    return WithStatus("delete_file", PcTools.DeleteFile(path));
-                }
-                case "download_file":
-                {
-                    var url = GetStringArg(call.Arguments, "url");
-                    var destination = GetStringArg(call.Arguments, "destination");
-                    var detail = string.IsNullOrWhiteSpace(url)
-                        ? $"Generate a random 1 MiB test file\nDestination: {destination}"
-                        : $"URL: {url}\nDestination: {destination}";
-                    if (!await ConfirmToolAsync("Download file", detail))
-                    {
-                        _log($"[app] download_file: {destination} (denied)");
-                        return ToolDenied(call.Name);
-                    }
-
-                    _log($"[app] download_file: {destination}");
-                    return WithStatus("download_file", await PcTools.DownloadFileAsync(url, destination, cancellationToken));
-                }
-                case "open_file":
-                {
-                    var path = GetStringArg(call.Arguments, "path");
-                    if (!await ConfirmToolAsync("Open file", $"Path: {path}"))
-                    {
-                        _log($"[app] open_file: {path} (denied)");
-                        return ToolDenied(call.Name);
-                    }
-
-                    _log($"[app] open_file: {path}");
-                    return WithStatus("open_file", PcTools.OpenFile(path));
                 }
                 case "open_application":
                 {
@@ -2553,47 +2532,6 @@ public sealed class ChatController : INotifyPropertyChanged
                     if (capNote is not null) waitResult = waitResult with { Text = waitResult.Text + capNote };
                     RememberScreenshotRegion(region, waitResult);
                     return WithStatus("wait", waitResult);
-                }
-                case "screenshot":
-                {
-                    if (!TryParseScreenshotCrop(call, out var crop, out var cropError))
-                    {
-                        _log($"[app] screenshot: invalid crop_* ({cropError})");
-                        return WithStatus("screenshot",
-                            $"Error: invalid crop_* values: {cropError} Omit crop_* for a full-monitor screenshot.");
-                    }
-                    var monitor = GetStringArg(call.Arguments, "monitor");
-                    var region = !string.IsNullOrWhiteSpace(monitor)
-                        ? monitor
-                        : GetStringArg(call.Arguments, "region");
-                    var parentViewId = GetStringArg(call.Arguments, "view_id");
-                    BrowserViewRecord? parentView = null;
-                    if (!string.IsNullOrWhiteSpace(parentViewId))
-                    {
-                        if (crop is null)
-                        {
-                            _log("[app] screenshot: chained zoom missing crop_*");
-                            return WithStatus("screenshot",
-                                "Error: a chained zoom needs crop_x/crop_y/crop_width/crop_height normalized 0-1000 over the parent view. Pass crop_* together with view_id, or omit view_id for a full-monitor screenshot.");
-                        }
-                        if (!PcTools.TryResolveZoomParent(parentViewId, region, out var resolvedParent, out var parentError))
-                        {
-                            _log($"[app] screenshot: zoom parent rejected ({parentError})");
-                            return WithStatus("screenshot", parentError);
-                        }
-                        parentView = resolvedParent;
-                        region = resolvedParent.Region;
-                    }
-                    _log($"[app] screenshot: {(string.IsNullOrWhiteSpace(region) ? "primary" : region)}" +
-                         (crop is { } zoom ? $" (zoomed {PcTools.DescribeCrop(zoom)}{(parentView is { } pv ? $" from view_id {pv.ViewId}" : "")})" : ""));
-                    var shot = await PcTools.CaptureScreenshotAsync(region, crop, parentView);
-                    var imageTokens = ChatClient.EstimateImageTokens(shot.Width, shot.Height);
-                    _log($"[app] screenshot captured {shot.Width}x{shot.Height} (native {shot.NativeWidth}x{shot.NativeHeight}, encode {shot.EncodeMs}ms, image_tokens={imageTokens}, shown to the model)" +
-                         (shot.Crop is { } taken ? $" (zoomed {PcTools.DescribeCrop(taken)} on {NormalizeRegion(region)})" : ""));
-                    var screenshotResult = new ToolResult(shot.Text, shot.ImageDataUri, ViewId: shot.ViewId,
-                        ImageWidth: shot.Width, ImageHeight: shot.Height);
-                    RememberScreenshotRegion(region, screenshotResult);
-                    return screenshotResult;
                 }
                 case "screenshot_blocks":
                 {
@@ -3273,19 +3211,6 @@ public sealed class ChatController : INotifyPropertyChanged
                     _log($"[app] search_training: \"{query}\"");
                     return TrainingIntegration.SearchTrainingText(_trainingStore, query, _log);
                 }
-                case "search_resources":
-                {
-                    var query = GetStringArg(call.Arguments, "query");
-                    _log($"[app] search_resources: \"{query}\"");
-                    return await _resources.SearchAsync(query, cancellationToken);
-                }
-                case "read_resource":
-                {
-                    var path = GetStringArg(call.Arguments, "path");
-                    var offset = (int)Math.Max(0, GetNumberArg(call.Arguments, "offset", 0));
-                    _log($"[app] read_resource: {path}");
-                    return await _resources.ReadAsync(path, offset, ct: cancellationToken);
-                }
                 case "set_plan":
                 {
                     var goal = GetStringArg(call.Arguments, "goal");
@@ -3330,12 +3255,6 @@ public sealed class ChatController : INotifyPropertyChanged
                         ? $"Step {stepNumber} marked blocked. Explain the blocker to the user and ask how to proceed; do not guess past it."
                         : $"Step {stepNumber} marked {status}. Continue with the next step.";
                 }
-                case "display_info":
-                    _log("[app] display_info");
-                    return await Task.Run(() => EnvironmentProbe.Summary(), cancellationToken);
-                case "list_windows":
-                    _log("[app] list_windows");
-                    return WindowTools.ListWindows();
                 case "activate_window":
                 {
                     var window = GetStringArg(call.Arguments, "window");
@@ -3442,12 +3361,6 @@ public sealed class ChatController : INotifyPropertyChanged
                     LogActionOutcome(call, fullscreenResult);
                     return WithStatus("video_fullscreen", fullscreenResult);
                 }
-                case "get_volume":
-                {
-                    _log("[app] get_volume");
-                    var volume = await Task.Run(() => AudioControl.GetVolume(), cancellationToken);
-                    return FormatVolume(volume);
-                }
                 case "set_volume":
                 {
                     var percent = GetNumberArg(call.Arguments, "percent", double.NaN);
@@ -3498,42 +3411,6 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
                     _log($"[app] media_control: {action}");
                     return WithStatus("media_control", PcTools.KeyPress(key));
-                }
-                case "list_macros":
-                {
-                    _log("[app] list_macros");
-                    var catalog = Truncate(ToolMacros.CatalogText(), 4000) +
-                                  "\n\nNext: call run_macro with name and a JSON object arguments string to execute the matching macro. " +
-                                  "Do not ask the user for details a macro can look up itself (for example play_playlist resolves the requested " +
-                                  "playlist name from bookmarks/history; pass the user's playlist description as name, site=\"youtube\" for YouTube).";
-                    return WithStatus("list_macros", new ToolResult(catalog));
-                }
-                case "run_macro":
-                {
-                    var macroName = GetStringArg(call.Arguments, "name");
-                    var macroArgsJson = GetRawJsonArg(call.Arguments, "arguments");
-                    var macroContext = CreateMacroContext();
-                    var macroResult = await RunMacroCoreAsync(
-                        macroName,
-                        macroArgsJson,
-                        macroContext,
-                        async (macro, args) =>
-                        {
-                            if (!MacroNeedsConfirmation(macro)) return true;
-                            var detail = DescribeMacroAction(macro, args);
-                            var approved = await ConfirmToolAsync(
-                                "Run macro " + macro.Name, detail, alwaysAsk: MacroAlwaysAsks(macro));
-                            if (!approved) _log($"[app] macro {macro.Name}: denied");
-                            return approved;
-                        },
-                        _log,
-                        cancellationToken);
-                    var resolvedMacroName = ToolMacros.TryGet(macroName.Trim(), out var macroDefinition)
-                        ? macroDefinition.Name
-                        : "run_macro";
-                    SetActionStatus(DescribeActionStatus("run_macro", macroResult));
-                    RecordTrainingActionEvidence(resolvedMacroName, macroResult, successIsVerified: true);
-                    return macroResult;
                 }
                 default:
                     return $"Error: unknown tool \"{call.Name}\".";

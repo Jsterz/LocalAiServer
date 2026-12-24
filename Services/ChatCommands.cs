@@ -75,11 +75,15 @@ public static class ChatCommands
 
     public static string HelpText(bool networkChat = false)
     {
+        // One command per line: "• /usage — what it does". The old fixed-width
+        // column padding relied on a monospace font; in the chat bubble's proportional
+        // font the columns collapsed and long summaries wrapped back to the left edge,
+        // making the list hard to read.
         var builder = new StringBuilder();
         builder.AppendLine(networkChat ? "Network chat commands:" : "Chat commands:");
         foreach (var command in All.Where(command => !networkChat || command.NetworkChat))
         {
-            builder.AppendLine($"  {command.Usage,-34} {command.Summary}");
+            builder.AppendLine($"• {command.Usage} — {command.Summary}");
         }
 
         if (networkChat)

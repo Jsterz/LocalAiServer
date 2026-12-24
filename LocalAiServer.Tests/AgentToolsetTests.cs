@@ -122,9 +122,12 @@ public sealed class AgentToolsetTests
             Assert.Contains(expected, names);
         }
 
+        var registry = new ChatClient().Registry;
         foreach (var name in names)
         {
-            Assert.Contains($"case \"{name}\":", controller);
+            Assert.True(
+                registry.Get(name) is not null || controller.Contains($"case \"{name}\":"),
+                $"Tool '{name}' has neither a registry entry nor a dispatcher case.");
         }
     }
 

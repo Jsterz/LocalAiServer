@@ -83,6 +83,66 @@ next to it.
   [docs/AGENT_TOOLSET.md](docs/AGENT_TOOLSET.md).
 - **Resources** — put reference documents in `Resources`; the model checks them
   first when answering.
+- **Image generation** — in ☰ menu → **AI**, choose an image provider:
+  **Off** (default), **ComfyUI**, **OpenAI-compatible API** (`/images/generations`),
+  or **Gemini**. ComfyUI uses the **ComfyUI base URL** (default `http://127.0.0.1:8188`)
+  and the **workflow path** to a ComfyUI **API-format** workflow export. Remote
+  providers use an optional **base URL** and **model** (provider defaults when
+  empty) plus an **API key** stored DPAPI-encrypted for the current Windows user.
+  When a provider is selected, the model can call `generate_image` with `prompt`
+  plus optional `provider`, `model`, `size`, `seed` and `negative_prompt`;
+  generated images save to the `Artifacts` folder and appear as clickable image
+  cards in chat. The tool is desktop-only (never offered in network chat or the
+  external API).
+
+## Use from other apps (OpenAI-compatible API)
+
+When the server is running, external apps can use Local AI Server as an
+OpenAI-compatible provider at `https://<LAN-IP>:<port>/v1` (the chat port,
+default `8081`):
+
+- `GET /v1/models` — lists the app's active model.
+- `POST /v1/chat/completions` — chat completions, streaming (SSE) and
+  non-streaming. Use the model id from `/v1/models` or any name; the server
+  always uses the app's active engine/model.
+- **Optional bearer token** — set `LocalApiToken` in `LocalAiServer.json`
+  (empty = no token). With a token set, requests without the matching
+  `Authorization: Bearer <token>` header get `401`.
+- Caller messages and `tools` are forwarded verbatim; **the desktop toolset is
+  NOT exposed to API callers**. External apps bring their own tools, and no
+  desktop action or confirmation runs.
+
+Example opencode custom-provider config (`opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "local-ai-server": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Local AI Server",
+      "options": {
+        "baseURL": "https://<LAN-IP>:8081/v1",
+        "apiKey": "<your LocalApiToken>"
+      },
+      "models": {
+        "local": { "name": "Local AI Server" }
+      }
+    }
+  },
+  "model": "local-ai-server/local"
+}
+```
+
+Use the token as `apiKey`; if `LocalApiToken` is empty, any placeholder works.
+The server must be started (Remote API mode needs no local engine, and other
+devices must trust the local CA as described below).
+
+> [!WARNING]
+> **The LAN API has no password unless `LocalApiToken` is set.** Anyone who
+> can reach the HTTPS port can send prompts to the engine, including any
+> remote API provider you configured. Set a token and keep the server off
+> untrusted networks.
 
 ## Safety notes
 
@@ -130,8 +190,9 @@ next to it.
   `https://<LAN-IP>:<port>/ca.cer`.
 - **Files** — `LocalAiServer.json`, `Models`, `Engines`, `Resources`, `Training`
   (with `Skills` and `Reflections` subfolders; deleting it resets learned
-  experience), and `Log` (default export folder for server and chat logs;
-  selectable in Settings → Directory) live next to `LocalAiServer.exe`, along
+  experience), `Artifacts` (generated images) and `Log` (default export
+  folder for server and chat logs; selectable in Settings → Directory) live next
+  to `LocalAiServer.exe`, along
   with `startup-error.log` (startup-crash details).
 - **Build (developers)** — requires the .NET 10 SDK. A Release build produces
   one compressed, self-contained single-file Windows x64 app at

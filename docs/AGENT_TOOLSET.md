@@ -1,17 +1,22 @@
 # Agent toolset (developer map)
 
-The desktop AI agent is offered OpenAI-compatible `tools` definitions by
-`ChatClient` and executes them through `ChatController.ExecuteToolAsync`.
-Every advertised tool has a matching dispatcher case (verified by
-`AgentToolsetTests`). **Authoritative catalog, permission model, macros, vision
-tiers, guardrails, training and coverage matrix:
+The desktop AI agent is offered OpenAI-compatible `tools` definitions from the
+harness `ToolRegistry` (`ChatClient.Registry`) and dispatches them through the
+same registry (`ITool`/`PolicyGate`) into `ChatController.ExecuteToolAsync`.
+Definitions are still seeded from the `ChatClient` tool-definition arrays for
+non-migrated tools (bridged as `GenericTool` entries), while the migrated
+file/web/resources/system/macro/image-generation tools live in
+`Services/Harness/Tools/`. Every advertised tool has a matching dispatcher
+case (verified by `AgentToolsetTests`). **Authoritative catalog, permission
+model, macros, vision tiers, guardrails, training and coverage matrix:
 [AGENT_GUIDE.md](AGENT_GUIDE.md).** This file is the short developer map.
 
 ## Where things live
 
 | Area | Source |
 | --- | --- |
-| Tool definitions | `Services/ChatClient.cs` (`PcToolDefinitions`, `ResourceToolDefinitions`, `WebToolDefinitions`, `BrowserReadToolDefinitions`) |
+| Harness core | `Services/Harness/` (`ITool`, `ToolRegistry`, `PolicyGate`, `ArtifactStore`, `IChatModelClient`; tools in `Services/Harness/Tools/`: `FileTools`, `WebResourceTools`, `SystemTools`, `MacroTools`, `GenerateImageTool`; image providers in `Services/Harness/ImageGen/`: `IImageGenProvider`, `ComfyUiImageProvider`, `OpenAiImageProvider`, `GeminiImageProvider`) |
+| Tool definitions | `Services/ChatClient.cs` (`Registry`; still seeded from `PcToolDefinitions`, `ResourceToolDefinitions`, `WebToolDefinitions`, `BrowserReadToolDefinitions` for non-migrated tools) |
 | Dispatcher + confirmations + network read-only | `Services/ChatController.cs` (`ExecuteToolAsync`, `ConfirmToolAsync`, `ExecuteBrowserReadToolAsync`, `BrowserReadToolNames`) |
 | Task macros | `Services/ToolMacros.cs` (`MacroRegistry`, `ToolMacros`, built-in 16 macros incl. `play_youtube_playlist` alias) |
 | Vision tiers | `Services/PcTools.Vision.cs`, `Services/PcTools.cs`, `Services/PcTools.Agent.cs`, `Services/BrowserAutomation.cs` |

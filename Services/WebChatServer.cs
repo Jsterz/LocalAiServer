@@ -65,6 +65,7 @@ public sealed class WebChatServer : IDisposable
     private readonly Action<string> _log;
     private readonly ResourceStore _resources;
     private readonly ChatClient _chat;
+    private readonly OpenAiApiHandler _openAiApi;
     private readonly Func<ToolCall, CancellationToken, Task<ToolResult>>? _readOnlyToolExecutor;
     private readonly Func<int>? _contextTokensProvider;
     private readonly Func<int>? _enginePortProvider;
@@ -92,13 +93,15 @@ public sealed class WebChatServer : IDisposable
         Func<int>? contextTokensProvider = null,
         Func<int>? enginePortProvider = null,
         Func<string?, X509Certificate2>? certificateFactory = null,
-        LocalCertificateAuthority? certificateAuthority = null)
+        LocalCertificateAuthority? certificateAuthority = null,
+        OpenAiApiHandler? openAiApiHandler = null)
     {
         _settingsProvider = settingsProvider;
         _stateProvider = stateProvider;
         _chatTargetProvider = chatTargetProvider;
         _resources = resources;
         _chat = new ChatClient(resources);
+        _openAiApi = openAiApiHandler ?? new OpenAiApiHandler();
         _log = log;
         _readOnlyToolExecutor = readOnlyToolExecutor;
         _contextTokensProvider = contextTokensProvider;
@@ -267,6 +270,7 @@ public sealed class WebChatServer : IDisposable
         Stop();
         _generationGate.Dispose();
         _chat.Dispose();
+        _openAiApi.Dispose();
     }
 
     /// <summary>This PC's preferred LAN IPv4 address (192.168.x.x first), or null when none is up.</summary>
@@ -496,6 +500,85 @@ public sealed class WebChatServer : IDisposable
                 }
 
                 await HandleChatAsync(stream, body, serverToken, session.Id);
+                break;
+            }
+
+            case ("GET", "/v1/models"):
+            {
+                var authorization = headers.TryGetValue("Authorization", out var authHeader) ? authHeader : null;
+                var result = _openAiApi.ListModels(authorization, _settingsProvider(), SafeModelName());
+                await WriteJsonAsync(stream, result.Status, result.Payload);
+                break;
+            }
+
+            case ("POST", "/v1/chat/completions"):
+            {
+                var settingsNow = _settingsProvider();
+                var authorization = headers.TryGetValue("Authorization", out var authHeader) ? authHeader : null;
+                if (!OpenAiApiHandler.IsAuthorized(settingsNow, authorization))
+                {
+                    await WriteJsonErrorAsync(stream, 401, "Invalid API token.");
+                    break;
+                }
+
+                byte[] body;
+                try
+                {
+                    body = await ReadBodyAsync(reader, headers, readToken);
+                }
+                catch (HttpStatusException ex)
+                {
+                    await WriteJsonErrorAsync(stream, ex.Status, ex.Message);
+                    break;
+                }
+
+                if (!settingsNow.IsRemoteMode && _stateProvider() != ServerState.Running)
+                {
+                    await WriteJsonErrorAsync(stream, 503, "engine not started");
+                    break;
+                }
+
+                if (OpenAiApiHandler.WantsStream(body))
+                {
+                    OpenAiApiHandler.OpenAiResult? streamResult;
+                    try
+                    {
+                        streamResult = await _openAiApi.StreamChatCompletionsAsync(
+                            body, authorization, settingsNow, SafeTarget(), _log,
+                            ct => WriteSseHeadersAsync(stream, ct),
+                            (data, ct) => WriteChunkAsync(stream, data, ct),
+                            serverToken);
+                    }
+                    catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    if (streamResult is not null)
+                    {
+                        await WriteJsonAsync(stream, streamResult.Status, streamResult.Payload);
+                    }
+                    break;
+                }
+
+                OpenAiApiHandler.OpenAiResult result;
+                try
+                {
+                    result = await _openAiApi.ChatCompletionsAsync(
+                        body, authorization, settingsNow, SafeTarget(), _log, serverToken);
+                }
+                catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (OperationCanceledException ex)
+                {
+                    _log($"[app] OpenAI API model request timed out or was cancelled: {ex.Message}");
+                    await WriteJsonErrorAsync(stream, 504, "Model request timed out or was cancelled.");
+                    break;
+                }
+
+                await WriteJsonAsync(stream, result.Status, result.Payload);
                 break;
             }
 
@@ -983,10 +1066,14 @@ public sealed class WebChatServer : IDisposable
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Error"
     };
 
@@ -1017,6 +1104,19 @@ public sealed class WebChatServer : IDisposable
             "Connection: close\r\n\r\n";
         await stream.WriteAsync(Encoding.ASCII.GetBytes(header));
         await stream.FlushAsync();
+    }
+
+    private static async Task WriteSseHeadersAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        var header =
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/event-stream\r\n" +
+            "Transfer-Encoding: chunked\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\n" +
+            "Connection: close\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(header), cancellationToken);
+        await stream.FlushAsync(cancellationToken);
     }
 
     internal static async Task WriteChunkAsync(
@@ -1665,10 +1765,10 @@ public sealed class WebChatServer : IDisposable
         function networkHelpText() {
           return [
             'Network chat commands:',
-            '  /help                Show this list.',
-            '  /export              Download this conversation as a .txt file.',
-            '  /clear (or /new)     Clear this conversation.',
-            '  /status              Show connection, model and chat log usage.',
+            '• /help — Show this list.',
+            '• /export [chat] — Download this conversation as a .txt file.',
+            '• /clear — Clear this conversation (alias: /new).',
+            '• /status — Show connection, model and chat log usage.',
             '',
             'Macros (/macro, /macros) and host server-log export (/export log, /export all) are only available in desktop chat and quick chat.'
           ].join('\n');

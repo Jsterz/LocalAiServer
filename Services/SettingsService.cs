@@ -33,6 +33,9 @@ public sealed class SettingsService
     /// <summary>Default log export folder name, next to the exe.</summary>
     public const string DefaultLogFolderName = "Log";
 
+    /// <summary>Default artifact folder name, next to the exe.</summary>
+    public const string DefaultArtifactsFolderName = "Artifacts";
+
     /// <summary>
     /// Resolves a stored/UI folder value against the runtime directory (the exe
     /// folder): relative values like "Models" or "Resources" become absolute
@@ -157,6 +160,12 @@ public sealed class SettingsService
             changed = true;
         }
 
+        if (string.IsNullOrWhiteSpace(settings.ArtifactsFolder))
+        {
+            settings.ArtifactsFolder = DefaultArtifactsFolderName;
+            changed = true;
+        }
+
         // Folder settings are stored relative to the runtime directory by default
         // ("Models", "Engines", "Resources") and resolved to absolute here so the whole app
         // works with real paths; Save() writes the relative form back. An absolute
@@ -190,6 +199,61 @@ public sealed class SettingsService
         {
             changed = true;
         }
+
+        var artifactsFolderStored = settings.ArtifactsFolder.Trim();
+        settings.ArtifactsFolder = ResolveFolderForLoad(settings.ArtifactsFolder, DefaultArtifactsFolderName);
+        if (!string.Equals(ToStoredPath(settings.ArtifactsFolder), artifactsFolderStored, StringComparison.OrdinalIgnoreCase))
+        {
+            changed = true;
+        }
+
+        var comfyWorkflowStored = (settings.ComfyUiWorkflowJsonPath ?? "").Trim();
+        if (comfyWorkflowStored.Length == 0)
+        {
+            if (settings.ComfyUiWorkflowJsonPath is not null)
+            {
+                if (settings.ComfyUiWorkflowJsonPath.Length != 0)
+                {
+                    changed = true;
+                }
+            }
+            settings.ComfyUiWorkflowJsonPath = "";
+        }
+        else
+        {
+            try
+            {
+                var resolvedWorkflow = ResolveRuntimePath(comfyWorkflowStored);
+                settings.ComfyUiWorkflowJsonPath = resolvedWorkflow;
+                if (!string.Equals(ToStoredPath(resolvedWorkflow), comfyWorkflowStored, StringComparison.OrdinalIgnoreCase))
+                {
+                    changed = true;
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                settings.ComfyUiWorkflowJsonPath = "";
+                changed = true;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(settings.ComfyUiBaseUrl))
+        {
+            settings.ComfyUiBaseUrl = "http://127.0.0.1:8188";
+            changed = true;
+        }
+        else
+        {
+            var comfyBaseUrl = settings.ComfyUiBaseUrl.Trim();
+            if (!string.Equals(settings.ComfyUiBaseUrl, comfyBaseUrl, StringComparison.Ordinal))
+            {
+                settings.ComfyUiBaseUrl = comfyBaseUrl;
+                changed = true;
+            }
+        }
+
+        changed |= NormalizeImageGenSettings(settings);
+
         // The old self-signed HTTPS checkbox is gone: network chat is always HTTPS
         // (local CA) and LAN-accessible, so migrate older saved settings that turned
         // either option off.
@@ -387,6 +451,13 @@ public sealed class SettingsService
         settings.RemoteModel = (settings.RemoteModel ?? "").Trim();
         settings.RemoteModelCache ??= new System.Collections.Generic.List<string>();
 
+        var localApiToken = (settings.LocalApiToken ?? "").Trim();
+        if (!string.Equals(settings.LocalApiToken, localApiToken, StringComparison.Ordinal))
+        {
+            settings.LocalApiToken = localApiToken;
+            changed = true;
+        }
+
         // Keep a stock system prompt in step with the current default; a custom prompt is left alone.
         if (string.IsNullOrWhiteSpace(settings.SystemPrompt) || settings.SystemPromptIsDefault)
         {
@@ -435,6 +506,8 @@ public sealed class SettingsService
         var resourcesFolder = Settings.ResourcesFolder;
         var trainingFolder = Settings.TrainingFolder;
         var logFolder = Settings.LogFolder;
+        var artifactsFolder = Settings.ArtifactsFolder;
+        var comfyWorkflowJsonPath = Settings.ComfyUiWorkflowJsonPath;
         try
         {
             Directory.CreateDirectory(SettingsDirectory);
@@ -443,6 +516,8 @@ public sealed class SettingsService
             Settings.ResourcesFolder = ToStoredPath(resourcesFolder);
             Settings.TrainingFolder = ToStoredPath(trainingFolder);
             Settings.LogFolder = ToStoredPath(logFolder);
+            Settings.ArtifactsFolder = ToStoredPath(artifactsFolder);
+            Settings.ComfyUiWorkflowJsonPath = ToStoredPath(comfyWorkflowJsonPath);
             var json = JsonSerializer.Serialize(Settings, JsonOptions);
             var temp = SettingsFile + ".tmp";
             File.WriteAllText(temp, json);
@@ -459,6 +534,8 @@ public sealed class SettingsService
             Settings.ResourcesFolder = resourcesFolder;
             Settings.TrainingFolder = trainingFolder;
             Settings.LogFolder = logFolder;
+            Settings.ArtifactsFolder = artifactsFolder;
+            Settings.ComfyUiWorkflowJsonPath = comfyWorkflowJsonPath;
         }
     }
 
@@ -515,6 +592,52 @@ public sealed class SettingsService
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Migrates the legacy ComfyUiEnabled toggle (true with a blank provider becomes
+    /// "comfyui" and the legacy flag is cleared) and canonicalizes the generic image
+    /// generation settings: the provider is trimmed and lowercased, "none" and blank
+    /// become "", and unknown non-empty provider ids are preserved so the tool can
+    /// report them. Base URL and model are trimmed. Returns true iff anything changed.
+    /// </summary>
+    internal static bool NormalizeImageGenSettings(AppSettings settings)
+    {
+        var changed = false;
+        var providerRaw = (settings.ImageGenProvider ?? "").Trim().ToLowerInvariant();
+        if (settings.ComfyUiEnabled)
+        {
+            if (providerRaw.Length == 0)
+            {
+                providerRaw = "comfyui";
+            }
+
+            settings.ComfyUiEnabled = false;
+            changed = true;
+        }
+
+        var provider = providerRaw == "none" ? "" : providerRaw;
+        if (!string.Equals(settings.ImageGenProvider, provider, StringComparison.Ordinal))
+        {
+            settings.ImageGenProvider = provider;
+            changed = true;
+        }
+
+        var baseUrl = (settings.ImageGenBaseUrl ?? "").Trim();
+        if (!string.Equals(settings.ImageGenBaseUrl, baseUrl, StringComparison.Ordinal))
+        {
+            settings.ImageGenBaseUrl = baseUrl;
+            changed = true;
+        }
+
+        var model = (settings.ImageGenModel ?? "").Trim();
+        if (!string.Equals(settings.ImageGenModel, model, StringComparison.Ordinal))
+        {
+            settings.ImageGenModel = model;
+            changed = true;
+        }
+
+        return changed;
     }
 
     /// <summary>
