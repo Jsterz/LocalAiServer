@@ -588,6 +588,33 @@
                                             ToolTip="Shows a Windows admin prompt (UAC) once to allow incoming network-chat connections from this network on the port at left"
                                             Click="AllowFirewall_Click" />
                                 </Grid>
+
+                                <StackPanel Margin="0,14,0,0">
+                                    <CheckBox x:Name="ExternalApiEnabledCheck"
+                                              Content="Allow external AI API (OpenAI-compatible)"
+                                              Checked="BehaviorCheck_Changed"
+                                              Unchecked="BehaviorCheck_Changed" />
+
+                                    <TextBlock Text="External API URL" Style="{StaticResource FieldLabel}" Margin="2,10,0,5" />
+                                    <TextBox x:Name="ExternalApiUrlText"
+                                             IsReadOnly="True"
+                                             ToolTip="OpenAI-compatible base URL; the URL ends in /v1." />
+
+                                    <TextBlock x:Name="ExternalApiStatusText"
+                                               Style="{StaticResource FieldLabel}"
+                                               TextWrapping="Wrap"
+                                               Margin="2,6,0,0" />
+
+                                    <TextBlock Text="External API key (optional)" Style="{StaticResource FieldLabel}" Margin="2,10,0,5" />
+                                    <TextBox x:Name="LocalApiTokenBox"
+                                             LostFocus="LocalApiTokenBox_LostFocus"
+                                             ToolTip="Leave empty to allow anyone on the LAN to connect without a key." />
+
+                                    <TextBlock Style="{StaticResource FieldLabel}"
+                                               TextWrapping="Wrap"
+                                               Margin="2,8,0,0"
+                                               Text="The URL ends in /v1. Any model name resolves to the current server model. An empty key allows anyone on the LAN to connect." />
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 

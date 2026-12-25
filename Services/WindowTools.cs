@@ -18,13 +18,65 @@ namespace LocalAiServer.Services;
 /// </summary>
 public static class WindowTools
 {
-    private sealed record WindowInfo(
+    internal sealed record WindowInfo(
         IntPtr Handle, string Title, uint Pid, string ProcessName,
-        Rectangle Rect, Rectangle RestoreRect, bool IsMaximized, bool IsMinimized, bool IsActive);
+        Rectangle Rect, Rectangle RestoreRect, bool IsMaximized, bool IsMinimized, bool IsActive,
+        bool IsFullscreen, long WorkingSetBytes);
 
     /// <summary>A window found by the launch auto-locate: title/process plus the monitor it is on.</summary>
     public sealed record LocatedWindow(
         IntPtr Handle, string Title, string ProcessName, uint Pid, string Monitor, string Region);
+
+    /// <summary>A visible titled top-level window with its placed rect, restore rect and monitor/region labels.</summary>
+    internal sealed record TargetInfo(
+        IntPtr Handle, string Title, string ProcessName, string Monitor, string Region,
+        Rectangle Bounds, Rectangle RestoreBounds, bool Minimized, bool Maximized,
+        bool Fullscreen = false);
+
+    /// <summary>
+    /// The target description for a still-live visible titled top-level window, or null when
+    /// the handle is gone / not one of the enumerated windows.
+    /// </summary>
+    internal static TargetInfo? DescribeTarget(IntPtr handle)
+    {
+        try
+        {
+            if (handle == IntPtr.Zero) return null;
+            var w = EnumerateWindows().FirstOrDefault(x => x.Handle == handle);
+            if (w is null) return null;
+            var bounds = w.IsMinimized ? w.RestoreRect : w.Rect;
+            var monitor = MonitorLabel(bounds);
+            var region = DisplayLayout.FindAt(bounds)?.MonitorNumber.ToString() ?? "primary";
+            return new TargetInfo(
+                w.Handle, w.Title, w.ProcessName, monitor, region,
+                bounds, w.RestoreRect, w.IsMinimized, w.IsMaximized, w.IsFullscreen);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Clips a window rect to the virtual screen rectangle (empty when off-screen).</summary>
+    internal static Rectangle ClipToVirtualScreen(Rectangle rect, Rectangle virtualScreen) =>
+        Rectangle.Intersect(rect, virtualScreen);
+
+    /// <summary>Clips a window rect to the current virtual screen (empty when off-screen).</summary>
+    internal static Rectangle ClipToVirtualScreen(Rectangle rect) =>
+        ClipToVirtualScreen(rect, SystemInformation.VirtualScreen);
+
+    /// <summary>Model-facing description of a window target's monitor, rect and state.</summary>
+    internal static string DescribeTargetForModel(TargetInfo target)
+    {
+        if (target.Minimized)
+        {
+            var restore = target.RestoreBounds;
+            return $"\"{target.Title}\" ({target.ProcessName}) is minimized; it restores on {target.Monitor} at {restore.X},{restore.Y} {restore.Width}x{restore.Height}";
+        }
+        var bounds = target.Bounds;
+        var state = target.Fullscreen ? "fullscreen" : target.Maximized ? "maximized" : "normal";
+        return $"\"{target.Title}\" ({target.ProcessName}) on {target.Monitor}, window rect {bounds.X},{bounds.Y} {bounds.Width}x{bounds.Height}, {state}";
+    }
 
     private const int SwRestore = 9;
     private const int SwMaximize = 3;
@@ -43,25 +95,40 @@ public static class WindowTools
     // set_window_state(restore) can undo it exactly.
     private static readonly Dictionary<IntPtr, (WindowPlacement Placement, int Style)> FullscreenSaved = new();
 
-    public static string ListWindows()
+    internal static string FormatWindowLine(int index, WindowInfo w, IntPtr taskWindowHandle, string monitorLabel)
+    {
+        var placed = w.IsMinimized ? w.RestoreRect : w.Rect;
+        var state = w.IsMinimized ? "minimized" : w.IsFullscreen ? "fullscreen" : w.IsMaximized ? "maximized" : "normal";
+        var mem = w.WorkingSetBytes > 0 ? $", {FormatBytes(w.WorkingSetBytes)}" : "";
+        var task = taskWindowHandle != IntPtr.Zero && w.Handle == taskWindowHandle;
+        return $"[{index}] \"{w.Title}\" ({w.ProcessName}, pid {w.Pid}{mem}), {state}, on {monitorLabel}, rect {placed.X},{placed.Y} {placed.Width}x{placed.Height}{(w.IsActive ? " [active]" : "")}{(task ? " [task]" : "")}";
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes >= 1024L * 1024 * 1024)
+        {
+            return (bytes / 1073741824.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " GB";
+        }
+        return (bytes / 1048576.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " MB";
+    }
+
+    public static string ListWindows(IntPtr taskWindowHandle = default)
     {
         try
         {
             var windows = EnumerateWindows();
             if (windows.Count == 0) return "No visible windows with titles were found.";
-            var fore = GetForegroundWindow();
             var lines = new List<string>();
             for (var i = 0; i < windows.Count; i++)
             {
                 var w = windows[i];
-                var state = w.IsMinimized ? "minimized" : w.IsMaximized ? "maximized" : "normal";
                 // A minimized window's live rect is off-screen; report where it will
                 // restore to (the monitor the user actually sees it on) instead.
                 var placed = w.IsMinimized ? w.RestoreRect : w.Rect;
                 var where = w.IsMinimized
                     ? $"{MonitorLabel(placed)} (minimized: activate_window restores it there)"
                     : MonitorLabel(placed);
-                var active = w.Handle == fore ? " [active]" : "";
                 // Browsers pop a playing video out into their own small always-on-top
                 // window; label it so the agent does not treat it as the page (and does
                 // not "fullscreen the video" by fullscreening the browser instead).
@@ -69,7 +136,7 @@ public static class WindowTools
                            w.Title.Contains("picture in picture", StringComparison.OrdinalIgnoreCase)
                     ? " [popped-out video player (picture-in-picture), not the page - use video_fullscreen or return to the watch page]"
                     : "";
-                lines.Add($"[{i + 1}] \"{w.Title}\" ({w.ProcessName}, pid {w.Pid}), {state}, on {where}, rect {placed.X},{placed.Y} {placed.Width}x{placed.Height}{active}{note}");
+                lines.Add(FormatWindowLine(i + 1, w, taskWindowHandle, where) + note);
             }
             return "Windows (refer to a window by title; the numbering can change as windows open/close):\n" + string.Join("\n", lines);
         }
@@ -257,6 +324,36 @@ public static class WindowTools
         return display is null ? "unknown monitor" : DisplayLayout.Label(display);
     }
 
+    private static string ResultingState(IntPtr handle, bool minimized)
+    {
+        Rectangle rect;
+        if (minimized)
+        {
+            var placement = new WindowPlacement { Length = Marshal.SizeOf<WindowPlacement>() };
+            if (GetWindowPlacement(handle, ref placement))
+            {
+                var normal = placement.NormalPosition;
+                rect = Rectangle.FromLTRB(normal.Left, normal.Top, normal.Right, normal.Bottom);
+            }
+            else
+            {
+                rect = Rectangle.Empty;
+            }
+        }
+        else if (GetWindowRect(handle, out var current))
+        {
+            rect = Rectangle.FromLTRB(current.Left, current.Top, current.Right, current.Bottom);
+        }
+        else
+        {
+            rect = Rectangle.Empty;
+        }
+        var state = minimized || IsIconic(handle) ? "minimized"
+            : IsZoomed(handle) ? "maximized"
+            : IsFullscreenRect(rect, Screen.FromRectangle(rect).Bounds) ? "fullscreen" : "normal";
+        return $" Now {state} on {MonitorLabel(rect)}, rect {rect.X},{rect.Y} {rect.Width}x{rect.Height}.";
+    }
+
     public static string MoveWindow(string? window, string? monitor)
     {
         try
@@ -280,7 +377,12 @@ public static class WindowTools
                 return $"Error: SetWindowPos failed for \"{w.Title}\" (Win32 {Marshal.GetLastWin32Error()}).";
             }
 
-            return $"Moved \"{w.Title}\" to {label} (working area {wa.X},{wa.Y} {wa.Width}x{wa.Height}; full display {bounds.Width}x{bounds.Height}).";
+            GetWindowRect(w.Handle, out var nowRect);
+            var now = Rectangle.FromLTRB(nowRect.Left, nowRect.Top, nowRect.Right, nowRect.Bottom);
+            var state = IsIconic(w.Handle) ? "minimized"
+                : IsZoomed(w.Handle) ? "maximized"
+                : IsFullscreenRect(now, Screen.FromRectangle(now).Bounds) ? "fullscreen" : "normal";
+            return $"Moved \"{w.Title}\" to {label}: now rect {now.Left},{now.Top} {now.Width}x{now.Height} ({state}), on {MonitorLabel(now)}.";
         }
         catch (Exception ex)
         {
@@ -302,19 +404,19 @@ public static class WindowTools
                 case "maximize":
                 case "maximise":
                     ShowWindow(w.Handle, SwMaximize);
-                    return $"Maximized \"{w.Title}\".";
+                    return $"Maximized \"{w.Title}\"." + ResultingState(w.Handle, minimized: false);
                 case "minimize":
                 case "minimise":
                     ShowWindow(w.Handle, SwMinimize);
-                    return $"Minimized \"{w.Title}\".";
+                    return $"Minimized \"{w.Title}\"." + ResultingState(w.Handle, minimized: true);
                 case "restore":
                 case "normal":
-                    return RestoreWindow(w);
+                    return RestoreWindow(w) + ResultingState(w.Handle, minimized: false);
                 case "fullscreen":
                 case "full_screen":
                 case "full-screen":
-                    if (FullscreenSaved.ContainsKey(w.Handle)) return RestoreWindow(w);
-                    return EnterFullscreen(w);
+                    if (FullscreenSaved.ContainsKey(w.Handle)) return RestoreWindow(w) + ResultingState(w.Handle, minimized: false);
+                    return EnterFullscreen(w) + ResultingState(w.Handle, minimized: false);
                 default:
                     return $"Error: unknown window state '{state}' (use maximize, restore, minimize or fullscreen).";
             }
@@ -504,12 +606,14 @@ public static class WindowTools
 
             GetWindowThreadProcessId(handle, out var pid);
             var processName = "";
+            long workingSet = 0;
             try
             {
                 if (pid != 0)
                 {
                     using var process = Process.GetProcessById((int)pid);
                     processName = process.ProcessName;
+                    workingSet = process.WorkingSet64;
                 }
             }
             catch { /* process may have exited */ }
@@ -530,10 +634,13 @@ public static class WindowTools
                 }
             }
 
+            var style = GetWindowLong(handle, GwlStyle);
+            var fullscreen = !minimized && ((style & WsCaption) != WsCaption && IsFullscreenRect(windowRect, Screen.FromRectangle(windowRect).Bounds) || FullscreenSaved.ContainsKey(handle));
             results.Add(new WindowInfo(
                 handle, title, pid, processName,
                 windowRect, restoreRect,
-                IsZoomed(handle), minimized, handle == fore));
+                IsZoomed(handle), minimized, handle == fore,
+                fullscreen, workingSet));
             return true;
         }, IntPtr.Zero);
 
@@ -544,6 +651,25 @@ public static class WindowTools
             .ThenBy(w => w.Pid)
             .ThenBy(w => w.Handle.ToInt64())
             .ToList();
+    }
+
+    /// <summary>True when the window rect covers the entire monitor bounds (borderless fullscreen).</summary>
+    internal static bool IsFullscreenRect(Rectangle windowRect, Rectangle monitorBounds) =>
+        windowRect.Width > 0 && windowRect.Height > 0 &&
+        windowRect.Left <= monitorBounds.Left && windowRect.Top <= monitorBounds.Top &&
+        windowRect.Right >= monitorBounds.Right && windowRect.Bottom >= monitorBounds.Bottom;
+
+    /// <summary>Snapshot of all visible titled windows; never throws (empty on failure).</summary>
+    internal static IReadOnlyList<WindowInfo> SnapshotAll()
+    {
+        try
+        {
+            return EnumerateWindows();
+        }
+        catch
+        {
+            return Array.Empty<WindowInfo>();
+        }
     }
 
     /// <summary>Handles of the top-level windows open right now, for spotting a popup a click opened.</summary>
@@ -573,7 +699,9 @@ public static class WindowTools
         {
             var opened = EnumerateWindows()
                 .Where(window => !before.Contains(window.Handle))
-                .Select(window => $"\"{window.Title}\" ({window.ProcessName})")
+                .Select(window => DescribeTarget(window.Handle) is { } target
+                    ? DescribeTargetForModel(target)
+                    : $"\"{window.Title}\" ({window.ProcessName})")
                 .Take(3)
                 .ToList();
             return opened.Count == 0

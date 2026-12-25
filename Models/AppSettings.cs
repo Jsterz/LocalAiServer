@@ -317,6 +317,13 @@ public sealed class AppSettings
     /// </summary>
     public bool WebChatEnabled { get; set; } = true;
 
+    /// <summary>
+    /// Serve the model-only OpenAI-compatible <c>/v1</c> routes
+    /// (for example <c>/v1/models</c> and <c>/v1/chat/completions</c>) on the network
+    /// chat port. On by default.
+    /// </summary>
+    public bool ExternalApiEnabled { get; set; } = true;
+
     /// <summary>Port for the network chat page; kept distinct from the engine port (8080).</summary>
     public int WebChatPort { get; set; } = 8081;
 

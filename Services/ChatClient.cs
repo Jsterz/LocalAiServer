@@ -164,6 +164,15 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
     private const int StallWarningThreshold = 3;
     private const int StallStopThreshold = 5;
 
+    // Candidate stall guard: consecutive calls on an active candidate without
+    // verified progress (see StreamRoundsAsync). At CandidateStallWarningSteps the
+    // tool result carries a [app] CANDIDATE STALL note; at CandidateStallBlockSteps
+    // browser actions and web_fetch are refused until candidate_result advances.
+    private const int CandidateStallWarningSteps = 4;
+    private const int CandidateStallBlockSteps = 6;
+
+    internal static bool IsCandidateStallAction(string? name) => name is "open_url" or "click_at" or "type_text" or "key_press" or "scroll_at" or "mouse_move" or "browser_back" or "browser_forward" or "web_fetch";
+
     // Maximum fraction of a small/medium context window the serialized tool schemas
     // may occupy before their prose descriptions are shortened. On a 16k window the
     // full desktop schemas alone were ~8.6k tokens (~52%), leaving almost no room for
@@ -212,7 +221,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
     {
         "system_info", "list_directory", "find_files", "read_text_file", "get_file_info",
         "search_text_files", "list_processes", "list_bookmarks", "list_history",
-        "display_info", "list_windows", "get_volume", "screenshot", "screenshot_blocks"
+        "display_info", "list_windows", "app_monitor", "get_volume", "screenshot", "screenshot_blocks"
     };
 
     internal const string VisionTierGuidance =
@@ -350,7 +359,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
             function = new
             {
                 name = "screenshot_blocks",
-                description = "Tier-3 vision scan: capture the chosen monitor (or a focus_x/focus_y/focus_width/focus_height crop normalized 0-1000 over it) as a cols x rows grid (default 2x2, max 3x3 and 6 blocks) of overlapping zoomed block images, returning a text manifest plus every block image. Each block is a separate image with its own view_id and is bounded in pixels and image tokens (detail_max_side default 1024, clamped 512-1600; total image tokens capped by max_total_image_tokens default 2400, and further reduced for tight context windows). " + VisionTierGuidance + " Use focus_* to scan only the relevant area; blocks may be omitted/reduced when the token budget is tight, and a very tight context returns only the budget manifest.",
+                description = "Tier-3 vision scan: capture the chosen monitor (or a focus_x/focus_y/focus_width/focus_height crop normalized 0-1000 over it) as a cols x rows grid (default 2x2, max 3x3 and 6 blocks) of overlapping zoomed block images, returning a text manifest plus every block image. Each block is a separate image with its own view_id and is bounded in pixels and image tokens (detail_max_side default 1024, clamped 512-1600; total image tokens capped by max_total_image_tokens default 2400, and further reduced for tight context windows). " + VisionTierGuidance + " Use focus_* to scan only the relevant area; blocks may be omitted/reduced when the token budget is tight, and a very tight context returns only the budget manifest. Window-first vision: during a task, screenshot with no arguments scans the task's own window (open_url/open_application/activate_window results already include a window screenshot); use screenshot_blocks only when a window/monitor overview is too small.",
                 parameters = new
                 {
                     type = "object",
@@ -402,7 +411,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
             function = new
             {
                 name = "click_at",
-                description = "Click the mouse at normalized coordinates (0-1000 across the screenshot identified by view_id; 0,0 is top-left). REQUIRED view_id: pass the exact view_id returned with the screenshot/action image you are aiming from; an older/stale/unknown view_id or conflicting region/crop_* values are rejected instead of silently reusing the latest mutable crop. A click that would land on the browser's own chrome (tab strip, bookmarks toolbar or address bar) is refused using UIA point/ancestor classification (unknown targets in the top chrome band are treated conservatively), while page document/content controls remain clickable. The cursor is placed and read back before dispatch; if placement fails no click is sent and the actual error is returned. A selected-tab mismatch (even on the same host) is refused. The result includes a screenshot with a NEW view_id after the click settles, the task's page history, and structured outcome fields: verified navigation comes from before/after full URIs in the verified selected tab; changed=false is only a hint and not proof of failure, and title stability is not proof of no navigation. The first action of a task asks the user to confirm; after approval the target is reactivated/revalidated. If the task tab still reports loading, the click is NOT sent and a fresh screenshot is returned; call wait, confirm loading finished, then re-aim from the new view_id.",
+                description = "Click the mouse at normalized coordinates (0-1000 across the screenshot identified by view_id; 0,0 is top-left). REQUIRED view_id: pass the exact view_id returned with the screenshot/action image you are aiming from; an older/stale/unknown view_id or conflicting region/crop_* values are rejected instead of silently reusing the latest mutable crop. A click that would land on the browser's own chrome (tab strip, bookmarks toolbar or address bar) is refused using UIA point/ancestor classification (unknown targets in the top chrome band are treated conservatively), while page document/content controls remain clickable. The cursor is placed and read back before dispatch; if placement fails no click is sent and the actual error is returned. A selected-tab mismatch (even on the same host) is refused. The result includes a screenshot with a NEW view_id after the click settles, the task's page history, and structured outcome fields: verified navigation comes from before/after full URIs in the verified selected tab; changed=false is only a hint and not proof of failure, and title stability is not proof of no navigation. The first action of a task asks the user to confirm; after approval the target is reactivated/revalidated. If the task tab still reports loading, the click is NOT sent and a fresh screenshot is returned; call wait, confirm loading finished, then re-aim from the new view_id. The result attaches a fresh screenshot of the clicked window (or monitor) with a new view_id and states whether the window's pixels changed; if it says the window did not visibly change, zoom in on the target with that view_id + crop_* and re-aim instead of repeating the same click. Clicks inside the task's own verified selected tab are allowed after normal in-tab navigation (search results, links, redirects); only a different tab or browser window is refused.",
                 parameters = new
                 {
                     type = "object",
@@ -450,7 +459,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
             function = new
             {
                 name = "key_press",
-                description = "Press a key or combination such as 'enter', 'escape', 'tab', 'space', 'ctrl+l', 'alt+Tab' or 'F5'. The user confirms first. Never use the browser address bar to search: 'ctrl+l' is refused for searches during a browser task - use the site's visible search box with type_text target=\"page_field\", and open_url for a URL. In a browser, 'ctrl+t' creates the task's dedicated tab when you only need the browser's own UI (history, new tab), and 'ctrl+w' closes the task's tab - never use either in a tab the user already had open; if a follow-up asks to close the tab this assistant opened earlier, key_press 'ctrl+w' closes ONLY that exact tab by identity (never all tabs/windows), and closing browser tabs/windows with run_command PowerShell/UIA scripts is refused; bookmarks sidebar/toolbar shortcuts are refused. If the task tab still reports loading, Enter/F5/back/forward are NOT sent and a fresh screenshot is returned; call wait, confirm loading finished, then re-aim and retry. For navigation keys the result includes a settled screenshot with a new view_id and structured evidence: navigation is verified only from the selected task tab's before/after full URIs; title changes are hints only and title stability does not prove no navigation.",
+                description = "Press a key or combination such as 'enter', 'escape', 'tab', 'space', 'ctrl+l', 'alt+Tab' or 'F5'. The user confirms first. Never use the browser address bar to search: 'ctrl+l' is refused for searches during a browser task - use the site's visible search box with type_text target=\"page_field\", and open_url for a URL. In a browser, 'ctrl+t' creates the task's dedicated tab when you only need the browser's own UI (history, new tab), and 'ctrl+w' closes the task's tab - never use either in a tab the user already had open; if a follow-up asks to close the tab this assistant opened earlier, key_press 'ctrl+w' closes ONLY that exact tab by identity (never all tabs/windows), and closing browser tabs/windows with run_command PowerShell/UIA scripts is refused; bookmarks sidebar/toolbar shortcuts are refused. If the task tab still reports loading, Enter/F5/back/forward are NOT sent and a fresh screenshot is returned; call wait, confirm loading finished, then re-aim and retry. For navigation keys the result includes a settled screenshot with a new view_id and structured evidence: navigation is verified only from the selected task tab's before/after full URIs; title changes are hints only and title stability does not prove no navigation. If the task already has its own tab, 'ctrl+t' is refused ('task tab already exists'): reuse the task tab, or close it first with ctrl+w and then open a new one.",
                 parameters = new
                 {
                     type = "object",
@@ -575,7 +584,8 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                     properties = new
                     {
                         goal = new { type = "string", description = "Optional one-line summary of what the candidates are for" },
-                        candidates = new { type = "array", items = new { type = "string" }, description = "Ordered candidate labels/sites/URLs to try, best first (e.g. [\"siteA\", \"siteB\"])" }
+                        candidates = new { type = "array", items = new { type = "string" }, description = "Ordered candidate labels/sites/URLs to try, best first (e.g. [\"siteA\", \"siteB\"])" },
+                        scope = new { type = "string", description = "Use 'push' to try a shorter sub-list (for example one site's search results) while keeping the current list as a parent; default replaces the list." }
                     },
                     required = new[] { "candidates" }
                 }
@@ -1438,7 +1448,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
             }
         }
 
-        return new Harness.ChatModelCompletion(text.ToString(), collector.Build());
+        return new Harness.ChatModelCompletion(text.ToString(), collector.Build(), collector.FinishReason, collector.PromptTokens, collector.CompletionTokens);
     }
 
     public async IAsyncEnumerable<string> StreamOpenAiAsync(
@@ -1459,6 +1469,24 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
     }
 
     /// <summary>
+    public async IAsyncEnumerable<string> StreamOpenAiRawAsync(
+        ChatTarget target,
+        IReadOnlyDictionary<string, object?> payload,
+        Action<string>? log,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var collector = new ToolCallCollector { Log = log };
+        await foreach (var chunk in StreamCore(
+                           target,
+                           new Dictionary<string, object?>(payload),
+                           collector,
+                           cancellationToken,
+                           rawEvents: true).ConfigureAwait(false))
+        {
+            yield return chunk;
+        }
+    }
+
     /// Streaming chat with tool calling: when the model asks for a tool, <paramref name="executeTool"/>
     /// runs it and the result is fed back for the next round. Text is yielded live as it arrives.
     /// PC tools are offered when <paramref name="includePcTools"/> is true (desktop chat
@@ -1818,6 +1846,9 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
         var candidateGuardIndex = -1;
         var candidateGuardLabel = "";
         var currentCandidateHost = "";
+        var candidateIdleSteps = 0;
+        var candidateStallGuardIndex = -1;
+        var candidateStallGuardLabel = "";
 
         long RawEstimate(object[]? toolDefinitions) =>
             EstimatePromptTokens(messages) +
@@ -1859,6 +1890,10 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
         // Last status reported per plan step in this reply, so only a real status
         // change (not a same-status repeat) counts as progress for the deadline.
         var planStatuses = new Dictionary<int, string>();
+
+        // Targets (resource/file/directory/query/url) a read or search call has already
+        // touched in this reply: first access counts as progress, repeats never do.
+        var progressTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
@@ -2423,6 +2458,24 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                     continue;
                 }
 
+                // Candidate stall guard: refuse browser actions / web_fetch on an
+                // active candidate once too many idle steps passed since the last
+                // verified progress, so the model verifies or advances instead.
+                if (activeCandidateNow is not null &&
+                    candidateIdleSteps >= CandidateStallBlockSteps &&
+                    IsCandidateStallAction(call.Name))
+                {
+                    if (NoteBlockedCall(call,
+                        $"Error: candidate #{PcTools.ActiveTaskCandidateIndex + 1}/{PcTools.SnapshotTaskCandidates().Length} ({activeCandidateNow.Label}) is stalled after {candidateIdleSteps} steps without verified progress. " +
+                        "Stop acting on this candidate: verify from the latest screenshot/result whether it worked, " +
+                        "call candidate_result(status='success', note=...) if it did, otherwise call " +
+                        "candidate_result(status='failed'|'blocked', note=...) to move to the next candidate."))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 // Verification guard 1: a step cannot be marked done while the previous
                 // navigation action is still unverified (its result said the page did not
                 // change or was still loading). Marking it done there reports success the
@@ -2560,10 +2613,10 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                 // Progress for the no-progress deadline: a plan step advancing
                 // (set_plan / status-changing update_plan) or a successful verified action
                 // resets the countdown shown in chat and the loop failure streak.
-                var madeProgress = toolSucceeded && IsProgressCall(call, result, planStatuses);
+                var madeProgress = toolSucceeded && IsProgressCall(call, result, planStatuses, progressTargets);
                 if (madeProgress)
                 {
-                    agentDeadline?.ReportProgress();
+                    agentDeadline?.ReportProgress(DescribeProgressReason(call));
                     consecutiveFailures = 0;
                 }
                 else if (!toolSucceeded || IsErrorText(result.Text) || result.SubmitBlocked == true)
@@ -2583,6 +2636,49 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                         };
                     }
                     if (consecutiveFailures >= StallStopThreshold) stalled = true;
+                }
+
+                // Candidate stall tracking: count consecutive calls on the active candidate
+                // without verified progress; warn at 4-5 idle steps and refuse stall actions
+                // at 6+ until candidate_result advances or marks success.
+                var activeAfter = PcTools.GetActiveTaskCandidate();
+                var activeIndexAfter = PcTools.ActiveTaskCandidateIndex;
+                var activeLabelAfter = activeAfter?.Label ?? "";
+                if (activeAfter is null)
+                {
+                    candidateIdleSteps = 0;
+                    candidateStallGuardIndex = -1;
+                    candidateStallGuardLabel = "";
+                }
+                else
+                {
+                    if (activeIndexAfter != candidateStallGuardIndex ||
+                        !string.Equals(activeLabelAfter, candidateStallGuardLabel, StringComparison.Ordinal))
+                    {
+                        candidateStallGuardIndex = activeIndexAfter;
+                        candidateStallGuardLabel = activeLabelAfter;
+                        candidateIdleSteps = 0;
+                    }
+
+                    if (madeProgress)
+                    {
+                        candidateIdleSteps = 0;
+                    }
+                    else
+                    {
+                        candidateIdleSteps++;
+                        if (candidateIdleSteps >= CandidateStallWarningSteps &&
+                            candidateIdleSteps < CandidateStallBlockSteps &&
+                            toolSucceeded && !IsErrorText(result.Text))
+                        {
+                            result = result with
+                            {
+                                Text = result.Text +
+                                       $"\n[app] CANDIDATE STALL: {candidateIdleSteps} steps on candidate #{activeIndexAfter + 1}/{PcTools.SnapshotTaskCandidates().Length} ({activeLabelAfter}) without verified progress. " +
+                                       "Verify whether it succeeded from the latest screenshot/result, or call candidate_result(status='failed', note=...) to advance to the next candidate. Do not keep acting on the same candidate."
+                            };
+                        }
+                    }
                 }
 
                 if (toolSucceeded && nearClickHint is not null && !IsErrorText(result.Text))
@@ -2669,9 +2765,11 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                     }
                 }
 
-                var resultText = result.Text.Length > resultTextCap
-                    ? result.Text[..resultTextCap] + "\n…[tool result truncated to fit the context]"
-                    : result.Text;
+                var resultText = result.Text;
+                if (toolSucceeded && result.SubmitBlocked != true && !IsErrorText(resultText))
+                    resultText = PcTools.PrependTaskPageHistoryIfMissing(resultText);
+                if (resultText.Length > resultTextCap)
+                    resultText = resultText[..resultTextCap] + "\n…[tool result truncated to fit the context]";
                 AddToolReply(call, resultText, IsPlanTool(call.Name));
                 if (!imageInputUnsupported)
                 {
@@ -2738,7 +2836,9 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
 
         if (timedOut)
         {
-            yield return $"\n[app] Agent task timed out ({agentDeadline?.LimitSeconds ?? 0}s without progress), stopped so it cannot loop forever. Completing a plan step or finishing an action resets the timer; raise it in Settings (Agent inactivity timeout), or set 0 for no limit.\n";
+            var lastProgressText = string.IsNullOrWhiteSpace(agentDeadline?.LastProgressReason) ? "none" : agentDeadline!.LastProgressReason;
+            log?.Invoke($"[app] deadline: {agentDeadline?.LimitSeconds ?? 0}s without progress (limit reached) — last progress: {lastProgressText}");
+            yield return $"\n[app] Agent task timed out ({agentDeadline?.LimitSeconds ?? 0}s without progress; last progress: {lastProgressText}), stopped so it cannot loop forever. Completing a plan step or finishing an action resets the timer; raise it in Settings (Agent inactivity timeout), or set 0 for no limit.\n";
         }
 
         if (toolsFallbackUsed)
@@ -2759,26 +2859,63 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
         }
     }
 
+    /// <summary>Short human-readable reason for a tool call that counted as progress.</summary>
+    internal static string DescribeProgressReason(ToolCall call)
+    {
+        var args = call.Arguments ?? "";
+        switch (call.Name)
+        {
+            case "update_plan":
+            {
+                var step = GetNumberArg(args, "step", double.NaN);
+                var status = GetStringArg(args, "status").Trim();
+                return double.IsFinite(step) && status.Length > 0
+                    ? $"update_plan step {(int)Math.Round(step)} -> {status}"
+                    : "update_plan";
+            }
+            case "candidate_result":
+            {
+                var status = GetStringArg(args, "status").Trim();
+                return status.Length > 0 ? $"candidate_result {status}" : "candidate_result";
+            }
+            case "run_macro":
+            {
+                var name = GetStringArg(args, "name").Trim();
+                return name.Length > 0 ? $"run_macro {name}" : "run_macro";
+            }
+            default:
+                return call.Name;
+        }
+    }
+
     /// <summary>
     /// Whether a completed tool call counts as progress for the agent no-progress
     /// deadline (<see cref="AgentDeadlineTracker.ReportProgress"/>): advancing the
     /// plan (<c>set_plan</c>, or <c>update_plan</c> with a status different from
     /// the last one reported for that step — done/failed/blocked/in_progress) and
     /// successful action/wait tools. Error and user-declined results never count,
-    /// and neither do read-only observation tools (screenshot/list/read/search/get):
-    /// they verify a step but do not advance the task, and letting them reset the
-    /// timer would disable the loop protection they are exempt from elsewhere.
+    /// and neither do plain observation tools (screenshot/list_windows/get_volume/
+    /// display_info and the like). Reading or searching a target not yet touched in
+    /// this reply (read_resource, read_text_file, search_resources,
+    /// search_text_files, find_files, list_directory, get_file_info, web_fetch) is
+    /// progress once per distinct target (keyed by <see cref="ReadTargetKey"/>);
+    /// repeating a target already seen in this reply is never progress and never
+    /// resets the timer, so re-reading the same file or repeating the same search
+    /// cannot keep a stalled loop alive.
     /// Action tools must also show real evidence in their settle result
     /// (<see cref="ToolResult.ScreenChanged"/> or <see cref="ToolResult.Navigated"/>):
     /// an action whose result says the screen did not change advances nothing, so it
     /// must not reset the countdown either (a log showed a stale "changed=false"
-    /// action resetting the timer forever). Tools that verify by read-back or an
+    /// action resetting the timer forever). <c>click_at</c> also counts as progress
+    /// when the observed window visibly changed and settled (input applied, dispatched,
+    /// settled and screen changed), in addition to semantic verification; a refused
+    /// click never counts. Tools that verify by read-back or an
     /// explicit output (file/run/open_application/volume/media/window placement)
     /// still count as progress, and so does <c>wait</c>: it is a bounded,
     /// model-requested pause (60s cap, budget clamp, duplicate guard) that a loading
     /// page legitimately needs, and its screenshot may be the step's verification.
     /// </summary>
-    internal static bool IsProgressCall(ToolCall call, ToolResult result, Dictionary<int, string> planStatuses)
+    internal static bool IsProgressCall(ToolCall call, ToolResult result, Dictionary<int, string> planStatuses, ISet<string>? seenTargets = null)
     {
         if (string.IsNullOrWhiteSpace(result.Text) || IsErrorText(result.Text))
         {
@@ -2832,14 +2969,70 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                 // inactivity deadline: repeated waiting is bounded by the task's global
                 // timeout, so a task that only waits is stopped when that timeout expires.
                 return false;
-            case "open_url" or "click_at" or "type_text" or "key_press" or "scroll_at" or
+            case "click_at":
+                if (result.Text.StartsWith("Refused", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                // A verified visible window change (dispatched, applied, settled and
+                // observed pixels changed) is real progress for a click; semantic
+                // navigation verification also counts.
+                return IsActionSemanticallyVerified(call, result) ||
+                       (result.InputApplied == true &&
+                        result.Dispatched != false &&
+                        result.Settled == true &&
+                        result.ScreenChanged == true);
+            case "open_url" or "type_text" or "key_press" or "scroll_at" or
                  "browser_back" or "browser_forward" or "video_fullscreen":
                 // Pixel/title hints (changed/navigated/settled) never count as progress:
                 // only the structured outcome of the action does.
                 return IsActionSemanticallyVerified(call, result);
+            case "read_resource" or "read_text_file" or "search_resources" or "search_text_files" or
+                 "find_files" or "list_directory" or "get_file_info" or "web_fetch":
+                // Reading or searching a target not yet touched in this reply is progress
+                // once; any repeat of the same target is not progression (the model is
+                // looping over the same data) and never resets the timer.
+                return seenTargets is null || seenTargets.Add(ReadTargetKey(call));
             default:
                 return false;
         }
+    }
+
+    /// <summary>
+    /// Identity of the target a read/search tool call addresses, normalized (trimmed,
+    /// lowercased, internal whitespace collapsed to single spaces) so merely re-wording
+    /// the same path/query/url is still recognized as the same target for
+    /// <see cref="IsProgressCall"/>. Every key is prefixed with its tool name so
+    /// different tools cannot collide in the shared seen-target set. read_resource
+    /// includes the integer offset (0 when missing, non-integral, negative or otherwise
+    /// invalid) because each slice of a large resource is new data; web_fetch ignores
+    /// trailing slashes on the url.
+    /// </summary>
+    internal static string ReadTargetKey(ToolCall call)
+    {
+        static string Norm(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "";
+            var parts = value.Trim().ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+            return string.Join(' ', parts);
+        }
+
+        var args = call.Arguments ?? "";
+        var rawOffset = GetNumberArg(args, "offset", 0);
+        var offset = double.IsFinite(rawOffset) && rawOffset >= 0 && rawOffset == Math.Truncate(rawOffset)
+            ? (long)rawOffset
+            : 0;
+        return call.Name switch
+        {
+            "read_resource" => $"read_resource|{Norm(GetStringArg(args, "path"))}|{offset}",
+            "read_text_file" or "get_file_info" => $"{call.Name}|{Norm(GetStringArg(args, "path"))}",
+            "search_resources" => $"search_resources|{Norm(GetStringArg(args, "query"))}",
+            "search_text_files" => $"search_text_files|{Norm(GetStringArg(args, "folder"))}|{Norm(GetStringArg(args, "query"))}|{Norm(GetStringArg(args, "pattern"))}",
+            "find_files" => $"find_files|{Norm(GetStringArg(args, "folder"))}|{Norm(GetStringArg(args, "pattern"))}",
+            "list_directory" => $"list_directory|{Norm(GetStringArg(args, "path"))}",
+            "web_fetch" => $"web_fetch|{Norm(GetStringArg(args, "url")).TrimEnd('/')}",
+            _ => Norm(call.Name)
+        };
     }
 
     /// <summary>
@@ -3154,7 +3347,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
 
     internal static bool IsDuplicateGuardExempt(string? toolName) => toolName switch
     {
-        "screenshot" or "screenshot_blocks" or "display_info" or "list_windows" or "get_volume" or
+        "screenshot" or "screenshot_blocks" or "display_info" or "list_windows" or "app_monitor" or "get_volume" or
         "system_info" or "list_directory" or "find_files" or "read_text_file" or
         "get_file_info" or "search_text_files" or "list_processes" or
         "search_resources" or "read_resource" or "wait" or
@@ -3591,14 +3784,15 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
         return "You have tools available for reading/writing/copying/moving/appending/deleting files on this PC, searching file contents, checking file metadata, listing processes, running PowerShell commands, opening apps/URLs/files, web search and page fetching. " +
                        "When the user asks you to create, edit, delete, download, open or run anything, call the appropriate tool; never claim an action was performed without a tool result; verify from fresh observations before claiming success. " +
                        "The first write/edit/delete/download/open/run/click/type operation of a reply asks the user to confirm; if approved, the rest of that reply's operations run without asking again until the reply finishes or the agent inactivity timeout stops it. If declined, explain what you wanted to do and ask when blocked. " +
-                       "Task macros: call list_macros for the deterministic catalog and argument hints, then run_macro with name and a JSON-object arguments string. Prefer macros first for common tasks: open a bookmark or history entry, play a playlist, search the web and open the result, news brief, reminders (create/list/delete), Windows Settings pages, clipboard copy/read, notifications, and folder/lock helpers. For a playlist request (for example \"play my anime playlist from youtube\"), call run_macro with name \"play_playlist\" and arguments like {\"name\":\"anime playlist\",\"site\":\"youtube\"} directly; the macro searches bookmarks and history itself, so never ask the user for the URL or exact playlist name first. list_macros is read-only; mutating macros follow the normal confirmation rules and sensitive/always-ask macros confirm every time. " +
+                       "Task macros: call list_macros for the deterministic catalog and argument hints, then run_macro with name and a JSON-object arguments string. Prefer macros first for common tasks: open a bookmark or history entry, play a playlist, search the web and open the result, news brief, reminders (create/list/delete), Windows Settings pages, clipboard copy/read, notifications, and folder/lock helpers. Bookmark-site search: for requests like \"search and play <title> episode 1\" or \"search my bookmarked sites for ...\", call the read-only macro list_bookmark_sites (or list_bookmarks with no query) to see the bookmarked sites before opening anything. For a playlist request (for example \"play my anime playlist from youtube\"), call run_macro with name \"play_playlist\" and arguments like {\"name\":\"anime playlist\",\"site\":\"youtube\"} directly; the macro searches bookmarks and history itself, so never ask the user for the URL or exact playlist name first. list_macros is read-only; mutating macros follow the normal confirmation rules and sensitive/always-ask macros confirm every time. " +
                        (settings.BypassToolConfirmations
                            ? "IMPORTANT: the user has turned OFF tool confirmations in Settings, so action tools run immediately without asking - do not ask for permission in your text, just proceed (carefully). "
                            : "") +
                        "For multi-step tasks, call set_plan with the ordered steps BEFORE the first action, execute ONE step at a time, call update_plan after verifying each step, and only claim success after verification. If a step is blocked (login wall, CAPTCHA, ambiguous choice), stop and ask. Only make changes the user explicitly asked for: no unrequested fullscreen, volume/mute, window resize/move/minimize, theme or layout changes. " +
-                       "Candidate loops: when trying a list (bookmarks, results, options, files, sites), call set_candidates with the ordered list first and work only on the active candidate. After each verified attempt call candidate_result(status='success', note=...) if it worked, or candidate_result(status='failed'|'blocked'|'skipped', note=...) to advance. Never retry a finished candidate; when all candidates are exhausted, stop and report what was tried; do not repeat web_fetch or site searches on the same host beyond the small retry budget. " +
+                       "Candidate loops: for a list (bookmarks, results, options, files, sites), call set_candidates first and work only on the active candidate; use scope='push' for a site's search results/options to keep the current list as a parent, and an exhausted sub-list returns to the parent list automatically. Call candidate_result after each verified attempt ('success'|'failed'|'blocked'|'skipped'); never retry a finished candidate; when all candidates are exhausted, stop and report what was tried; do not repeat web_fetch on the same host beyond the small retry budget. " +
+                       "Bookmark-site pipeline: when the user asks to search for and play or watch a title (anime, episode, movie, series) on their bookmarked sites, follow this order: call list_bookmark_sites (or list_bookmarks with no query) to get the bookmarked sites, call set_candidates with one candidate per site, open the active candidate with open_url, search inside that site with type_text target=\"page_field\" (submit), click the matching result, verify the page from a fresh screenshot, then call candidate_result(status='success', note=...) or candidate_result(status='failed', note=...) to advance to the next bookmarked site. Never substitute browser-history entries or a web search for the user's bookmarked sites; never keep acting on a stalled candidate. " +
                        "WAIT / CHECK LOOP: after ANY action (open_url, click_at, type_text, key_press, mouse_move, scroll_at, open_application, run_command) or pending state, either call wait (about once per second; it extends by another second while the browser still reports loading; repeated waits are allowed; the task's global inactivity timeout is what stops the request; a timeout is NEVER a reason to act or rush) or CHECK THE TASK RESULT and read it; if a step failed or is unverified, try a DIFFERENT approach. DO NOTHING applies to EVERY action/pending state. " +
-                       "Computer use: read the live Display layout in the PC environment before any vision task - it gives every monitor's app number ('primary'/'1'/'2'...), relative position, orientation, resolution and Windows display number; layouts vary (a home PC may have two landscape monitors, this PC three with a portrait middle), so never assume. open_url/open_application report the exact monitor where the window opened and attach that monitor's screenshot; use that monitor for following screenshots/waits/typing instead of guessing primary. Then screenshot to look, then ONE action (mouse_move/click_at/type_text/key_press/scroll_at). Every mouse_move/click_at/scroll_at MUST pass the view_id returned with the exact screenshot/action image; a newer screenshot/action image makes older view_ids stale and they are rejected, and region alone is not sufficient; coordinates are normalized 0-1000 across the view identified by view_id. changed=false is only a hint and not proof of failure, and title stability is not proof of no navigation. If the task tab STILL reports loading, do not click or press yet - call wait and verify from the fresh screenshot. If the user declines, or a login/CAPTCHA/blocker appears, or you are unsure where to click, stop and ask. " + VisionTierGuidance + " " +
+                       "Computer use: read the live Display layout in the PC environment before any vision task - it gives every monitor's app number ('primary'/'1'/'2'...), relative position, orientation, resolution and Windows display number; layouts vary (a home PC may have two landscape monitors, this PC three with a portrait middle), so never assume. open_url/open_application report the exact monitor where the window opened and attach that monitor's screenshot; use that monitor for following screenshots/waits/typing instead of guessing primary. Then screenshot to look, then ONE action (mouse_move/click_at/type_text/key_press/scroll_at). Every mouse_move/click_at/scroll_at MUST pass the view_id returned with the exact screenshot/action image; a newer screenshot/action image makes older view_ids stale and they are rejected, and region alone is not sufficient; coordinates are normalized 0-1000 across the view identified by view_id. changed=false is only a hint and not proof of failure, and title stability is not proof of no navigation. If the task tab STILL reports loading, do not click or press yet - call wait and verify from the fresh screenshot. If the user declines, or a login/CAPTCHA/blocker appears, or you are unsure where to click, stop and ask. Window-scoped screenshots follow their window: if a window is moved, resized or maximized after the screenshot, the same view_id still aims at the same relative spot in it, and every tool result ends with 'App monitor changes since your last step' when a window changed position, size or state; use app_monitor or list_windows for the live task-manager view. " + VisionTierGuidance + " " +
                        "Browser tabs and safety: every browser task works in its own tab - never use or navigate a tab the user already had open; the first open_url creates the task tab, later calls reuse it; browser_back and browser_forward navigate within it; use open_url rather than run_command. Closing the assistant's tab: key_press 'ctrl+w' closes ONLY that exact assistant-opened tab, never the user's other tabs or windows; never close browser tabs or windows with run_command PowerShell/UIA scripts (Stop-Process, taskkill, CloseMainWindow, SendKeys, ctrl+w and similar are refused). A click/type/key/scroll outside the task tab, on browser chrome, or on the Local AI Server chat window is refused. Never use the browser address bar for searches or navigation: no key_press 'ctrl+l', no type_text with target=\"address_bar\", and no guessed search/filter URLs. Site searches use type_text target=\"page_field\" with verified readback; never use the browser's bookmarks sidebar, toolbar or manager and never click bookmarks in browser chrome. Never invent or guess search/filter URLs or page slugs: if a site has a visible search box, search there with type_text target=\"page_field\"; web_fetch is only for URLs returned by search tools or supplied by the user, not for guessing site routes. Do not use site: queries as a substitute for a site's own search bar. " +
                        (hasResources
                            ? " For questions about products, devices, manuals or any topic the reference material may cover, ALWAYS check the Resources folder first with search_resources (and read_resource for the full file) before web search or general knowledge, and base your answer on what you find there. " +
@@ -3853,7 +4047,8 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
         ChatTarget target,
         Dictionary<string, object?> payload,
         ToolCallCollector collector,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+        [EnumeratorCancellation] CancellationToken cancellationToken,
+        bool rawEvents = false)
     {
         // Serialize straight to UTF-8 bytes: a string copy plus StringContent's own
         // UTF-8 copy doubled the (screenshot-heavy) request allocation.
@@ -3905,6 +4100,37 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
             var data = line[5..].Trim();
             if (data.Length == 0) continue;
             if (data == "[DONE]") break;
+            if (rawEvents)
+            {
+                var rawPayloads = new List<string>();
+                try
+                {
+                    using var rawDoc = JsonDocument.Parse(data);
+                    if (rawDoc.RootElement.ValueKind == JsonValueKind.Array)
+                    {
+                        foreach (var rawEl in rawDoc.RootElement.EnumerateArray())
+                        {
+                            if (rawEl.ValueKind == JsonValueKind.Object)
+                            {
+                                rawPayloads.Add(rawEl.GetRawText());
+                            }
+                        }
+                    }
+                    else
+                    {
+                        rawPayloads.Add(data);
+                    }
+                }
+                catch (JsonException)
+                {
+                    rawPayloads.Add(data);
+                }
+                foreach (var rawPayload in rawPayloads)
+                {
+                    yield return rawPayload;
+                }
+                continue;
+            }
 
             var text = ParseDelta(data, collector);
             if (!string.IsNullOrEmpty(text))

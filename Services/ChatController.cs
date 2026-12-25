@@ -203,6 +203,7 @@ public sealed class ChatController : INotifyPropertyChanged
     // calls that omit their region inherit it instead of defaulting to the primary
     // monitor, so coordinates aimed from a monitor-2 screenshot cannot land on primary.
     private string? _lastScreenshotRegion;
+    private AppMonitorSnapshot? _lastAppMonitor;
 
     // Task epoch: advanced when a tool task ends or the chat is cleared. It drives
     // old image-data release and bookkeeping; ordinary conversation is carried across
@@ -215,6 +216,8 @@ public sealed class ChatController : INotifyPropertyChanged
     private bool _hasToolBoundary;
 
     internal bool HasToolBoundaryForTest => _hasToolBoundary;
+    internal int TaskVerifiedActionCountForTest => _taskVerifiedActionCount;
+    internal bool TaskFinalVerificationPassedForTest => _taskFinalVerificationPassed;
 
     // Structured verification evidence captured for the current reply (training store).
     private int _taskVerifiedActionCount;
@@ -374,6 +377,9 @@ public sealed class ChatController : INotifyPropertyChanged
     /// <summary>Time left before the running task times out for lack of progress (zero when there is no deadline).</summary>
     public TimeSpan AgentDeadlineRemaining => _agentDeadline?.Remaining ?? TimeSpan.Zero;
 
+    /// <summary>True while the no-progress timeout countdown is paused (for example while a confirmation dialog is open).</summary>
+    public bool AgentDeadlinePaused => _agentDeadline?.IsPaused == true;
+
     /// <summary>Raised whenever a view should scroll its message list to the end.</summary>
     public event Action? ScrollRequested;
 
@@ -482,6 +488,7 @@ public sealed class ChatController : INotifyPropertyChanged
         }
 
         _lastScreenshotRegion = null;
+        _lastAppMonitor = null;
         Messages.Add(assistant);
         RenderPlanActivity(); // no-op unless a carried plan was restored
         PruneOldMessages();
@@ -705,6 +712,8 @@ public sealed class ChatController : INotifyPropertyChanged
                     : wasStopped ? "stopped"
                     : "succeeded";
                 taskRecord = BuildTaskOutcomeRecord(assistant, text, outcome);
+                var (candDone, candTotal, candAttempts) = PcTools.GetTaskCandidateProgress();
+                _log($"[app] task outcome: {outcome}; verified actions={_taskVerifiedActionCount}; final verification={(_taskFinalVerificationPassed ? "passed" : "not passed")}; plan={_planStatuses.Values.Count(s => s == "done")}/{_planSteps.Count}; candidates={candDone}/{candTotal}; candidate attempts={candAttempts}");
             }
 
             // Automatic training outcome recording from structured task evidence (plan
@@ -776,6 +785,7 @@ public sealed class ChatController : INotifyPropertyChanged
             _planNotes.Clear();
             _planTouchedThisReply = false;
             _lastScreenshotRegion = null;
+            _lastAppMonitor = null;
 
             if (_replyUsedTools || overflowed)
             {
@@ -1135,6 +1145,7 @@ public sealed class ChatController : INotifyPropertyChanged
         _continuationSummary = null;
         _carriedPlan = null;
         _lastScreenshotRegion = null;
+        _lastAppMonitor = null;
         _rememberedTasks.Clear();
 
         // The next conversation must not steer its browser into this conversation's task tab.
@@ -1558,16 +1569,107 @@ public sealed class ChatController : INotifyPropertyChanged
     /// result round stream in full. Before/after a tool call, the 2-sentence preview is
     /// used as the task-progress indicator so step-by-step narration cannot grow.
     /// </summary>
-    private string FormatAssistantDisplay(string text)
+    private string FormatAssistantDisplay(string text) =>
+        FormatAssistantDisplayText(text, _replyUsedTools, _hasToolBoundary, _lastToolBoundary, _currentAssistant?.Text);
+
+    /// <summary>
+    /// Display text while a reply streams. Plain chat returns the raw partial text.
+    /// For a tool task only complete sentences of the current round (after the last
+    /// tool boundary) are shown; an incomplete fragment keeps the previous display.
+    /// </summary>
+    internal static string FormatAssistantDisplayText(string? text, bool usedTools, bool hasToolBoundary, int lastToolBoundary, string? previousText)
     {
-        if (!_replyUsedTools && !_hasToolBoundary) return text;
-        if (_hasToolBoundary && _lastToolBoundary < text.Length)
+        if (!usedTools && !hasToolBoundary) return text ?? "";
+
+        if (hasToolBoundary && text is not null && lastToolBoundary < text.Length)
         {
-            var currentRound = text[_lastToolBoundary..].TrimStart('\r', '\n', '\u001E');
-            if (currentRound.Length > 0) return currentRound;
+            var current = text[lastToolBoundary..].TrimStart('\r', '\n', '\u001E');
+            var currentComplete = TrimToLatestCompleteSentences(current);
+            if (currentComplete.Length > 0) return currentComplete;
         }
 
-        return TrimToLatestSentences(text);
+        if (!hasToolBoundary)
+        {
+            return TrimToLatestCompleteSentences(text);
+        }
+
+        return previousText ?? "";
+    }
+
+    /// <summary>
+    /// Keeps only complete sentences of a streaming reply, dropping any trailing
+    /// incomplete fragment, then returns the newest <paramref name="maxSentences"/>
+    /// of them. Paragraph breaks also separate sentences, but a trailing paragraph
+    /// without sentence-ending punctuation is not complete.
+    /// </summary>
+    internal static string TrimToLatestCompleteSentences(string? text, int maxSentences = 2)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        if (maxSentences < 1) maxSentences = 1;
+        var trimmed = MessageTextConverter.ToPlainText(text).Trim();
+        if (trimmed.Length == 0) return "";
+
+        var sentences = new List<(int Start, int End)>();
+        var segmentStart = 0;
+        var i = 0;
+        while (i < trimmed.Length)
+        {
+            var ch = trimmed[i];
+            if (ch is '.' or '!' or '?' or '…')
+            {
+                var j = i + 1;
+                while (j < trimmed.Length &&
+                       trimmed[j] is '.' or '!' or '?' or '…' or '"' or '\'' or '”' or '’' or ')' or ']' or '}')
+                {
+                    j++;
+                }
+
+                if (j >= trimmed.Length || char.IsWhiteSpace(trimmed[j]))
+                {
+                    sentences.Add((segmentStart, j));
+                    var next = j;
+                    while (next < trimmed.Length && char.IsWhiteSpace(trimmed[next])) next++;
+                    i = next;
+                    segmentStart = next;
+                    continue;
+                }
+            }
+            else if (ch == '\n')
+            {
+                // A blank line ends an unterminated paragraph; the next one starts fresh.
+                var j = i + 1;
+                while (j < trimmed.Length && trimmed[j] != '\n' && char.IsWhiteSpace(trimmed[j])) j++;
+                if (j < trimmed.Length && trimmed[j] == '\n')
+                {
+                    while (j < trimmed.Length && char.IsWhiteSpace(trimmed[j])) j++;
+                    i = j;
+                    segmentStart = j;
+                    continue;
+                }
+            }
+
+            i++;
+        }
+
+        if (sentences.Count == 0) return "";
+        var take = Math.Min(maxSentences, sentences.Count);
+        var first = sentences.Count - take;
+        var sb = new StringBuilder();
+        for (var k = first; k < sentences.Count; k++)
+        {
+            if (k > first)
+            {
+                var gap = trimmed[sentences[k - 1].End..sentences[k].Start];
+                var newlines = 0;
+                foreach (var g in gap)
+                {
+                    if (g == '\n') newlines++;
+                }
+                sb.Append(newlines >= 2 ? "\n\n" : " ");
+            }
+            sb.Append(trimmed[sentences[k].Start..sentences[k].End].Trim());
+        }
+        return sb.ToString();
     }
 
     /// <summary>Display text once the reply finishes: always the full result, never the
@@ -1882,11 +1984,26 @@ public sealed class ChatController : INotifyPropertyChanged
         return result;
     }
 
-    private void RecordTrainingActionEvidence(string tool, ToolResult result, bool successIsVerified = false)
+    internal void RecordTrainingActionEvidence(string tool, ToolResult result, bool successIsVerified = false)
     {
         var before = _taskVerificationSignals.Count;
         TrainingIntegration.AddActionEvidence(tool, result, _taskVerificationSignals);
         var succeeded = result.SubmitBlocked != true && !ChatClient.IsErrorText(result.Text);
+        var passiveObservation = tool is "wait" or "screenshot" or "screenshot_blocks" or "mouse_move";
+        if (passiveObservation)
+        {
+            if (result.SubmitBlocked == true || ChatClient.IsErrorText(result.Text))
+            {
+                _taskFinalVerificationPassed = false;
+            }
+            else if (TrainingIntegration.IsVerifiedAction(result))
+            {
+                _taskVerifiedActionCount++;
+            }
+
+            return;
+        }
+
         if (successIsVerified && succeeded)
         {
             if (_taskVerificationSignals.Count == before)
@@ -2239,10 +2356,30 @@ public sealed class ChatController : INotifyPropertyChanged
         var result = await ExecuteThroughPolicyGateAsync(call, cancellationToken, recordDesktopReplyState, allowedFolders);
         if (recordDesktopReplyState)
         {
+            if (call.Name == "run_macro" && result.SubmitBlocked != true && !ChatClient.IsErrorText(result.Text))
+            {
+                var (macroTool, _) = TrainingIntegration.DescribeTraceAction(call.Name, call.Arguments);
+                RecordTrainingActionEvidence(macroTool, result, successIsVerified: true);
+            }
+
             TrainingIntegration.RecordActionTrace(_taskActionTrace, call.Name, call.Arguments, result);
+            result = AppendAppMonitorChanges(result);
         }
 
         return result;
+    }
+
+    private ToolResult AppendAppMonitorChanges(ToolResult result)
+    {
+        try
+        {
+            var current = SystemAppMonitor.Capture(PcTools.ResolveTaskWindowHandle());
+            var delta = _lastAppMonitor is { } before ? SystemAppMonitor.FormatDelta(before, current) : "";
+            _lastAppMonitor = current;
+            if (delta.Length == 0) return result;
+            return result with { Text = result.Text + "\n" + delta };
+        }
+        catch { return result; }
     }
 
     private sealed record BridgeInvocation(bool RecordDesktopReplyState, IReadOnlyList<string>? AllowedFolders);
@@ -2350,8 +2487,9 @@ public sealed class ChatController : INotifyPropertyChanged
             _hasToolBoundary = true;
             if (_currentAssistant is not null)
             {
-                // Keep only the latest two sentences as the progress preview while tools run.
-                _currentAssistant.Text = TrimToLatestSentences(_currentAssistant.Text);
+                // Keep only complete sentences as the progress preview while tools run;
+                // a dangling fragment is removed (the status lines still show activity).
+                _currentAssistant.Text = TrimToLatestCompleteSentences(_currentAssistant.Text);
             }
         }
 
@@ -2623,11 +2761,12 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
 
                     var moveViewId = GetStringArg(call.Arguments, "view_id");
+                    System.Drawing.Rectangle moveBounds = default;
                     // Same view identity contract as click_at/scroll_at: stale/missing
                     // view ids and conflicting region/crop values are refused.
                     if (!PcTools.TryResolveViewPoint(
                             moveViewId, GetStringArg(call.Arguments, "region"), crop,
-                            mx, my, out var px, out var py, out var moveView, out var viewError))
+                            mx, my, out var px, out var py, out var moveView, out moveBounds, out var viewError))
                     {
                         _log($"[app] mouse_move refused: {viewError}");
                         return WithStatus("mouse_move", viewError, "⚠ mouse_move: stale/ambiguous view");
@@ -2662,7 +2801,7 @@ public sealed class ChatController : INotifyPropertyChanged
                         "\n\nApprove only if the latest screenshot shows that position is the intended target.";
                     // Capture the intended target window BEFORE the confirmation dialog;
                     // reactivate/revalidate it after approval before moving the cursor.
-                    var intendedMoveHandle = PcTools.ResolvePointInputHandle(px, py);
+                    var intendedMoveHandle = PcTools.ResolvePointInputHandle(moveView, px, py);
                     if (!await ConfirmToolAsync("Move mouse", detail))
                     {
                         _log($"[app] mouse_move ({mx:0},{my:0}) denied");
@@ -2673,7 +2812,7 @@ public sealed class ChatController : INotifyPropertyChanged
                         intendedMoveHandle, cancellationToken);
                     if (moveTargetRestore is not null)
                     {
-                        _log("[app] mouse_move refused: target not revalidated after confirmation");
+                        _log($"[app] mouse_move refused: target not revalidated after confirmation: {moveTargetRestore}");
                         return WithStatus("mouse_move", moveTargetRestore, "⚠ mouse_move: refused — target not revalidated");
                     }
 
@@ -2704,7 +2843,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     // still be the current view for this task/tab.
                     if (!PcTools.TryResolveViewPoint(
                             moveViewId, GetStringArg(call.Arguments, "region"), crop,
-                            mx, my, out px, out py, out moveView, out var lateMoveViewError))
+                            mx, my, out px, out py, out moveView, out moveBounds, out var lateMoveViewError))
                     {
                         _log($"[app] mouse_move refused: {lateMoveViewError}");
                         return WithStatus("mouse_move", lateMoveViewError, "⚠ mouse_move: stale/ambiguous view");
@@ -2713,7 +2852,8 @@ public sealed class ChatController : INotifyPropertyChanged
                     _log($"[app] mouse_move: normalized ({mx:0},{my:0}) region={NormalizeRegion(moveView.Region)} view={moveView.ViewId}" +
                          (moveView.Crop is { } zoomedMoveLog ? $" {PcTools.DescribeCrop(zoomedMoveLog)}" : ""));
                     var moveResult = await PcTools.MoveCursorAsync(
-                        mx, my, moveView.Region, cancellationToken, moveView.Crop, moveView.Bounds);
+                        mx, my, moveView.Region, cancellationToken, moveView.Crop, moveBounds,
+                        moveView.WindowScoped ? moveView.WindowHandle : IntPtr.Zero);
                     RememberScreenshotRegion(moveView.Region, moveResult);
                     LogActionOutcome(call, moveResult);
                     return WithStatus("mouse_move", moveResult);
@@ -2739,12 +2879,13 @@ public sealed class ChatController : INotifyPropertyChanged
                     var button = GetStringArg(call.Arguments, "button");
                     var doubleClick = GetBoolArg(call.Arguments, "double_click");
                     var clickViewId = GetStringArg(call.Arguments, "view_id");
+                    System.Drawing.Rectangle clickBounds = default;
                     // Consume the view identity the coordinates were aimed from: stale/older
                     // view ids, missing view ids and conflicting region/crop values are
                     // rejected instead of silently reusing the latest mutable crop.
                     if (!PcTools.TryResolveViewPoint(
                             clickViewId, GetStringArg(call.Arguments, "region"), crop,
-                            cx, cy, out var px, out var py, out var clickView, out var viewError))
+                            cx, cy, out var px, out var py, out var clickView, out clickBounds, out var viewError))
                     {
                         _log($"[app] click_at refused: {viewError}");
                         return WithStatus("click_at", viewError, "✗ click_at: stale/ambiguous view");
@@ -2791,7 +2932,7 @@ public sealed class ChatController : INotifyPropertyChanged
                         "\n\nApprove only if the latest screenshot shows that position is the intended target.";
                     // Capture the intended click target window BEFORE the confirmation
                     // dialog; reactivate/revalidate it after approval before dispatching.
-                    var intendedClickHandle = PcTools.ResolvePointInputHandle(px, py);
+                    var intendedClickHandle = PcTools.ResolvePointInputHandle(clickView, px, py);
                     if (!await ConfirmToolAsync("Click screen", detail))
                     {
                         _log($"[app] click_at ({cx:0},{cy:0}) denied");
@@ -2802,7 +2943,7 @@ public sealed class ChatController : INotifyPropertyChanged
                         intendedClickHandle, cancellationToken);
                     if (clickTargetRestore is not null)
                     {
-                        _log("[app] click_at refused: target not revalidated after confirmation");
+                        _log($"[app] click_at refused: target not revalidated after confirmation: {clickTargetRestore}");
                         return WithStatus("click_at", clickTargetRestore, "✗ click_at: refused — target not revalidated");
                     }
 
@@ -2838,20 +2979,24 @@ public sealed class ChatController : INotifyPropertyChanged
                     // still be the current view for this task/tab.
                     if (!PcTools.TryResolveViewPoint(
                             clickViewId, GetStringArg(call.Arguments, "region"), crop,
-                            cx, cy, out px, out py, out clickView, out var lateViewError))
+                            cx, cy, out px, out py, out clickView, out clickBounds, out var lateViewError))
                     {
                         _log($"[app] click_at refused: {lateViewError}");
                         return WithStatus("click_at", lateViewError, "✗ click_at: stale/ambiguous view");
                     }
+                    // A window-scoped view follows its window, so report the monitor the
+                    // window is on now (later default-region screenshots/waits use it too).
+                    var clickRegion = clickView.WindowScoped ? (PcTools.RegionForBounds(clickBounds) ?? region) : region;
 
-                    _log($"[app] click_at: normalized ({cx:0},{cy:0}) button={button} double={doubleClick} region={NormalizeRegion(region)} view={clickView.ViewId}" +
+                    _log($"[app] click_at: normalized ({cx:0},{cy:0}) button={button} double={doubleClick} region={NormalizeRegion(clickRegion)} view={clickView.ViewId}" +
                          (effectiveCrop is { } zoomedLog ? $" {PcTools.DescribeCrop(zoomedLog)}" : ""));
                     var windowsBefore = WindowTools.SnapshotHandles();
                     var clickResult = await PcTools.ClickAtAsync(
-                        cx, cy, button, doubleClick, region, cancellationToken, effectiveCrop, clickView.Bounds);
+                        cx, cy, button, doubleClick, clickRegion, cancellationToken, effectiveCrop, clickBounds,
+                        clickView.WindowScoped ? clickView.WindowHandle : IntPtr.Zero);
                     await PcTools.NoteTaskTabAddressAsync(
                         WindowTools.ForegroundHandle(), cancellationToken);
-                    RememberScreenshotRegion(region, clickResult);
+                    RememberScreenshotRegion(clickRegion, clickResult);
                     LogActionOutcome(call, clickResult);
                     var popupNote = WindowTools.NewWindowNote(windowsBefore);
                     // Lead with the bounded factual list of pages/candidates this task already
@@ -3173,9 +3318,10 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
 
                     var scrollViewId = GetStringArg(call.Arguments, "view_id");
+                    System.Drawing.Rectangle scrollBounds = default;
                     if (!PcTools.TryResolveViewPoint(
                             scrollViewId, GetStringArg(call.Arguments, "region"), crop,
-                            sx, sy, out var px, out var py, out var scrollView, out var scrollViewError))
+                            sx, sy, out var px, out var py, out var scrollView, out scrollBounds, out var scrollViewError))
                     {
                         _log($"[app] scroll_at refused: {scrollViewError}");
                         return WithStatus("scroll_at", scrollViewError, "✗ scroll_at: stale/ambiguous view");
@@ -3190,7 +3336,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
                     var detail = $"Scroll {(delta > 0 ? "down" : "up")} {Math.Abs(delta):0} wheel click(s) at normalized ({sx:0}, {sy:0}) = screen ({px}, {py}) on the {NormalizeRegion(region)} monitor." +
                                  (effectiveCrop is { } zoomedScroll ? $" Aimed inside the zoomed view ({PcTools.DescribeCrop(zoomedScroll)})." : "");
-                    var intendedScrollHandle = PcTools.ResolvePointInputHandle(px, py);
+                    var intendedScrollHandle = PcTools.ResolvePointInputHandle(scrollView, px, py);
                     if (!await ConfirmToolAsync("Scroll screen", detail))
                     {
                         _log($"[app] scroll_at ({sx:0},{sy:0}) denied");
@@ -3201,7 +3347,7 @@ public sealed class ChatController : INotifyPropertyChanged
                         intendedScrollHandle, cancellationToken);
                     if (scrollTargetRestore is not null)
                     {
-                        _log("[app] scroll_at refused: target not revalidated after confirmation");
+                        _log($"[app] scroll_at refused: target not revalidated after confirmation: {scrollTargetRestore}");
                         return WithStatus("scroll_at", scrollTargetRestore, "✗ scroll_at: refused — target not revalidated");
                     }
 
@@ -3215,7 +3361,7 @@ public sealed class ChatController : INotifyPropertyChanged
 
                     if (!PcTools.TryResolveViewPoint(
                             scrollViewId, GetStringArg(call.Arguments, "region"), crop,
-                            sx, sy, out px, out py, out scrollView, out var lateScrollViewError))
+                            sx, sy, out px, out py, out scrollView, out scrollBounds, out var lateScrollViewError))
                     {
                         _log($"[app] scroll_at refused: {lateScrollViewError}");
                         return WithStatus("scroll_at", lateScrollViewError, "✗ scroll_at: stale/ambiguous view");
@@ -3224,7 +3370,8 @@ public sealed class ChatController : INotifyPropertyChanged
                     _log($"[app] scroll_at: normalized ({sx:0},{sy:0}) delta_y={delta:0} region={NormalizeRegion(region)} view={scrollView.ViewId}" +
                          (effectiveCrop is { } zoomedScrollLog ? $" {PcTools.DescribeCrop(zoomedScrollLog)}" : ""));
                     var scrollResult = await PcTools.ScrollAtAsync(
-                        sx, sy, delta, region, cancellationToken, effectiveCrop, scrollView.Bounds);
+                        sx, sy, delta, region, cancellationToken, effectiveCrop, scrollBounds,
+                        scrollView.WindowScoped ? scrollView.WindowHandle : IntPtr.Zero);
                     RememberScreenshotRegion(region, scrollResult);
                     LogActionOutcome(call, scrollResult);
                     return WithStatusAndPageHistory("scroll_at", scrollResult);
@@ -3281,13 +3428,35 @@ public sealed class ChatController : INotifyPropertyChanged
                 }
                 case "set_candidates":
                 {
+                    var scope = GetStringArg(call.Arguments, "scope").Trim().ToLowerInvariant();
+                    if (scope is not ("" or "replace" or "push"))
+                    {
+                        return $"Error: unknown candidate scope '{scope}' (use replace or push).";
+                    }
                     var goal = GetStringArg(call.Arguments, "goal").Trim();
                     var labels = GetStringArrayArg(call.Arguments, "candidates");
                     if (labels.Count == 0)
                     {
                         return "Error: set_candidates needs at least one candidate (argument 'candidates': an array of candidate labels/sites).";
                     }
-                    PcTools.SetTaskCandidates(labels);
+                    string? parentLabel = null;
+                    if (scope == "push")
+                    {
+                        var current = PcTools.GetActiveTaskCandidate();
+                        if (current is null)
+                        {
+                            return "Error: no active candidate list to push under; call set_candidates without scope='push' first.";
+                        }
+                        parentLabel = current.Label;
+                        if (!PcTools.PushTaskCandidates(labels))
+                        {
+                            return "Error: could not start a sub-list under the current candidate.";
+                        }
+                    }
+                    else
+                    {
+                        PcTools.SetTaskCandidates(labels);
+                    }
                     var entries = PcTools.SnapshotTaskCandidates();
                     var active = PcTools.GetActiveTaskCandidate();
                     if (entries.Length == 0 || active is null)
@@ -3302,7 +3471,11 @@ public sealed class ChatController : INotifyPropertyChanged
                            (string.IsNullOrEmpty(active.Target) ? "" : $" [target: {active.Target}]") +
                            "\nWork on this candidate only: try it, verify from the result whether it succeeded, then call " +
                            "candidate_result(status='success', note=...) if it worked, or candidate_result(status='failed', note=...) " +
-                           "to advance to the next candidate. Do not retry a candidate that failed.";
+                           "to advance to the next candidate. Do not retry a candidate that failed." +
+                           (parentLabel is null ? "" :
+                            $"\nSub-list started under '{parentLabel}'; the parent list is saved. " +
+                            "Fail/block/skip each sub-candidate with candidate_result; when every sub-candidate is finished " +
+                            "the parent candidate is marked failed and the next pending parent becomes active.");
                 }
                 case "candidate_result":
                 {
@@ -3340,13 +3513,19 @@ public sealed class ChatController : INotifyPropertyChanged
                         PcTools.MarkActiveTaskCandidateSucceeded(note);
                         _log($"[app] candidate_result: #{finishedIndex + 1}/{total} {finishedLabel} -> success" +
                              (note.Length > 0 ? $" ({note})" : ""));
+                        RecordTrainingActionEvidence("candidate_result",
+                            new ToolResult($"Candidate #{finishedIndex + 1}/{total} ({finishedLabel}) succeeded"),
+                            successIsVerified: true);
                         RenderPlanActivity();
                         return $"Candidate #{finishedIndex + 1}/{total} ({finishedLabel}) succeeded" +
                                (note.Length > 0 ? $": {note}" : "") +
                                ". Loop complete — no further candidates. " + PcTools.DescribeTaskCandidateLedger() +
                                "\nReport the verified result to the user.";
                     }
+                    var depthBefore = PcTools.TaskCandidateDepth;
+                    var parentLabelBefore = PcTools.GetActiveParentTaskCandidateLabel();
                     var next = PcTools.MarkActiveTaskCandidate(parsedStatus.Value, note);
+                    var depthAfter = PcTools.TaskCandidateDepth;
                     _log($"[app] candidate_result: #{finishedIndex + 1}/{total} {finishedLabel} -> {status}" +
                          (note.Length > 0 ? $" ({note})" : ""));
                     RenderPlanActivity();
@@ -3355,10 +3534,16 @@ public sealed class ChatController : INotifyPropertyChanged
                     {
                         return "Error: all candidates exhausted — do not retry, report what was tried. " + ledgerAfter;
                     }
+                    var entriesAfter = PcTools.SnapshotTaskCandidates();
+                    var totalAfter = entriesAfter.Length;
                     var nextNumber = PcTools.ActiveTaskCandidateIndex + 1;
+                    var returnedToParent = depthAfter < depthBefore
+                        ? $"All options in the finished sub-list were tried; its parent candidate '{parentLabelBefore ?? finishedLabel}' was marked failed and the loop returned to the parent list.\n"
+                        : "";
                     return $"Candidate #{finishedIndex + 1}/{total} ({finishedLabel}) marked {status}" +
                            (note.Length > 0 ? $": {note}" : "") +
-                           $". {ledgerAfter}\nActive candidate #{nextNumber}/{total}: {next.Label}" +
+                           $". {ledgerAfter}\n" + returnedToParent +
+                           $"Active candidate #{nextNumber}/{totalAfter}: {next.Label}" +
                            (string.IsNullOrEmpty(next.Hint) ? "" : $" ({next.Hint})") +
                            (string.IsNullOrEmpty(next.Target) ? "" : $" [target: {next.Target}]") +
                            "\nTry this candidate now; do not retry finished candidates. Verify success or call candidate_result again.";
@@ -3392,6 +3577,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     string? tabStatusOverride = null;
                     if (target is not null)
                     {
+                        PcTools.NoteTaskTargetWindow(target.Handle);
                         var tabNote = await PcTools.PrepareBrowserWindowForTaskAsync(
                             target, createTab: wasMinimized, cancellationToken);
                         if (tabNote is not null)
@@ -3404,6 +3590,15 @@ public sealed class ChatController : INotifyPropertyChanged
                                 tabStatusOverride = "⚠ activate_window: task tab not verified — use open_url or key_press 'ctrl+t'";
                             }
                         }
+                        var winShot = await PcTools.CaptureWindowViewAsync(null, null, null, cancellationToken, explicitHandle: target.Handle);
+                        activationResult = activationResult with
+                        {
+                            Text = activationResult.Text + "\n" + winShot.Text,
+                            ImageDataUri = winShot.ImageDataUri,
+                            ViewId = winShot.ViewId,
+                            ImageWidth = winShot.ImageDataUri is not null ? winShot.Width : null,
+                            ImageHeight = winShot.ImageDataUri is not null ? winShot.Height : null
+                        };
                     }
                     return WithStatus("activate_window", activationResult, tabStatusOverride);
                 }
@@ -3679,6 +3874,8 @@ public sealed class ChatController : INotifyPropertyChanged
         // The quick-chat popup hides on focus loss; don't let it vanish under this dialog.
         (owner as QuickChatWindow)?.BeginModal();
         bool approved;
+        // Pause the no-progress countdown while the user is deciding; the dialog is modal.
+        _agentDeadline?.Pause();
         try
         {
             var choice = await Application.Current.Dispatcher.InvokeAsync(() => ConfirmDialog.Ask(owner!, action, detail));
@@ -3686,6 +3883,7 @@ public sealed class ChatController : INotifyPropertyChanged
         }
         finally
         {
+            _agentDeadline?.Resume();
             (owner as QuickChatWindow)?.EndModal();
         }
 

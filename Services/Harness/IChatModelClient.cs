@@ -12,7 +12,7 @@ namespace LocalAiServer.Services.Harness;
 /// <c>ChatClient.ParseDelta</c>/<c>ParseObjectChunk</c>, so adapters own parsing
 /// differences and the harness loop stays provider-agnostic.
 /// </summary>
-public sealed record ChatModelCompletion(string Text, IReadOnlyList<ToolCall> ToolCalls);
+public sealed record ChatModelCompletion(string Text, IReadOnlyList<ToolCall> ToolCalls, string? FinishReason = null, long? PromptTokens = null, long? CompletionTokens = null);
 
 public interface IChatModelClient
 {
@@ -27,6 +27,12 @@ public interface IChatModelClient
         CancellationToken cancellationToken);
 
     IAsyncEnumerable<string> StreamOpenAiAsync(
+        ChatTarget target,
+        IReadOnlyDictionary<string, object?> payload,
+        Action<string>? log,
+        CancellationToken cancellationToken);
+
+    IAsyncEnumerable<string> StreamOpenAiRawAsync(
         ChatTarget target,
         IReadOnlyDictionary<string, object?> payload,
         Action<string>? log,

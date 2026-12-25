@@ -72,6 +72,11 @@ public static class TrainingIntegration
         try
         {
             var injection = store.Retrieve(userText);
+            if (!injection.HasInjection)
+            {
+                log?.Invoke("[app] training: no skill matched for request");
+            }
+
             if (injection.PrimarySkill is { } skill)
             {
                 log?.Invoke($"[app] training: matched skill {skill.IntentKey} (success x{skill.SuccessCount})");
@@ -192,8 +197,13 @@ public static class TrainingIntegration
                result.Settled == true;
     }
 
-    public const int MaxActionTraceSteps = 24;
+    public const int MaxActionTraceSteps = 48;
     private const int MaxTraceArgumentsChars = 240;
+
+    private static readonly HashSet<string> TraceStepExcludedTools = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "set_plan", "update_plan", "screenshot", "screenshot_blocks", "wait", "mouse_move"
+    };
 
     /// <summary>Records one bounded per-task action (macro name preferred over run_macro).</summary>
     public static void RecordActionTrace(
@@ -394,6 +404,34 @@ public static class TrainingIntegration
         return cleaned;
     }
 
+    public static string NoiseDropReason(TrainingTaskEvidence evidence)
+    {
+        if (evidence.WasStopped) return "stopped";
+        if (evidence.DeadlinePassed ||
+            ContainsAny(evidence.FailureReason, "timeout", "timed out", "inactivity", "no progress"))
+        {
+            return "timeout";
+        }
+
+        if (evidence.EngineError) return "engine-error";
+        var steps = evidence.PlanSteps ?? new List<string>();
+        var statuses = evidence.PlanStatuses ?? new Dictionary<int, string>();
+        for (var i = 0; i < steps.Count; i++)
+        {
+            if (statuses.TryGetValue(i + 1, out var status) && status is "failed" or "blocked") return "failed-step";
+        }
+
+        var doneCount = 0;
+        for (var i = 0; i < steps.Count; i++)
+        {
+            if (statuses.TryGetValue(i + 1, out var status) && status == "done") doneCount++;
+        }
+
+        if (evidence.IncompleteTask || (steps.Count > 0 && doneCount < steps.Count)) return "paused";
+        if (evidence.HardFailed) return "hard-failed";
+        return "unverified";
+    }
+
     public static TrainingRecordResult RecordTaskOutcome(
         TrainingStore? store, TrainingTaskEvidence? evidence, Action<string>? log = null)
     {
@@ -434,13 +472,30 @@ public static class TrainingIntegration
                     log?.Invoke($"[app] training: promoted skill {key}");
                 }
             }
+
+            if (outcome.Kind == OutcomeKind.VerifiedSuccess && result.Skill is { } improvedSkill &&
+                result.PreviousBestSteps > 0 && improvedSkill.BestExecutionSteps > 0)
+            {
+                var improvedKey = !string.IsNullOrWhiteSpace(improvedSkill.TemplateKey)
+                    ? improvedSkill.TemplateKey
+                    : improvedSkill.IntentKey;
+                log?.Invoke($"[app] training: improved skill {improvedKey} (steps {result.PreviousBestSteps} -> {improvedSkill.BestExecutionSteps})");
+            }
             else if (result.Ignored && outcome.Kind == OutcomeKind.VerifiedSuccess)
             {
                 log?.Invoke("[app] training: skipped non-reusable");
             }
+
+            if (outcome.Kind == OutcomeKind.VerifiedSuccess && result.BecameOneShot && result.Skill is { } oneShotSkill)
+            {
+                var oneShotKey = !string.IsNullOrWhiteSpace(oneShotSkill.TemplateKey)
+                    ? oneShotSkill.TemplateKey
+                    : oneShotSkill.IntentKey;
+                log?.Invoke($"[app] training: one-shot ready {oneShotKey} (best {oneShotSkill.BestExecutionSteps} step(s), streak {oneShotSkill.BestStreak})");
+            }
             else if (noiseDropped)
             {
-                log?.Invoke($"[app] training: dropped noisy failure");
+                log?.Invoke($"[app] training: dropped noisy failure ({NoiseDropReason(evidence)})");
             }
             else if (result.Reflection is not null)
             {
@@ -539,11 +594,11 @@ public static class TrainingIntegration
             Tags = new List<string> { "candidates", "backtrack", "playbook" },
             Preconditions = new List<string>
             {
-                "Request involves trying items from a list (bookmarks, results, options, files, sites)"
+                "Request involves trying items from an ordered list of sites, with per-site result options (bookmarks, results, options, files, sites)"
             },
             ActionSteps = new List<SkillActionStep>
             {
-                new() { Tool = "set_candidates", ArgumentsTemplate = "candidates={candidate_list}", Verify = "ordered candidates recorded; first candidate active" },
+                new() { Tool = "set_candidates", ArgumentsTemplate = "candidates={candidate_list}; scope=replace|push", Verify = "ordered candidates recorded; first candidate active; scope=replace replaces the current list, scope=push pushes a sub-list without replacing the parent list" },
                 new() { Tool = "attempt", ArgumentsTemplate = "active_candidate={active_candidate}", Verify = "candidate result verified from screen/result" },
                 new() { Tool = "candidate_result", ArgumentsTemplate = "status=success|failed|blocked|skipped; note={result_note}", Verify = "failed/blocked/skipped advances to returned next candidate; success or exhaustion stops the loop" }
             },
@@ -551,12 +606,15 @@ public static class TrainingIntegration
             {
                 "Active candidate result verified before reporting",
                 "Failed/blocked/skipped candidate never retried",
-                "Success or exhaustion ends the candidate loop"
+                "Success or exhaustion ends the candidate loop",
+                "Pushed sub-list exhaustion returns to the parent list"
             },
             Gotchas = new List<string>
             {
                 "do not invent search/filter URLs; use visible site search",
-                "never retry a failed candidate; move to the returned next candidate",
+                "a site's search results or options should be pushed as a sub-list (scope=push) instead of replacing the parent list",
+                "an exhausted sub-list returns to the parent list; continue with the remaining site candidates",
+                "never retry a failed, blocked, or skipped candidate; move to the returned next candidate",
                 "stop on success or exhaustion; report what was tried"
             },
             Evidence = "Structured candidate loop evidence: failed/blocked transition followed by verified success",
@@ -647,6 +705,7 @@ public static class TrainingIntegration
         {
             outcome.Kind = OutcomeKind.VerifiedSuccess;
             outcome.Reason = FailureReason.Actionable;
+            outcome.ExecutionSteps = evidence.ActionTrace?.Count ?? 0;
             outcome.Steps = BuildSkillSteps(steps, statuses, notes);
             var traceActionSteps = BuildTraceActionSteps(traceSteps);
             if (traceActionSteps.Count > 0) outcome.ActionSteps = traceActionSteps;
@@ -749,6 +808,7 @@ public static class TrainingIntegration
             if (!IsTraceSuccess(step)) continue;
             var tool = (step.Tool ?? "").Trim();
             if (tool.Length == 0) continue;
+            if (TraceStepExcludedTools.Contains(tool)) continue;
             var args = (step.Arguments ?? "").Trim();
             var verify = step.VerificationFlags is { Count: > 0 }
                 ? string.Join("; ", step.VerificationFlags.Take(3))

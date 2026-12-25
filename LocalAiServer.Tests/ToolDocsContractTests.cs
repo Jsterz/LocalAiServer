@@ -241,6 +241,24 @@ public sealed class ToolDocsContractTests
     }
 
     [Fact]
+    public void Guide_Documents_PauseGridAndPointerMarker()
+    {
+        var guide = Guide;
+        foreach (var phrase in new[]
+                 {
+                     "10x10 normalized grid",
+                     "red target ring",
+                     "paused while the confirmation dialog is open",
+                     "timeout paused while waiting for your confirmation",
+                     "repeating the same target or query does not"
+                 })
+        {
+            Assert.True(guide.Contains(phrase, StringComparison.Ordinal),
+                "AGENT_GUIDE.md is missing phrase: " + phrase);
+        }
+    }
+
+    [Fact]
     public void Guide_MacroSection_CoversEveryMacroPolicyAndArgs()
     {
         var guide = Guide;

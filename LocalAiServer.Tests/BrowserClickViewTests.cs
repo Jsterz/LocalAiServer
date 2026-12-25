@@ -249,7 +249,7 @@ public sealed class BrowserClickViewTests
     }
 
     [Fact]
-    public async Task InputGuard_RequiresSelectedTabAndReadableExactFullUri()
+    public async Task InputGuard_TrustsVerifiedSelectedTab_AndFallsBackToUriWithoutRuntimeId()
     {
         var hwnd = (IntPtr)0x123;
         var backend = new FakeBrowserUiBackend();
@@ -270,26 +270,40 @@ public sealed class BrowserClickViewTests
         {
             new("Search", new[] { 1, 2 }, true, 0, 0)
         };
+        // A verified selected tab is trusted even when it navigated to a different page.
+        var navigated = await BrowserTabGuard.ValidateAsync(
+            backend, hwnd, expected, "https://example.test/browse/konosuba", "Browse", taskUri,
+            allowBlockedPage: true, (_, _) => false, _ => true, cancellationToken: CancellationToken.None);
+        Assert.True(navigated.Ok);
+        Assert.True(navigated.SelectedTabVerified);
+
+        // A verified selected tab is trusted even when the address bar cannot be read.
+        var unreadableAddressVerified = await BrowserTabGuard.ValidateAsync(
+            backend, hwnd, expected, null, "Search", taskUri,
+            allowBlockedPage: true, (_, _) => false, _ => true, cancellationToken: CancellationToken.None);
+        Assert.True(unreadableAddressVerified.Ok);
+
+        // Without a runtime id the guard falls back to the exact full-URI task page check.
+        var noRuntimeId = Array.Empty<int>();
         // Same selected tab, same host, different path: full-URI input guard refuses it.
         var sameHostDifferentPage = await BrowserTabGuard.ValidateAsync(
-            backend, hwnd, expected, "https://example.test/browse/konosuba", "Browse", taskUri,
+            backend, hwnd, noRuntimeId, "https://example.test/browse/konosuba", "Browse", taskUri,
             allowBlockedPage: true, (_, _) => false, _ => true, cancellationToken: CancellationToken.None);
         Assert.False(sameHostDifferentPage.Ok);
         Assert.Contains("full URL does not match", sameHostDifferentPage.Error);
 
         // Unknown/unreadable address never authorizes input.
         var unknownAddress = await BrowserTabGuard.ValidateAsync(
-            backend, hwnd, expected, null, "Search", taskUri,
+            backend, hwnd, noRuntimeId, null, "Search", taskUri,
             allowBlockedPage: true, (_, _) => false, _ => true, cancellationToken: CancellationToken.None);
         Assert.False(unknownAddress.Ok);
         Assert.Contains("address could not be read", unknownAddress.Error);
 
-        // Exact full URI in the verified selected tab is accepted.
+        // Exact full URI in the task tab is accepted.
         var exact = await BrowserTabGuard.ValidateAsync(
-            backend, hwnd, expected, "https://example.test/search?q=konosuba", "Search", taskUri,
+            backend, hwnd, noRuntimeId, "https://example.test/search?q=konosuba", "Search", taskUri,
             allowBlockedPage: true, (_, _) => false, _ => true, cancellationToken: CancellationToken.None);
         Assert.True(exact.Ok);
-        Assert.True(exact.SelectedTabVerified);
         Assert.Null(exact.UpdatedUri);
     }
 
@@ -307,5 +321,55 @@ public sealed class BrowserClickViewTests
 
         Assert.False(result.Ok);
         Assert.Contains("could not verify", result.Error);
+    }
+
+    [Fact]
+    public async Task RestoreIntendedTarget_AlreadyForeground_ReturnsNullWithoutActivating()
+    {
+        var browser = (IntPtr)0x123;
+        var backend = new FakeBrowserUiBackend { Foreground = browser };
+
+        var error = await BrowserTargetRevalidation.RestoreIntendedTargetAsync(
+            backend, browser, CancellationToken.None);
+
+        Assert.Null(error);
+        Assert.Empty(backend.Events);
+    }
+
+    [Fact]
+    public async Task RestoreIntendedTarget_ActivationFails_ReportsTitlesAndRefuses()
+    {
+        var browser = (IntPtr)0x123;
+        var chat = (IntPtr)0x456;
+        var backend = new FakeBrowserUiBackend
+        {
+            Foreground = chat,
+            ActivateSucceeds = false
+        };
+        backend.TitleByHwnd[browser] = "Task Browser";
+        backend.TitleByHwnd[chat] = "Chat Owner";
+
+        var error = await BrowserTargetRevalidation.RestoreIntendedTargetAsync(
+            backend, browser, CancellationToken.None);
+
+        Assert.NotNull(error);
+        Assert.StartsWith("Refused:", error);
+        Assert.Contains("could not be restored to the foreground", error);
+        Assert.Contains("Task Browser", error);
+        Assert.Contains("Chat Owner", error);
+        Assert.Equal(chat, backend.Foreground);
+    }
+
+    [Fact]
+    public async Task RestoreIntendedTarget_ZeroHandle_ReturnsNull()
+    {
+        var chat = (IntPtr)0x456;
+        var backend = new FakeBrowserUiBackend { Foreground = chat };
+
+        var error = await BrowserTargetRevalidation.RestoreIntendedTargetAsync(
+            backend, IntPtr.Zero, CancellationToken.None);
+
+        Assert.Null(error);
+        Assert.Empty(backend.Events);
     }
 }

@@ -415,6 +415,14 @@ public partial class ChatView : UserControl
             return;
         }
 
+        if (_controller.AgentDeadlinePaused)
+        {
+            AgentDeadlineText.Text = "Timeout paused while waiting for your confirmation";
+            AgentDeadlineText.Foreground = (Brush)FindResource("LabelBrush");
+            AgentDeadlineText.Visibility = Visibility.Visible;
+            return;
+        }
+
         var seconds = (int)Math.Ceiling(_controller.AgentDeadlineRemaining.TotalSeconds);
         AgentDeadlineText.Text =
             $"Timeout in {seconds / 60}:{seconds % 60:00} if no progress (completing a step resets it)";

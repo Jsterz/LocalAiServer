@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -24,6 +25,7 @@ public sealed class OpenAiApiHandler : IDisposable
 {
     private readonly IChatModelClient _model;
     private readonly IDisposable? _ownedModel;
+    private static readonly TimeSpan UpstreamTimeout = TimeSpan.FromMinutes(5);
     private long _nextCompletionId;
 
     public OpenAiApiHandler() : this(new ChatClient(), owned: true)
@@ -52,7 +54,10 @@ public sealed class OpenAiApiHandler : IDisposable
         var header = authorizationHeader.Trim();
         const string prefix = "Bearer ";
         if (!header.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
-        return string.Equals(header[prefix.Length..].Trim(), token, StringComparison.Ordinal);
+        var supplied = header[prefix.Length..].Trim();
+        var expectedBytes = Encoding.UTF8.GetBytes(token);
+        var suppliedBytes = Encoding.UTF8.GetBytes(supplied);
+        return CryptographicOperations.FixedTimeEquals(expectedBytes, suppliedBytes);
     }
 
     public OpenAiResult ListModels(string? authorizationHeader, AppSettings settings, string? modelName)
@@ -115,7 +120,7 @@ public sealed class OpenAiApiHandler : IDisposable
             var payload = BuildPayload(root, target, settings);
             ChatModelCompletion completion;
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(100));
+            timeoutCts.CancelAfter(UpstreamTimeout);
             try
             {
                 completion = await _model.CompleteOpenAiAsync(target, payload, log, timeoutCts.Token).ConfigureAwait(false);
@@ -154,6 +159,9 @@ public sealed class OpenAiApiHandler : IDisposable
             };
             if (toolCalls.Count > 0) messageObject["tool_calls"] = toolCalls;
 
+            var finishReason = !string.IsNullOrWhiteSpace(completion.FinishReason)
+                ? completion.FinishReason
+                : toolCalls.Count > 0 ? "tool_calls" : "stop";
             var result = new Dictionary<string, object?>
             {
                 ["id"] = $"chatcmpl-{Interlocked.Increment(ref _nextCompletionId)}",
@@ -166,10 +174,20 @@ public sealed class OpenAiApiHandler : IDisposable
                     {
                         ["index"] = 0,
                         ["message"] = messageObject,
-                        ["finish_reason"] = toolCalls.Count > 0 ? "tool_calls" : "stop"
+                        ["finish_reason"] = finishReason
                     }
                 }
             };
+            if (completion.PromptTokens is long promptTokens &&
+                completion.CompletionTokens is long completionTokens)
+            {
+                result["usage"] = new Dictionary<string, object?>
+                {
+                    ["prompt_tokens"] = promptTokens,
+                    ["completion_tokens"] = completionTokens,
+                    ["total_tokens"] = promptTokens + completionTokens
+                };
+            }
             return new OpenAiResult(200, result);
         }
     }
@@ -232,21 +250,32 @@ public sealed class OpenAiApiHandler : IDisposable
             var id = $"chatcmpl-{Interlocked.Increment(ref _nextCompletionId)}";
             var created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeoutCts.CancelAfter(TimeSpan.FromSeconds(100));
+            timeoutCts.CancelAfter(UpstreamTimeout);
             var token = timeoutCts.Token;
             var headersWritten = false;
             try
             {
-                await foreach (var delta in _model.StreamOpenAiAsync(target, payload, log, token).ConfigureAwait(false))
+                cancellationToken.ThrowIfCancellationRequested();
+                await foreach (var rawJson in _model.StreamOpenAiRawAsync(target, payload, log, token).ConfigureAwait(false))
                 {
-                    if (string.IsNullOrEmpty(delta)) continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    timeoutCts.CancelAfter(UpstreamTimeout);
+                    if (string.IsNullOrEmpty(rawJson)) continue;
                     if (!headersWritten)
                     {
                         await writeHeadersAsync(token).ConfigureAwait(false);
                         headersWritten = true;
                     }
 
-                    var chunk = new Dictionary<string, object?>
+                    await WriteSseAsync(writeChunkAsync, rawJson, token).ConfigureAwait(false);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!headersWritten)
+                {
+                    await writeHeadersAsync(token).ConfigureAwait(false);
+                    headersWritten = true;
+                    var emptyChunk = new Dictionary<string, object?>
                     {
                         ["id"] = id,
                         ["object"] = "chat.completion.chunk",
@@ -260,24 +289,15 @@ public sealed class OpenAiApiHandler : IDisposable
                                 ["delta"] = new Dictionary<string, object?>
                                 {
                                     ["role"] = "assistant",
-                                    ["content"] = delta
-                                }
+                                    ["content"] = ""
+                                },
+                                ["finish_reason"] = "stop"
                             }
                         }
                     };
-                    await WriteSseAsync(writeChunkAsync, JsonSerializer.Serialize(chunk), token).ConfigureAwait(false);
+                    await WriteSseAsync(writeChunkAsync, JsonSerializer.Serialize(emptyChunk), token).ConfigureAwait(false);
                 }
 
-                if (!headersWritten)
-                {
-                    await writeHeadersAsync(token).ConfigureAwait(false);
-                    headersWritten = true;
-                }
-
-                await WriteSseAsync(
-                    writeChunkAsync,
-                    "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}",
-                    token).ConfigureAwait(false);
                 await WriteSseAsync(writeChunkAsync, "[DONE]", token).ConfigureAwait(false);
                 return null;
             }
@@ -288,29 +308,52 @@ public sealed class OpenAiApiHandler : IDisposable
             catch (OperationCanceledException ex)
             {
                 log?.Invoke($"[app] OpenAI API model stream timed out: {ex.Message}");
-                return headersWritten ? null : new OpenAiResult(504, new { error = "Model request timed out." });
+                if (headersWritten)
+                {
+                    await WriteStreamErrorAsync(writeChunkAsync, ex.Message, cancellationToken).ConfigureAwait(false);
+                    return null;
+                }
+                return new OpenAiResult(504, new { error = "Model request timed out." });
             }
             catch (JsonException ex)
             {
-                if (headersWritten) return null;
+                if (headersWritten)
+                {
+                    log?.Invoke($"[app] OpenAI API model stream failed: {ex.Message}");
+                    await WriteStreamErrorAsync(writeChunkAsync, ex.Message, cancellationToken).ConfigureAwait(false);
+                    return null;
+                }
                 return new OpenAiResult(502, new { error = $"Invalid model response: {ex.Message}" });
             }
             catch (InvalidOperationException ex)
             {
                 log?.Invoke($"[app] OpenAI API model stream failed: {ex.Message}");
-                if (headersWritten) return null;
+                if (headersWritten)
+                {
+                    await WriteStreamErrorAsync(writeChunkAsync, ex.Message, cancellationToken).ConfigureAwait(false);
+                    return null;
+                }
                 return new OpenAiResult(502, new { error = $"Model request failed: {ex.Message}" });
+            }
+            catch (Exception ex) when (headersWritten)
+            {
+                log?.Invoke($"[app] OpenAI API model stream failed: {ex.Message}");
+                await WriteStreamErrorAsync(writeChunkAsync, ex.Message, cancellationToken).ConfigureAwait(false);
+                return null;
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException)
             {
+                log?.Invoke($"[app] OpenAI API model stream failed: {ex.Message}");
+                return new OpenAiResult(502, new { error = $"Model request failed: {ex.Message}" });
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"[app] OpenAI API model stream failed: {ex.Message}");
                 if (headersWritten)
                 {
-                    // Client went away while writing; abort the upstream stream.
-                    timeoutCts.Cancel();
+                    await WriteStreamErrorAsync(writeChunkAsync, ex.Message, cancellationToken).ConfigureAwait(false);
                     return null;
                 }
-
-                log?.Invoke($"[app] OpenAI API model stream failed: {ex.Message}");
                 return new OpenAiResult(502, new { error = $"Model request failed: {ex.Message}" });
             }
         }
@@ -321,6 +364,27 @@ public sealed class OpenAiApiHandler : IDisposable
     {
         var bytes = Encoding.UTF8.GetBytes($"data: {data}\n\n");
         return writeChunkAsync(bytes, token);
+    }
+
+    private static async Task WriteStreamErrorAsync(
+        Func<byte[], CancellationToken, Task> writeChunkAsync, string message, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var payload = JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["error"] = new Dictionary<string, object?>
+                {
+                    ["message"] = message
+                }
+            });
+            await WriteSseAsync(writeChunkAsync, payload, cancellationToken).ConfigureAwait(false);
+            await WriteSseAsync(writeChunkAsync, "[DONE]", cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The client may already be disconnected; nothing else can be written.
+        }
     }
 
     private static List<Dictionary<string, object?>> ToOpenAiToolCalls(IReadOnlyList<ToolCall> calls)
@@ -357,6 +421,13 @@ public sealed class OpenAiApiHandler : IDisposable
         {
             maxTokens = requestedMaxTokens;
         }
+        else if (root.TryGetProperty("max_completion_tokens", out var maxCompletionTokensElement) &&
+                 maxCompletionTokensElement.ValueKind == JsonValueKind.Number &&
+                 maxCompletionTokensElement.TryGetInt32(out var requestedMaxCompletionTokens) &&
+                 requestedMaxCompletionTokens > 0)
+        {
+            maxTokens = requestedMaxCompletionTokens;
+        }
         else if (settings.MaxTokens > 0)
         {
             maxTokens = settings.MaxTokens;
@@ -366,7 +437,9 @@ public sealed class OpenAiApiHandler : IDisposable
         if (root.TryGetProperty("temperature", out var temperatureElement) &&
             temperatureElement.ValueKind == JsonValueKind.Number &&
             temperatureElement.TryGetDouble(out var requestedTemperature) &&
-            double.IsFinite(requestedTemperature))
+            double.IsFinite(requestedTemperature) &&
+            requestedTemperature >= 0 &&
+            requestedTemperature <= 2)
         {
             temperature = requestedTemperature;
         }
@@ -384,6 +457,26 @@ public sealed class OpenAiApiHandler : IDisposable
             tools.GetArrayLength() > 0)
         {
             payload["tools"] = tools.Clone();
+        }
+
+        string[] forwardedFields =
+        {
+            "tool_choice", "parallel_tool_calls", "response_format", "stop", "top_p", "seed",
+            "presence_penalty", "frequency_penalty", "logit_bias", "user", "reasoning_effort"
+        };
+        foreach (var field in forwardedFields)
+        {
+            if (root.TryGetProperty(field, out var value))
+            {
+                payload[field] = value.Clone();
+            }
+        }
+
+        if (root.TryGetProperty("stream", out var callerStream) &&
+            callerStream.ValueKind == JsonValueKind.True &&
+            root.TryGetProperty("stream_options", out var streamOptions))
+        {
+            payload["stream_options"] = streamOptions.Clone();
         }
 
         return payload;

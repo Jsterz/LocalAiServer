@@ -73,10 +73,11 @@ next to it.
   (server log) in chat — no Export buttons needed. The **Engine / Remote API**
   card also shows the last known **Token** speed. The chat header shows the
   same `Log N% full` meter for the chat log.
-- **Agent guide & toolset** — the model can call 50 tools plus built-in task
+- **Agent guide & toolset** — the model can call 51 tools plus built-in task
   macros (bookmarks/history, playlists, news brief, reminders, clipboard,
   settings pages) for planning, files/content search, PowerShell, apps/URLs,
-  browser control, 3-tier screen vision, windows, audio/media, web search,
+  browser control, system app monitor (task manager: window state, monitor, exact rect), window-first 3-tier screen vision (task-window scans, crop
+  zoom, block scans), windows, audio/media, web search, bookmark-site candidate search (`list_bookmark_sites`) with learned bookmark-site task skills that improve over time, one-shot routines, screenshot motion check (`motion_seconds`),
   Resources and Training memory. See the complete guide
   [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) (permissions, tool/macro catalogs,
   vision tiers, guardrails, training) and the developer map
@@ -101,16 +102,28 @@ When the server is running, external apps can use Local AI Server as an
 OpenAI-compatible provider at `https://<LAN-IP>:<port>/v1` (the chat port,
 default `8081`):
 
-- `GET /v1/models` — lists the app's active model.
+- **Settings → Network Chat → Allow external AI API (OpenAI-compatible)**
+  enables the API. The read-only **External API URL** field shows the base URL
+  ending in `/v1`, **External API key (optional)** sets the bearer token, and
+  the status line shows the current-model label (`Model: <name>`) plus whether
+  a key is set.
+- **Network chat and the external API are independently switchable** and share
+  the same HTTPS listener/port (default `8081`): either can be enabled without
+  the other, and the listener (and local CA trust) starts when either is on.
+- `GET /v1/models` — lists the current server model (local engine or remote
+  API).
 - `POST /v1/chat/completions` — chat completions, streaming (SSE) and
-  non-streaming. Use the model id from `/v1/models` or any name; the server
-  always uses the app's active engine/model.
-- **Optional bearer token** — set `LocalApiToken` in `LocalAiServer.json`
-  (empty = no token). With a token set, requests without the matching
-  `Authorization: Bearer <token>` header get `401`.
-- Caller messages and `tools` are forwarded verbatim; **the desktop toolset is
-  NOT exposed to API callers**. External apps bring their own tools, and no
-  desktop action or confirmation runs.
+  non-streaming. The caller's `model` name is ignored: `/v1/models` and every
+  request resolve to the current server model (local engine or remote API).
+  Streaming forwards content chunks, tool-call chunks, finish reason and
+  usage; non-streaming returns finish reason and usage.
+- **Optional bearer token** — set `LocalApiToken` in `LocalAiServer.json` or
+  the **External API key (optional)** field (empty = no token). With a token
+  set, requests without the matching `Authorization: Bearer <token>` header
+  get `401`.
+- Caller messages and `tools` are forwarded to the active model;
+  **the desktop toolset is NOT exposed to API callers**. External apps bring
+  their own tools, and no desktop action or confirmation runs.
 
 Example opencode custom-provider config (`opencode.json`):
 
@@ -135,14 +148,15 @@ Example opencode custom-provider config (`opencode.json`):
 ```
 
 Use the token as `apiKey`; if `LocalApiToken` is empty, any placeholder works.
-The server must be started (Remote API mode needs no local engine, and other
-devices must trust the local CA as described below).
+Any model id works (caller model names are ignored; the current server model is
+always used). The server must be started (Remote API mode needs no local engine,
+and other devices must trust the local CA as described below).
 
 > [!WARNING]
-> **The LAN API has no password unless `LocalApiToken` is set.** Anyone who
-> can reach the HTTPS port can send prompts to the engine, including any
-> remote API provider you configured. Set a token and keep the server off
-> untrusted networks.
+> **Network chat has no password, and the external AI API has no key unless
+> `LocalApiToken` is set.** Anyone who can reach the HTTPS port can chat or
+> send prompts to the engine, including any remote API provider you configured.
+> Set a key and keep the server off untrusted networks.
 
 ## Safety notes
 
@@ -168,19 +182,20 @@ devices must trust the local CA as described below).
 > download, open, run, click or type. Keep network chat disabled on untrusted
 > networks.
 
-- **HTTPS and firewall** — network chat uses HTTPS by default with a persistent
-  local CA (no self-signed browser warning once the CA is trusted). On this PC
-  the CA is trusted automatically in the current user's Root store; on other
-  devices, open `https://<LAN-IP>:<port>/ca.cer` (also linked as **Trust
-  certificate** on the page) and trust it once. The CA key is protected for the
-  current Windows user under `%LOCALAPPDATA%\LocalAiServer\NetworkChat`.
-  **Restore defaults → Everything** resets every app setting and clears every
-  Windows permission the app created: the startup entry, firewall rules and the
-  trusted local CA (including its stored key/certificate, so a fresh CA is
-  generated and you are asked to trust it again on next startup). Other
-  devices also need Settings → Network Chat → **Allow through Windows
-  Firewall…** (Domain/Private, local subnet, admin prompt). Local-mode network
-  chat needs the server running; Remote mode needs no **Start**.
+- **HTTPS and firewall** — network chat and the external AI API share one HTTPS
+  listener by default with a persistent local CA (no self-signed browser warning
+  once the CA is trusted). On this PC the CA is trusted automatically in the
+  current user's Root store; on other devices, open
+  `https://<LAN-IP>:<port>/ca.cer` (also linked as **Trust certificate** on the
+  page) and trust it once. The CA key is protected for the current Windows user
+  under `%LOCALAPPDATA%\LocalAiServer\NetworkChat`. **Restore defaults →
+  Everything** resets every app setting and clears every Windows permission the
+  app created: the startup entry, firewall rules and the trusted local CA
+  (including its stored key/certificate, so a fresh CA is generated and you are
+  asked to trust it again on next startup). Other devices also need Settings →
+  Network Chat → **Allow through Windows Firewall…** (Domain/Private, local
+  subnet, admin prompt). Network chat and the external API need the server
+  running; Remote API mode needs no local engine **Start**.
 
 ## Troubleshooting and build
 

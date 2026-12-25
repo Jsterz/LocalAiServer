@@ -93,6 +93,14 @@ public sealed class NetworkSettingsUiTests
         Assert.Contains("StartupManager.Apply", clearBlock);
         Assert.Contains("RemoveAppFirewallRulesElevated()", clearBlock);
         Assert.Contains("ClearDefaultForCurrentUser", clearBlock);
+
+        // After clearing the CA, RestoreDefaults must not restart the HTTPS listener/CA
+        // in this session; it must keep it stopped and only refresh the UI until restart.
+        var tailStart = handler.IndexOf("LoadSettingsIntoPanel();", clearEnd, StringComparison.Ordinal);
+        Assert.True(tailStart >= clearEnd);
+        var tail = handler[tailStart..];
+        Assert.Contains("if (clearPermissions) UpdateWebChatUi(); else UpdateWebChatServer();", tail);
+        Assert.DoesNotContain("\n        UpdateWebChatServer();", tail);
     }
 
     [Fact]
@@ -143,6 +151,76 @@ public sealed class NetworkSettingsUiTests
         Assert.Contains("Engines", normalized);
         Assert.DoesNotContain("Allow network chat on this PC only (127.0.0.1; no LAN access)", normalized);
         Assert.DoesNotContain("Use HTTPS (self-signed)", normalized);
+    }
+
+    [Fact]
+    public void ExternalApiControls_ExistAndAreWired()
+    {
+        var enabled = RequireNamedElement("ExternalApiEnabledCheck");
+        Assert.Equal("BehaviorCheck_Changed", (string?)enabled.Attribute("Checked"));
+        Assert.Equal("BehaviorCheck_Changed", (string?)enabled.Attribute("Unchecked"));
+        Assert.Contains("Allow external AI API (OpenAI-compatible)", (string?)enabled.Attribute("Content") ?? "");
+
+        var url = RequireNamedElement("ExternalApiUrlText");
+        Assert.True(string.Equals("True", (string?)url.Attribute("IsReadOnly"), StringComparison.OrdinalIgnoreCase),
+            "ExternalApiUrlText must be read-only.");
+
+        Assert.NotNull(RequireNamedElement("ExternalApiStatusText"));
+
+        var tokenBox = RequireNamedElement("LocalApiTokenBox");
+        Assert.Equal("LocalApiTokenBox_LostFocus", (string?)tokenBox.Attribute("LostFocus"));
+
+        Assert.Contains("ExternalApiEnabledCheck.IsChecked = settings.ExternalApiEnabled;", MainWindowCode);
+        Assert.Contains("LocalApiTokenBox.Text = settings.LocalApiToken ?? \"\";", MainWindowCode);
+        Assert.Contains("settings.ExternalApiEnabled = ExternalApiEnabledCheck.IsChecked == true;", MainWindowCode);
+        Assert.Contains("private void LocalApiTokenBox_LostFocus", MainWindowCode);
+        Assert.Contains("settings.LocalApiToken = token;", MainWindowCode);
+        Assert.Contains("ExternalApiUrlText.Text =", MainWindowCode);
+        Assert.Contains("ExternalApiStatusText.Text =", MainWindowCode);
+
+        // External API alone (web chat disabled) must still trust the HTTPS local CA.
+        var webChatStart = MainWindowCode.IndexOf("private void UpdateWebChatServer", StringComparison.Ordinal);
+        Assert.True(webChatStart >= 0);
+        var webChatEnd = MainWindowCode.IndexOf("\n    }", webChatStart, StringComparison.Ordinal);
+        Assert.True(webChatEnd > webChatStart);
+        var webChatHandler = MainWindowCode[webChatStart..webChatEnd];
+        Assert.Contains(
+            "if ((settings.WebChatEnabled || settings.ExternalApiEnabled) && settings.WebChatUseHttps) EnsureLocalCaTrustedOnce();",
+            webChatHandler);
+    }
+
+    [Fact]
+    public void AiSourceCombo_SelectionChanged_StopsServerOnlyOnce()
+    {
+        var handlerStart = MainWindowCode.IndexOf("private void AiSourceCombo_SelectionChanged", StringComparison.Ordinal);
+        Assert.True(handlerStart >= 0, "AiSourceCombo_SelectionChanged was not found in MainWindow.xaml.cs.");
+        var handlerEnd = MainWindowCode.IndexOf("\n    }", handlerStart, StringComparison.Ordinal);
+        Assert.True(handlerEnd > handlerStart);
+        var handler = MainWindowCode[handlerStart..handlerEnd];
+
+        var stops = handler.Split("_ = StopServerFromTrayAsync();").Length - 1;
+        Assert.Equal(1, stops);
+    }
+
+    [Fact]
+    public void RestoreDefaults_StopsWebChatBeforeClearingCa()
+    {
+        var handlerStart = MainWindowCode.IndexOf("private void RestoreDefaults_Click", StringComparison.Ordinal);
+        Assert.True(handlerStart >= 0, "RestoreDefaults_Click was not found in MainWindow.xaml.cs.");
+        var handlerEnd = MainWindowCode.IndexOf("\n    }", handlerStart, StringComparison.Ordinal);
+        Assert.True(handlerEnd > handlerStart);
+        var handler = MainWindowCode[handlerStart..handlerEnd];
+
+        var clearStart = handler.IndexOf("if (clearPermissions)", StringComparison.Ordinal);
+        var clearEnd = handler.IndexOf("LoadSettingsIntoPanel();", clearStart, StringComparison.Ordinal);
+        Assert.True(clearStart >= 0 && clearEnd > clearStart);
+        var clearBlock = handler[clearStart..clearEnd];
+
+        var stopIndex = clearBlock.IndexOf("_webChat.Stop()", StringComparison.Ordinal);
+        var clearIndex = clearBlock.IndexOf("ClearDefaultForCurrentUser", StringComparison.Ordinal);
+        Assert.True(stopIndex >= 0, "The clearPermissions block must stop the network chat listener.");
+        Assert.True(clearIndex >= 0, "The clearPermissions block must clear the trusted local CA.");
+        Assert.True(stopIndex < clearIndex, "_webChat.Stop() must run before ClearDefaultForCurrentUser.");
     }
 
     private static XElement RequireNamedElement(string name)

@@ -831,6 +831,15 @@ internal static class BuiltInMacros
         },
         new MacroDefinition
         {
+            Name = "list_bookmark_sites",
+            Summary = "List the user's bookmarked web sites (one per host, grouped by bookmark folder) as candidate-ready lines. Read-only; nothing is opened.",
+            ArgumentsSchema = "{folder?: string, query?: string, limit?: int = 20}",
+            ReadOnly = true,
+            Handler = ListBookmarkSitesAsync,
+            LogSummary = (_, _, result) => result.Text.StartsWith("Error", StringComparison.Ordinal) ? "error" : "listed"
+        },
+        new MacroDefinition
+        {
             Name = "play_playlist",
             Aliases = new[] { "play_youtube_playlist" },
             Summary = "Resolve a playlist URL from an explicit URL, bookmarks, or history and open it in the task browser.",
@@ -1052,6 +1061,82 @@ internal static class BuiltInMacros
             $"Opening history entry \"{pick.Title}\" ({pick.Url.Trim()}) in the task browser.",
             noteUnverifiedAddress: false,
             cancellationToken);
+    }
+
+    private static Task<ToolResult> ListBookmarkSitesAsync(MacroContext context, JsonElement args, CancellationToken cancellationToken)
+    {
+        var folder = (MacroArgs.GetString(args, "folder") ?? "").Trim();
+        var query = (MacroArgs.GetString(args, "query") ?? "").Trim();
+        var limit = Math.Clamp(MacroArgs.GetInt(args, "limit", 20), 1, 50);
+        var all = context.ListBookmarks();
+        if (all.Count == 0)
+        {
+            return Task.FromResult(new ToolResult(
+                "No bookmarks were found on this PC. Call list_bookmarks to check bookmark sources."));
+        }
+
+        var entries = new List<(MacroBookmark Bookmark, string Host)>();
+        foreach (var b in all)
+        {
+            if (!MacroUrls.IsHttpUrl(b.Url)) continue;
+            if (folder.Length > 0 && !b.Folder.Contains(folder, StringComparison.OrdinalIgnoreCase)) continue;
+            string host;
+            try
+            {
+                host = new Uri(b.Url).Host.ToLowerInvariant();
+            }
+            catch (UriFormatException)
+            {
+                continue;
+            }
+            if (host.StartsWith("www.", StringComparison.Ordinal)) host = host.Substring(4);
+            if (host.Length == 0) continue;
+            if (query.Length > 0 &&
+                !b.Title.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !b.Url.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !b.Folder.Contains(query, StringComparison.OrdinalIgnoreCase) &&
+                !host.Contains(query, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            entries.Add((b, host));
+        }
+
+        var sites = entries
+            .GroupBy(e => e.Host, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g
+                .OrderBy(e => e.Bookmark.Folder.Length == 0 ? 1 : 0)
+                .ThenBy(e => e.Bookmark.Folder, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(e => e.Bookmark.Title, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(e => e.Bookmark.Url, StringComparer.OrdinalIgnoreCase)
+                .First().Bookmark)
+            .OrderBy(b => b.Folder, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(b => b.Title, StringComparer.OrdinalIgnoreCase)
+            .Take(limit)
+            .ToList();
+
+        if (sites.Count == 0)
+        {
+            return Task.FromResult(new ToolResult(
+                "No bookmark sites match the current folder/query filter. Call list_bookmark_sites with no arguments to list all bookmarked sites."));
+        }
+
+        var folders = sites
+            .Select(b => b.Folder.Trim())
+            .Where(f => f.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var folderText = folders.Count > 0 ? string.Join(", ", folders) : "-";
+        var builder = new StringBuilder();
+        builder.AppendLine($"Bookmark sites ({sites.Count} site(s), folders: {folderText})");
+        for (var i = 0; i < sites.Count; i++)
+        {
+            var site = sites[i];
+            builder.AppendLine($"{i + 1}. {site.Title} — {site.Url} — folder: {(site.Folder.Length > 0 ? site.Folder : "-")}");
+        }
+        builder.AppendLine("Next: pass these site labels/URLs to set_candidates, open the active candidate with open_url, search inside the site's own search box (type_text target=\"page_field\"), verify the result from a screenshot, then call candidate_result(status='success'|'failed', note=...).");
+        return Task.FromResult(new ToolResult(builder.ToString().TrimEnd()));
     }
 
     private static async Task<ToolResult> PlayPlaylistAsync(MacroContext context, JsonElement args, CancellationToken cancellationToken)

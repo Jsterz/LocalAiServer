@@ -208,6 +208,18 @@ public sealed class AgentToolsetTests
     }
 
     [Fact]
+    public void BookmarkSitePipelineHint_IsAdvertised()
+    {
+        var hint = ChatClient.BuildToolHint(new AppSettings(), hasResources: true);
+        Assert.Contains("list_bookmark_sites", hint);
+        Assert.Contains("Bookmark-site pipeline", hint);
+        Assert.Contains("one candidate per site", hint);
+        Assert.Contains("Never substitute browser-history entries", hint);
+        Assert.Contains("stalled candidate", hint);
+        Assert.DoesNotContain("list_history", hint);
+    }
+
+    [Fact]
     public void CandidateTools_AdvertisedWithSchemas_AndInToolHint()
     {
         var json = ChatClient.ToolContractsJsonForTests();

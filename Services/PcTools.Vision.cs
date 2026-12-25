@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
@@ -31,6 +32,42 @@ public static partial class PcTools
     public const double DefaultBlockOverlapPercent = 8;
     private const long BlockJpegQuality = 65;
     private const int MinBlockLongestSide = 32;
+    internal const double MinMotionSeconds = 0.5;
+    internal const double MaxMotionSeconds = 5.0;
+
+    internal static double NormalizeMotionSeconds(double requested) =>
+        double.IsNaN(requested) || requested <= 0
+            ? 0
+            : Math.Round(Math.Clamp(requested, MinMotionSeconds, MaxMotionSeconds), 1);
+
+    internal static string FormatMotionVerdict(double changedFraction, double seconds)
+    {
+        var pct = (Math.Clamp(changedFraction, 0, 1) * 100).ToString("0.0", CultureInfo.InvariantCulture);
+        var sec = seconds.ToString("0.0#", CultureInfo.InvariantCulture);
+        if (changedFraction >= 0.02)
+        {
+            return $"Motion: {pct}% of pixels changed in {sec}s — content is visibly changing (video, animation or loading is active).";
+        }
+
+        if (changedFraction >= 0.002)
+        {
+            return $"Motion: {pct}% of pixels changed in {sec}s — slight visible change (the page may still be settling or animating).";
+        }
+
+        return $"Motion: {pct}% of pixels changed in {sec}s — the content looks static (paused, finished loading, or not started).";
+    }
+
+    internal static async Task<(double ChangedFraction, bool Measured)> MeasureRectMotionAsync(
+        Rectangle bounds, double seconds, CancellationToken cancellationToken)
+    {
+        if (bounds.Width <= 0 || bounds.Height <= 0) return (0, false);
+        var before = CaptureRectFingerprint(bounds);
+        if (before is null) return (0, false);
+        await Task.Delay(TimeSpan.FromSeconds(seconds), cancellationToken).ConfigureAwait(false);
+        var after = CaptureRectFingerprint(bounds);
+        if (after is null) return (0, false);
+        return (before.Value.ChangeFraction(after.Value), true);
+    }
 
     /// <summary>One planned tile before capture: grid position, monitor-relative normalized rect and screen pixels.</summary>
     internal readonly record struct BlockTile(
@@ -290,7 +327,79 @@ public static partial class PcTools
     /// <summary>Short human-readable block label (geometry only; no secrets).</summary>
     internal static string DescribeBlock(string blockId, int column, int row, Rectangle screenBounds, ScreenshotCrop normalized) =>
         $"block {blockId} (column {column + 1}, row {row + 1}): screen rect origin {screenBounds.X},{screenBounds.Y} " +
-        $"size {screenBounds.Width}x{screenBounds.Height}; monitor-normalized {DescribeCrop(normalized)}";
+        $"size {screenBounds.Width}x{screenBounds.Height}; monitor-normalized {DescribeCrop(normalized)}. " +
+        "The image carries a labelled 10x10 grid: lines mark normalized 100-900 (x labels along the top, y labels down the left)";
+
+    /// <summary>
+    /// Maps a screen pixel inside <paramref name="viewBounds"/> to the matching pixel
+    /// in a captured image of that view, or null when the geometry is degenerate or
+    /// the point is outside the view.
+    /// </summary>
+    internal static (int X, int Y)? MapScreenPointToImage(
+        Rectangle viewBounds, int imageWidth, int imageHeight, int screenX, int screenY)
+    {
+        if (imageWidth < 2 || imageHeight < 2 || viewBounds.Width < 2 || viewBounds.Height < 2) return null;
+        if (!viewBounds.Contains(screenX, screenY)) return null;
+        var x = (int)Math.Round((screenX - viewBounds.Left) * (double)(imageWidth - 1) / (viewBounds.Width - 1));
+        var y = (int)Math.Round((screenY - viewBounds.Top) * (double)(imageHeight - 1) / (viewBounds.Height - 1));
+        return (Math.Clamp(x, 0, imageWidth - 1), Math.Clamp(y, 0, imageHeight - 1));
+    }
+
+    /// <summary>Draws a hollow red/white target ring and crosshair centered at (x,y).</summary>
+    internal static void DrawPointerMarker(Bitmap bitmap, int x, int y)
+    {
+        if (bitmap.Width < 24 || bitmap.Height < 24) return;
+        using var g = Graphics.FromImage(bitmap);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using var clip = new Region(new Rectangle(0, 0, bitmap.Width, bitmap.Height));
+        g.SetClip(clip, CombineMode.Replace);
+        using var whitePen = new Pen(Color.White, 4f);
+        using var redPen = new Pen(Color.FromArgb(255, 230, 30, 30), 2f);
+        const int radius = 9;
+        var ringBox = new Rectangle(x - radius, y - radius, radius * 2, radius * 2);
+        g.DrawEllipse(whitePen, ringBox);
+        g.DrawEllipse(redPen, ringBox);
+        var directions = new[] { (1, 0), (-1, 0), (0, 1), (0, -1) };
+        foreach (var (dx, dy) in directions)
+            g.DrawLine(whitePen, x + dx * 12, y + dy * 12, x + dx * 20, y + dy * 20);
+        foreach (var (dx, dy) in directions)
+            g.DrawLine(redPen, x + dx * 12, y + dy * 12, x + dx * 20, y + dy * 20);
+    }
+
+    /// <summary>Draws a labelled 10x10 normalized grid in place on a screenshot (ASCII labels 100-900).</summary>
+    internal static void DrawNormalizedGrid(Bitmap bitmap)
+    {
+        if (bitmap.Width < 8 || bitmap.Height < 8) return;
+        using var g = Graphics.FromImage(bitmap);
+        g.SmoothingMode = SmoothingMode.None;
+        using var linePen = new Pen(Color.FromArgb(110, 0, 160, 255), 1f);
+        using var labelBack = new SolidBrush(Color.FromArgb(150, 0, 0, 0));
+        using var labelText = new SolidBrush(Color.White);
+        var fontSize = Math.Clamp(Math.Min(bitmap.Width, bitmap.Height) / 32f, 8f, 13f);
+        using var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+
+        void DrawLabel(string text, int left, int top)
+        {
+            var size = g.MeasureString(text, font);
+            var w = (int)Math.Ceiling(size.Width) + 1;
+            var h = (int)Math.Ceiling(size.Height) + 1;
+            var rx = Math.Clamp(left, 0, Math.Max(0, bitmap.Width - w));
+            var ry = Math.Clamp(top, 0, Math.Max(0, bitmap.Height - h));
+            g.FillRectangle(labelBack, rx, ry, w, h);
+            g.DrawString(text, font, labelText, rx, ry);
+        }
+
+        for (var i = 1; i <= 9; i++)
+        {
+            var x = (int)Math.Round(i * (bitmap.Width - 1) / 10.0);
+            var y = (int)Math.Round(i * (bitmap.Height - 1) / 10.0);
+            g.DrawLine(linePen, x, 0, x, bitmap.Height - 1);
+            g.DrawLine(linePen, 0, y, bitmap.Width - 1, y);
+            var label = (i * 100).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            DrawLabel(label, x + 2, 1);
+            DrawLabel(label, 1, y + 2);
+        }
+    }
 
     private static ScreenshotScan EmptyBlockScan(string region, Rectangle monitorBounds, string text) =>
         new(region, monitorBounds, text, Array.Empty<ScreenBlock>(), Array.Empty<BlockImage>(), 0, false, "");
@@ -428,6 +537,7 @@ public static partial class PcTools
                             source = cropped;
                         }
 
+                        DrawNormalizedGrid(source);
                         using var stream = new MemoryStream();
                         var watch = System.Diagnostics.Stopwatch.StartNew();
                         source.Save(stream, encoder, parameters);

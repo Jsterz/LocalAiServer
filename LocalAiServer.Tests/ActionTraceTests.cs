@@ -195,4 +195,62 @@ public sealed class ActionTraceTests
         Assert.Empty(store.ReadSkills());
         Assert.Contains(logs, l => l.Contains("[app] training: skipped non-reusable", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void LongTrace_KeepsCandidateResult_AndSkipsPlanAndObservationSteps()
+    {
+        var trace = new List<TrainingActionTraceStep>();
+        for (var i = 0; i < 25; i++)
+        {
+            TrainingIntegration.RecordActionTrace(
+                trace, "screenshot", "{\"window\":\"task\"}", new ToolResult("shot"));
+        }
+
+        TrainingIntegration.RecordActionTrace(
+            trace, "set_candidates", "{\"candidates\":[\"9anime\"]}", new ToolResult("Candidate set"));
+        TrainingIntegration.RecordActionTrace(
+            trace, "open_url", "{\"url\":\"https://9anime.mov/\"}",
+            new ToolResult("Opened", AddressClass: "Exact", AddressMatch: true));
+        TrainingIntegration.RecordActionTrace(
+            trace, "type_text", "{\"text\":\"mushoku\",\"target\":\"page_field\",\"submit\":true}",
+            new ToolResult("typed", InputApplied: true, SubmitAttempted: true, SubmitBlocked: false));
+        TrainingIntegration.RecordActionTrace(
+            trace, "click_at", "{\"x\":500,\"y\":400,\"view_id\":\"v1\"}",
+            new ToolResult("clicked", InputApplied: true, Dispatched: true, NavigationVerified: true));
+        TrainingIntegration.RecordActionTrace(
+            trace, "candidate_result", "{\"status\":\"success\",\"note\":\"playing\"}",
+            new ToolResult("Candidate #1/1 (9anime) succeeded"));
+        for (var i = 0; i < 20; i++)
+        {
+            TrainingIntegration.RecordActionTrace(
+                trace, "screenshot", "{\"window\":\"task\"}", new ToolResult("shot"));
+        }
+
+        Assert.Equal(48, trace.Count);
+        Assert.Contains(trace, s => s.Tool.Equals("candidate_result", StringComparison.OrdinalIgnoreCase));
+
+        var evidence = new TrainingTaskEvidence
+        {
+            UserText = "play my anime playlist",
+            Goal = "play my anime playlist",
+            Host = "www.youtube.com",
+            UsedTools = true,
+            VerifiedActionCount = 1,
+            FinalVerificationPassed = true,
+            VerificationSignals = new List<string> { "candidate_result: success" },
+            ActionTrace = trace
+        };
+        var outcome = TrainingIntegration.BuildOutcome(evidence);
+        Assert.NotNull(outcome);
+        Assert.Equal(OutcomeKind.VerifiedSuccess, outcome!.Kind);
+        var tools = outcome.ActionSteps.Select(s => s.Tool).ToList();
+        Assert.Contains("candidate_result", tools);
+        Assert.Contains("set_candidates", tools);
+        Assert.Contains("open_url", tools);
+        Assert.DoesNotContain("screenshot", tools);
+        Assert.DoesNotContain("update_plan", tools);
+        Assert.DoesNotContain("set_plan", tools);
+        Assert.DoesNotContain("wait", tools);
+        Assert.DoesNotContain("mouse_move", tools);
+    }
 }

@@ -58,7 +58,7 @@ Clipboard contents are never logged (only length/empty status).
   `ChatClient.BrowserReadToolNames`: `system_info`, `list_directory`,
   `find_files`, `read_text_file`, `get_file_info`, `search_text_files`,
   `list_processes`, `list_bookmarks`, `list_history`, `display_info`,
-  `list_windows`, `get_volume`, `screenshot`, `screenshot_blocks`), plus Web
+  `list_windows`, `app_monitor`, `get_volume`, `screenshot`, `screenshot_blocks`), plus Web
   tools and Resources tools when documents are loaded.
 - Mutating tools (`write_text_file`, `edit_text_file`, `append_text_file`,
   `create_directory`, `copy_file`, `move_file`, `delete_file`, `download_file`,
@@ -126,7 +126,7 @@ change only task-plan state. Policy values: `none`, `first-action`, `always`.
 | --- | --- | --- | --- | --- |
 | `set_plan` | none | mutating (plan state) | `steps` (array; `goal` optional) | Empty/invalid steps rejected; asks nothing. |
 | `update_plan` | none | mutating (plan state) | `step` (1-based), `status` (`in_progress`/`done`/`failed`/`blocked`), `note` | Invalid step/status rejected; status equal to the last reported status for a step is a duplicate plan status and does not count as progress; `done` is refused while the previous navigation action is unverified. |
-| `set_candidates` | none | mutating (plan state) | `goal` (optional), `candidates` (array of candidate labels/sites/URLs) | Empty list or no non-empty candidate label rejected; blanks/duplicate labels skipped; first candidate becomes active; asks nothing and needs no confirmation; always advertised and free like `set_plan`/`update_plan`. |
+| `set_candidates` | none | mutating (plan state) | `goal` (optional), `candidates` (array of candidate labels/sites/URLs), `scope` (optional; default replaces the list, `push` tries a shorter sub-list such as one site's search results/options while keeping the current list as a parent, and an exhausted sub-list returns to the parent automatically) | Empty list or no non-empty candidate label rejected; blanks/duplicate labels skipped; first candidate becomes active; asks nothing and needs no confirmation; always advertised and free like `set_plan`/`update_plan`. |
 | `candidate_result` | none | mutating (plan state) | `status` (`success`/`failed`/`blocked`/`skipped`), `note` (optional) | No candidate list or unknown status rejected; `failed`/`blocked`/`skipped` marks the active candidate finished and automatically returns the next pending candidate (or an explicit exhausted message when none remain); `success` marks the candidate loop complete; candidate states are pending/active/succeeded/failed/blocked/skipped; always advertised and free like `set_plan`/`update_plan`. |
 
 ### 2.2 Files and folders
@@ -156,16 +156,17 @@ change only task-plan state. Policy values: `none`, `first-action`, `always`.
 | `list_processes` | none | read-only | `name`, `limit` | Optional filter; bounded list. |
 | `display_info` | none | read-only | none | Monitors, default audio, default browser. |
 | `list_windows` | none | read-only | none | Visible top-level windows and monitors; safe in network chat. |
+| `app_monitor` | none | read-only | `filter`, `limit` | Task-manager view of open app windows: state, monitor, exact rect, memory; optional filter; optional [task] marker. |
 | `activate_window` | first-action | mutating | `window` | Confirmation denied; window not found or not revalidated after prompt. |
 | `move_window` | always | mutating | `window`, `monitor` | Always confirms; window/monitor not found; never network chat. |
 | `set_window_state` | always | mutating | `window`, `state` (`maximize`/`restore`/`minimize`/`fullscreen` etc.) | Always confirms; window not found; invalid state. |
-| `screenshot` | none | read-only | `monitor`/`region`, optional `view_id` + `crop_x`/`crop_y`/`crop_width`/`crop_height` | Stale/unknown parent `view_id` or conflicting crop values refused; capture error; previous views become stale. |
+| `screenshot` | none | read-only | `window` (`task`/`active`/title/substring/number), `monitor`/`region`, optional `view_id` + `crop_x`/`crop_y`/`crop_width`/`crop_height`, optional `motion_seconds` (0.5-5; 0/omitted = off) | `window` scans that window's on-screen rectangle (defaults to `task` during a task when no monitor/region/crop/view_id is given); minimized windows return text telling where they restore; window-scoped views follow their window when moved, resized, maximized or moved to another monitor (coordinates are re-mapped onto the window's current screen rect, so the same relative spot is still hit and the result names the current monitor), refused only when the window is minimized, closed or off-screen (the message says where it restores); zoom parents (`screenshot` with `view_id` + crop) still refuse changed geometry as stale; stale/unknown parent `view_id` or conflicting crop values refused; `motion_seconds` invalid (non-number/NaN/Infinity) returns an error; valid 0.5-5 measures the same view after that delay and prefixes `Motion: X% of pixels changed in Ns — ...`; capture error; previous views become stale. |
 | `screenshot_blocks` | none | read-only | `monitor`/`region`, `focus_x`/`focus_y`/`focus_width`/`focus_height`, `cols`, `rows`, `overlap`, `detail_max_side`, `max_total_image_tokens` | Invalid grid/budget clamped; tight context returns manifest-only with budget error; token cap never exceeded. |
 | `mouse_move` | first-action | mutating | `x`, `y`, `view_id`, optional `region`/legacy `crop_*` | Missing/stale `view_id`, conflicting crop/region, browser chrome, not task tab, own window, loading gate, target not revalidated; placement/readback failure sends no input. |
-| `click_at` | first-action | mutating | `x`, `y`, `view_id`, `button`, `double_click`, optional `region`/legacy `crop_*` | Same view/chrome/task-tab/own-window/loading refusals; near-duplicate guard; target not revalidated after confirmation; placement failure = not dispatched. |
+| `click_at` | first-action | mutating | `x`, `y`, `view_id`, `button`, `double_click`, optional `region`/legacy `crop_*` | Same view/chrome/task-tab/own-window/loading refusals; near-duplicate guard; target not revalidated after confirmation; placement failure = not dispatched. The result attaches a fresh window screenshot with a new `view_id` and reports the changed percent of the window's pixels; if the window did not visibly change, zoom in with that `view_id` + `crop_*` and re-aim instead of repeating the click. Every screenshot image carries a labelled `10x10 normalized grid` (lines mark normalized 100-900); post-action screenshots from `click_at`/`mouse_move`/`scroll_at` show a red target ring where the pointer was placed; cursor placement read-back is retried up to 3 times before a click is refused. |
 | `scroll_at` | first-action | mutating | `x`, `y`, `delta_y`, `view_id`, optional `region`/legacy `crop_*` | Missing/stale `view_id`, conflicting crop, chrome/task-tab/loading refusals; placement failure sends nothing. |
 | `type_text` | first-action | mutating | `text`, `submit`, `target` (`page_field`/`address_bar`/`any`), `region` | `page_field` needs readable focused page field before typing and before Enter; `address_bar` refused with task tab; repeat site search refused; loading gate; exact readback mismatch after one correction; partial SendInput reported; shortcut notation sent as key press. |
-| `key_press` | first-action | mutating | `keys`, `region` | `ctrl+l` refused for search with task tab; bookmark/address-bar shortcuts refused; `ctrl+w` closes only the task tab (confirms close); loading gate blocks Enter/F5/back/forward; invalid key. |
+| `key_press` | first-action | mutating | `keys`, `region` | `ctrl+t` refused when a task tab already exists — reuse the task tab or close it first with `ctrl+w`; `ctrl+l` refused for search with task tab; bookmark/address-bar shortcuts refused; `ctrl+w` closes only the task tab (confirms close); loading gate blocks Enter/F5/back/forward; invalid key. |
 | `open_application` | first-action | mutating | `name`, `arguments` | Confirmation denied; application not found. |
 | `open_url` | first-action | mutating | `url`, `new_window`, `browser` | Confirmation denied; non-HTTP(S) or guessed search/filter URL refused (`GuessedSearchUrlConflict`); tab identity mismatch; exhausted candidate loop blocks navigation; never network chat. |
 | `browser_back` | first-action | mutating | `region` | No task tab or selected tab changed refused; loading gate; confirmation denied. |
@@ -225,6 +226,7 @@ read-only macros do not ask.
 | --- | --- | --- | --- | --- |
 | `open_bookmark` | mutating | first-action | `{query, open?=true}` | Rank bookmarks by exact/title/token match; open the single unambiguous best match in the task browser; if ambiguous return ranked candidates and do not open. Example: `run_macro open_bookmark {"query":"anime"}`. |
 | `open_history` | mutating | first-action | `{query, media_only?=false, open?=true}` | Ranked history lookup with the same unambiguous-open rule. Example: `{"query":"anime playlist","media_only":true}`. |
+| `list_bookmark_sites` | read-only | none | `{folder?, query?, limit?=20}` | Groups http/https bookmarks one per host (optionally filtered by bookmark `folder`/title/`query`) into candidate-ready site lines with folder and URL plus the next-step hint; nothing is opened; no match returns a hint. Example: `run_macro list_bookmark_sites {"folder":"anime"}`. |
 | `play_playlist` (alias `play_youtube_playlist`) | mutating | first-action | `{name, site?="youtube", url?}` | Resolve a playlist URL from explicit URL, bookmark, or history (`playlist?list=...` / YouTube playlist paths); generic words ("play", "my", "playlist", site name) are ignored when matching titles (e.g. "anime playlist" -> `Anime - YouTube`); a site-wide request with no distinctive word opens the most recently visited playlist when clear. Opens the playlist page in the task browser and verifies the URL; rejects non-http(s). The result tells the model playback has not started yet: for "play" requests it must click the first video/Play control, wait and verify playback before saying it is playing. Example: `{"name":"anime playlist"}`. |
 | `search_and_open` | mutating | first-action | `{query, site?}` | Run `WebTools.SearchAsync`, pick the top logical result (optionally filtered to site/host), open in task browser; returns chosen URL + up to 5 candidates; rejects non-http(s). Example: `{"query":"latest .NET release","site":"microsoft.com"}`. |
 | `news_brief` | read-only | none | `{topic, count?=3}` | `WebTools.SearchAsync` + `WebTools.FetchAsync` top results; compact excerpts with source URLs, no browser; model summarizes. Example: `{"topic":"AI chips","count":3}`. |
@@ -254,6 +256,19 @@ older views stale.
 1. **Tier 1 — overview**: `screenshot` captures the primary monitor (or
    `monitor`/`region`) downscaled to `VisionOverviewMaxSide` (default 1280) and
    returns a `view_id`. Start here to see layout and state.
+   - **Window scan**: `screenshot` accepts `window` (`'task'`, `'active'`, or a
+     title/substring/number); during a task, `screenshot` with no
+     monitor/region/crop/view_id/window defaults to the task window;
+     `open_url`/`open_application`/`activate_window` results already include a
+     window screenshot; minimized windows are reported with the monitor and
+     rectangle they restore on; window views carry the window's screen
+     rectangle and follow their window when moved, resized, maximized or moved
+     to another monitor (coordinates are re-mapped onto the window's current
+     screen rect, so the same relative spot is still hit and the result names
+     the current monitor); they are refused only when the window is minimized,
+     closed or off-screen (the message says where it restores), and zoom parents
+     (`screenshot` with `view_id` + crop) still refuse changed geometry as stale;
+     clicks/typing from a window view map 0-1000 across the window.
 2. **Tier 2 — crop/zoom**: `screenshot` with `crop_x`/`crop_y`/`crop_width`/
    `crop_height` normalized 0-1000 over the chosen monitor (or chained via
    `view_id` + `crop_*` over that parent view) for one small control/label.
@@ -272,6 +287,22 @@ older views stale.
    are normalized 0-1000 across that block. Never request more blocks than
    needed; blocks are slower but more accurate.
 
+**Motion check**: pass `motion_seconds` (0.5-5; 0 or omitted is off) to
+`screenshot` to measure the same view again after that delay. The result is
+prefixed `Motion: X% of pixels changed in Ns — ...`: 2% or more of pixels
+changed means the content is visibly changing (video, animation or loading is
+active), 0.2% or more is a slight visible change (the page may still be
+settling or animating), and below that the content looks static (paused,
+finished loading or not started). Use it to verify video playback or that a
+page has settled.
+
+**App monitor**: the PC environment lists open app windows with their state (normal/minimized/maximized/fullscreen), monitor, exact rect and memory. Use `app_monitor` to refresh that live task-manager view (optional `filter` and `limit`); `list_windows` marks the task window `[task]`. Every tool result ends with "App monitor changes since your last step" when a window moved, resized, minimized, maximized or closed, or the active window changed.
+
+Every screenshot image (overview, crop, window, blocks) carries a labelled
+`10x10 normalized grid` (lines mark normalized 100-900). Post-action
+screenshots from `click_at`/`mouse_move`/`scroll_at` show a red target ring
+where the pointer was placed.
+
 View rules:
 
 - `mouse_move`, `click_at`, `scroll_at` REQUIRE the `view_id` of the image you
@@ -286,8 +317,13 @@ View rules:
   (and a screenshot after settle). Only the latest screenshot/scan message stays
   in the model conversation, images are registered in `ImageCostRegistry`, and
   repeated scans do not accumulate history.
+- A window view is anchored to the window rectangle (`WindowAnchorBounds`),
+  and cropped window views share that same anchor; the task-window default
+  only applies when no monitor/region/crop/view_id is given.
 - Monitor layout: read `display_info` (and the PC environment) instead of
   assuming monitor count/arrangement; default is primary monitor only.
+- Cursor placement read-back is retried up to 3 times before a click is
+  refused.
 
 ---
 
@@ -307,24 +343,34 @@ Every loop/verification guard in `StreamRoundsAsync`, `ChatController` and
 | Repeated site search | Submitting the same query again or excessive site searches on one host (`MaxTaskSearchesPerSite = 2`) | Refused with improved site-search refusal text | Use the existing results/visible page or a different approach |
 | Guessed search URL | `open_url` or `web_fetch` to invented search/filter URLs such as `/search?keyword=...`, `/filter?keyword=...`, `/results`, `?s=...` or `?q=...` (`GuessedSearchUrlConflict`) | Refused before opening/fetching | Use the site's visible search box with `type_text target="page_field"` or a known/observed URL |
 | Observed URL provenance | `web_fetch` URL on a host this task already visited that was not observed in this task (user text, bookmarks/history, `web_search`, or real page attempts) | Refused (`ObservedTaskUrlConflict`); unvisited hosts and network chat are unaffected | Use a visible result link, the site's search box, or a URL supplied by the user or returned by `web_search`/bookmark/history tools |
+| Candidate stall | A candidate from `set_candidates` is active and 4+ consecutive tool calls since the last verified progress/plan/candidate change made no progress | At 4-5 idle steps the result gets a `[app] CANDIDATE STALL` note; at 6 idle steps browser actions and `web_fetch` (`open_url`, `click_at`, `type_text`, `key_press`, `scroll_at`, `mouse_move`, `browser_back`, `browser_forward`, `web_fetch`) are refused until `candidate_result` advances/marks success | Verify from the latest screenshot/result, then call `candidate_result(status='success')` or `candidate_result(status='failed'|'blocked')` to advance; observations and `wait`/plan updates stay allowed |
 | Candidate same-host attempt budget | Active candidate from `set_candidates` already made `MaxCandidateHostAttempts = 3` web/site retrieval or same-host navigation attempts on one host since the active candidate changed | Refused with recovery message saying how many web/site attempts were made on that host for the current candidate: verify whether it succeeded, then call `candidate_result(status='success', note=...)` if it worked or `candidate_result(status='failed', note=...)` to advance | Verify from the result/screenshot/wait, then mark success or advance with `candidate_result`; do not keep retrying the host |
-| Exhausted candidate loop | Every candidate is failed/blocked/skipped (`IsTaskCandidateLoopExhausted`) | Further navigation-capable calls and `web_fetch` refused ("all candidates exhausted — do not retry, report what was tried") until `set_candidates` starts a new list | Report what was tried; call `set_candidates` only if the user asks to try a new list |
+| Exhausted candidate loop | Every candidate in the root list is failed/blocked/skipped (`IsTaskCandidateLoopExhausted`); a nested `scope='push'` sub-list keeps the parent list and its parent is restored automatically on exhaustion instead of blocking | Further navigation-capable calls and `web_fetch` refused ("all candidates exhausted — do not retry, report what was tried") until `set_candidates` starts a new list; an exhausted sub-list returns to the parent | Report what was tried; call `set_candidates` only if the user asks to try a new list |
 | Address bar | `key_press ctrl+l` during a browser task for search; `type_text target="address_bar"` while a task tab exists; bookmark/sidebar shortcuts | Refused | Use visible site search (`page_field`) and `open_url` for known URLs |
 | Browser chrome | UIA point/ancestor classification says the click/move point is the tab strip, bookmarks bar, address bar or unknown top chrome | Refused (conservative on unknown top-chrome targets) | Interact with page content only; use `open_url`/`key_press` for browser UI |
-| Task tab | Foreground/target browser is not the task's tab, or selected tab/window changed | Refused with recovery text; tab identity revalidated before dispatch | `activate_window` the task window, fresh screenshot, re-aim |
+| Task tab | Input identity is the task window handle + selected-tab UIA runtime id; a different tab or browser window, or a selected-tab mismatch, is refused | In-tab navigation (search results, links, redirects) is allowed while the selected tab is verified; the URL/address rule applies only when no runtime id was captured; identity revalidated before dispatch | `activate_window` the task window, fresh screenshot, re-aim |
 | Own window | Click/move lands on this Local AI Server app's own window during a browser task | Refused | Activate the browser task window, re-observe |
 | Loading gate | Task tab still reports loading before click/key/submit/scroll/mouse actions (`BrowserLoadingGateAsync`) | Action not sent; fresh screenshot returned; `wait` extends while loading (bounded) and settles early | Call `wait` (1-2s checks), confirm loading finished, re-aim from the new `view_id` |
 | Stale view / crop conflict | Missing/stale/unknown `view_id`, view epoch/window/tab mismatch, or `crop_*`/`region` conflicting with the view | Refused; older views are never silently reused | Take a fresh screenshot/crop; pass the new `view_id` only |
-| Confirmation revalidation | After Allow/Deny dialog, the target window/tab may have changed | `RestoreAndRevalidateInputTargetAsync` restores/revalidates before sending; late chrome and view checks re-run; failure = not sent | Re-activate the target and retry with a fresh view |
-| Inactivity deadline | No progress (`AgentDeadlineTracker`, configurable in Settings; 0 = no limit) | Task times out and stops with explanation; completing a plan step or verified action resets the timer; observations/`wait` do not reset it | Continue/resume with a different approach or raise the setting |
+| Window view geometry | A window-scoped view's window moved, resized, maximized or moved to another monitor since the view was captured (`WindowAnchorBounds` changed; cropped window views share the anchor) | The view follows its window: coordinates are re-mapped onto the window's current screen rect, so the same relative spot is still hit and the result names the current monitor; refused only when the window is minimized, closed or off-screen (the message says where it restores). Zoom parents (`screenshot` with `view_id` + crop) still refuse changed geometry as stale | For a minimized/closed/off-screen window, restore/activate it and take a fresh window screenshot (`screenshot window="task"`); for a zoom parent, take a fresh crop from a new `view_id` |
+| Confirmation revalidation | After Allow/Deny dialog, the target window/tab may have changed | `RestoreAndRevalidateInputTargetAsync` restores and revalidates the view-aware intended window (the clicked view's window, else the task/target window) before sending; up to two activation attempts plus a foreground check, and a detailed titled refusal naming the intended and actual foreground windows when it cannot be restored; late chrome and view checks re-run; failure = not sent | Re-activate the target window and retry with a fresh view |
+| Inactivity deadline | No progress (`AgentDeadlineTracker`, configurable in Settings; 0 = no limit) | Task times out and stops with explanation; completing a plan step or verified action resets the timer; a `click_at` with a verified visible window change counts as progress; the countdown also resets on the first successful read/search of a new target in a reply (`read_resource` per path+offset so each new chunk counts, `read_text_file`, `search_resources` new query, `search_text_files`, `find_files`, `list_directory`, `get_file_info`, `web_fetch`), repeating the same target or query does not reset it; `wait`/screenshots/other observations still do not reset it; the countdown is paused while the confirmation dialog is open; the tracker keeps `AgentDeadlineTracker.LastProgressReason` (from `DescribeProgressReason`: `update_plan step N -> status`, `candidate_result status`, `run_macro name`, or the tool name), at expiry logs `[app] deadline: Ns without progress (limit reached) — last progress: <reason>`, and the timeout message names the last progress; each tool task logs `[app] task outcome: <outcome>; verified actions=N; final verification=passed\|not passed; plan=done/total; candidates=completed/total; candidate attempts=N`. | Continue/resume with a different approach or raise the setting |
+| Confirmation dialog pause | Allow/Deny confirmation dialog open around `ConfirmToolAsync` | `AgentDeadlineTracker.Pause`/`Resume` pauses the countdown while the confirmation dialog is open; the chat shows "Timeout paused while waiting for your confirmation" | Answer the Allow/Deny prompt so the countdown resumes |
 | Stall warning / stall stop | Consecutive failed or refused/no-progress tool calls (`StallWarningThreshold = 3`, `StallStopThreshold = 5`) | Warning appended at 3; task stops at 5 (`LastReplyStalled`, classified failed, compact continuation summary kept) instead of burning the inactivity timeout | Read the refusal, try a different approach, or type "continue" to resume from the kept summary |
 | Plan nudge | Text-only stop while the plan still has incomplete steps, bounded to `MaxPlanNudges = 3` consecutive times | Nudges the model to continue/update_plan instead of silently ending | Model executes next step or marks failed/blocked |
 | Cutoff continuation | Reply hits the completion/token cutoff, up to `MaxCutoffContinuations = 3` | Automatically continues the reply | — |
-| Context compaction | Prompt approaches the context window (`CompactionThreshold = 0.65`) or engine context errors | Older tool results compacted (`CompactedToolResultChars = 300`, keeps recent), tool schemas shortened/fitted (`FitToolsToContext`, `ToolSchemaBudgetFraction = 0.35`), compact-prompt fallback used once; images/scan messages replaced by the latest only | Keep results concise; use scan manifest budget |
+| Context compaction | Prompt approaches the context window (`CompactionThreshold = 0.65`) or engine context errors | Older tool results compacted (`CompactedToolResultChars = 300`, keeps recent), tool schemas shortened/fitted (`FitToolsToContext`, `ToolSchemaBudgetFraction = 0.35`), compact-prompt fallback used once; images/scan messages replaced by the latest only; task memory (candidate ledger + task page history) is prepended idempotently to every successful tool result before truncation so it survives compaction | Keep results concise; use scan manifest budget |
 | Duplicate plan status | `update_plan` sets a status equal to the last reported status for that step | Not counted as progress (so it cannot reset the deadline) | Advance the step status truthfully |
 
 Other safety guards are covered in Section 1 (network read-only, path limits,
 task-tab/chrome/own-window, address bar, secret redaction).
+
+Task memory (the candidate ledger and task page history) is a prefix computed
+once and prepended idempotently to every successful tool result (never doubled
+when the browser path already added it) so it survives result truncation and
+context compaction. Candidate scope is nested: a `push` sub-list keeps the
+parent list as its parent, and the parent restored on exhaustion; only an
+exhausted root list blocks further navigation and `web_fetch`.
 
 ---
 
@@ -365,7 +411,11 @@ migrated; malformed files skipped). Skills use a **generic template** model:
   playbook (call `set_candidates` before trying items from a list; work only on
   the active candidate; verify each attempt then call `candidate_result`; move
   to the returned next candidate on failed/blocked/skipped; never retry a failed
-  candidate; stop on success or exhaustion). The site-agnostic
+  candidate; stop on success or exhaustion; when trying one site's search
+  results/options, call `set_candidates` with `scope='push'` for a nested `push`
+  sub-list — the current list stays the parent, and the parent restored on
+  exhaustion means an exhausted sub-list returns to the parent list
+  automatically). The site-agnostic
   `generic.candidate_backtrack` record (canonical `set_candidates`/active
   attempt/`candidate_result` steps, no site/anime/bookmark entities) is promoted
   only on a verified success whose action trace has `set_candidates`, at least
@@ -373,9 +423,14 @@ migrated; malformed files skipped). Skills use a **generic template** model:
   `candidate_result` success; failures/timeouts never promote it, and repeats
   merge under the same template key. Retrieval injects it when
   `HasCandidateLoopCues` matches list/fallback cues (for example "from my
-  list"/"from my bookmarks", "options", "alternative", "try each", "one by
-  one", "if not", "candidates", "fallback") alongside at most one
-  site-specific skill.
+  list"/"from my bookmarks"/"from my bookmark list", "options", "alternative",
+  "try each", "one by one", "if not", "candidates", "fallback") alongside at
+  most one site-specific skill.
+- Task memory: the task's candidate ledger and page history are prepended
+  idempotently to every successful tool result (the `PrependTaskPageHistory`
+  prefix; a result already carrying it is left unchanged) so the bounded task
+  memory survives result truncation and context compaction even when no
+  reusable skill is promoted.
 - Retrieval/injection: template-aware matching (verb + object class + optional
   site/context) with slot extraction from the current request; generic request
   words that are part of a template (`play`, `playlist`) may match a template,
@@ -394,6 +449,42 @@ migrated; malformed files skipped). Skills use a **generic template** model:
   macro ran successfully in a task, it is the preferred ActionStep recorded in
   generic skills (e.g. `open_bookmark`/`play_playlist`), and skill hints never
   override macros' confirmation or safety guards.
+- Bookmark-site skills: bookmark-site tasks (e.g. "from my list of bookmark
+  sites, search and play ...") derive the generic template
+  `bookmark_sites.<verb>_<object>` (for example
+  `bookmark_sites.play_episode`): `HasBookmarkSiteCues` overrides the
+  host-derived site token, prefers a `play`/`watch` verb, drops
+  bookmark/site/play noise from slot examples (`episode_name` example = the
+  title, e.g. `mushoku tensei`), merges repeated successes, and retrieval
+  matches later requests like `search and play <title> episode 1` without
+  bookmark words.
+- Final verification evidence: `candidate_result(status='success')` counts as
+  verified final evidence; passive observations (`wait`, `screenshot`,
+  `screenshot_blocks`, `mouse_move`) never clear a passed final verification
+  (errors still do); dropped outcomes log
+  `[app] training: dropped noisy failure (<reason>)` with reason
+  `stopped`/`timeout`/`engine-error`/`failed-step`/`paused`/`hard-failed`/`unverified`.
+- Action trace and skill steps: the action trace keeps up to 48 steps and skill
+  `ActionSteps` skip `set_plan`, `update_plan`, `screenshot`, `screenshot_blocks`,
+  `wait`, `mouse_move` so the final `candidate_result` survives.
+- Retrieval logging: retrieval logs
+  `[app] training: no skill matched for request` when nothing matched.
+- Skill self-improvement: `ExecutionSteps` = recorded trace length;
+  `BestExecutionSteps` is the lowest verified step count seen; a verified
+  success with fewer steps replaces `ActionSteps`/`Steps`/`Verifier` (not a
+  union), increments `ImprovementCount`, updates `LastImprovedUtc`, and logs
+  `[app] training: improved skill <key> (steps <old> -> <new>)`; equal/longer
+  runs never replace or merge into the best routine (they only fill it when
+  empty); legacy outcomes with `ExecutionSteps = 0` keep the additive merge.
+- One-shot readiness: `BestStreak` increments on verified successes matching
+  the best step count (an improved run resets it to 1, a longer run resets it
+  to 0, and a matching failure resets `BestStreak` and `OneShotReady` while
+  keeping the best routine); reaching `OneShotStreak = 2` sets `OneShotReady`
+  and logs `[app] training: one-shot ready <key> (best N step(s), streak N)`;
+  injection leads with `One-shot routine (verified xN, best N step(s), streak N): execute these steps directly in order without re-planning or exploring; verify each step and finish.`
+  (otherwise `Best verified routine: N step(s), improved M time(s).`).
+- Macro evidence: successful `run_macro` runs count as verified training
+  evidence; failed or unknown macros do not.
 
 ---
 
@@ -406,6 +497,7 @@ Statuses: `covered` (direct tools), `macro-covered` (deterministic macro),
 | --- | --- | --- |
 | Web search / news / current info | `web_search`, `web_fetch`, `news_brief` | covered / macro-covered |
 | Bookmarks / history lookup and open | `list_bookmarks`, `list_history`, `open_bookmark`, `open_history` | macro-covered |
+| Bookmark site discovery / search candidates | `list_bookmark_sites`, `list_bookmarks`, `set_candidates` | macro-covered |
 | Playlists and media playback | `play_playlist` (`play_youtube_playlist`), `open_url`, `click_at`, `media_control`, `video_fullscreen`, `screenshot` | macro-covered |
 | General web navigation | `open_url`, `click_at`, `type_text`, `key_press`, `scroll_at`, `browser_back`, `browser_forward`, `wait` | covered |
 | Files: list/find/search/read/info | `list_directory`, `find_files`, `search_text_files`, `read_text_file`, `get_file_info` | covered |
@@ -413,7 +505,7 @@ Statuses: `covered` (direct tools), `macro-covered` (deterministic macro),
 | File download / open with default app | `download_file`, `open_file` | covered |
 | Common folders (Recycle Bin/Downloads/profile) | `open_recycle_bin`, `open_downloads_folder`, `open_user_folder` (plus `open_file` on a path) | macro-covered |
 | Apps, processes, commands | `open_application`, `list_processes`, `run_command`, `system_info` | covered |
-| Windows / monitors / fullscreen | `list_windows`, `activate_window`, `move_window`, `set_window_state`, `display_info`, `video_fullscreen` | covered |
+| Windows / monitors / fullscreen | `list_windows`, `app_monitor`, `activate_window`, `move_window`, `set_window_state`, `display_info`, `video_fullscreen` | covered |
 | Vision / mouse / keyboard / clipboard / notifications | `screenshot`, `screenshot_blocks`, `mouse_move`, `click_at`, `scroll_at`, `type_text`, `key_press`, `wait`, `clipboard_copy`, `clipboard_read`, `notification_show` | covered / macro-covered |
 | Image generation (provider-agnostic: ComfyUI / OpenAI-compatible / Gemini) | `generate_image` | covered |
 | Audio and media controls | `get_volume`, `set_volume`, `set_mute`, `media_control` | covered |

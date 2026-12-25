@@ -81,6 +81,40 @@ public sealed class BrowserUrlOutcomeTests
     }
 
     [Fact]
+    public void TrustedSelectedTab_AcceptsCrossHostObservedUri_ButBlockedOrUnreadableDoesNotMutate()
+    {
+        var current = new Uri("https://9anime.mov/");
+        const string observed = "https://other-host.test/results?q=x";
+
+        var trusted = BrowserTaskAddressPolicy.Apply(
+            current, observed, "Search", (_, _) => false, _ => false, trustSelectedTab: true);
+        Assert.True(trusted.AcceptedAsTaskPage);
+        Assert.True(trusted.UriChanged);
+        Assert.Equal(observed, trusted.UpdatedUri!.AbsoluteUri);
+
+        var untrusted = BrowserTaskAddressPolicy.Apply(
+            current, observed, "Search", (_, _) => false, _ => false, trustSelectedTab: false);
+        Assert.False(untrusted.AcceptedAsTaskPage);
+        Assert.Same(current, untrusted.UpdatedUri);
+
+        var blocked = BrowserTaskAddressPolicy.Apply(
+            current, observed, "Search", (_, _) => true, _ => false, trustSelectedTab: true);
+        Assert.False(blocked.AcceptedAsTaskPage);
+        Assert.Same(current, blocked.UpdatedUri);
+
+        var unreadable = BrowserTaskAddressPolicy.Apply(
+            current, "", "Search", (_, _) => false, _ => false, trustSelectedTab: true);
+        Assert.False(unreadable.AcceptedAsTaskPage);
+        Assert.False(unreadable.UriChanged);
+        Assert.Same(current, unreadable.UpdatedUri);
+
+        var same = BrowserTaskAddressPolicy.Apply(
+            current, current.AbsoluteUri, "Search", (_, _) => false, _ => false, trustSelectedTab: true);
+        Assert.True(same.AcceptedAsTaskPage);
+        Assert.False(same.UriChanged);
+    }
+
+    [Fact]
     public void SameTitleSameHostPathNavigation_IsVerifiedFromFullUris_NotTitle()
     {
         var before = "https://example.test/search?q=konosuba";

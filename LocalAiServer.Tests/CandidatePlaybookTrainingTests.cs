@@ -101,6 +101,46 @@ public sealed class CandidatePlaybookTrainingTests
     }
 
     [Fact]
+    public void HasCandidateLoopCues_MatchesBookmarkListAndOneAtATimePhrasing()
+    {
+        Assert.True(TrainingStore.HasCandidateLoopCues("from my bookmark list, search and play one piece episode 1"));
+        Assert.True(TrainingStore.HasCandidateLoopCues("From  MY-BOOKMARK_LIST, search-and-play one piece episode 1"));
+        Assert.True(TrainingStore.HasCandidateLoopCues("open saved_sites one  at   a time"));
+        Assert.True(TrainingStore.HasCandidateLoopCues("try  next-site in the bookmarks list"));
+        Assert.True(TrainingStore.HasCandidateLoopCues("from bookmarks each site next sites try next"));
+        Assert.False(TrainingStore.HasCandidateLoopCues("what is the weather tomorrow"));
+    }
+
+    [Fact]
+    public void BookmarkListPhrase_RetrievesGenericPlaybook_WithNestedSubListGuidance()
+    {
+        using var dir = new TestDirectory();
+        var store = new TrainingStore(dir.Path, () => T0);
+        TrainingIntegration.RecordTaskOutcome(store, CandidateEvidence("failed", "success"), _ => { });
+
+        var phrase = "from my bookmark list, search and play one piece episode 1";
+        var injection = store.Retrieve(phrase);
+        Assert.True(injection.HasInjection);
+        Assert.NotNull(injection.PlaybookSkill);
+        Assert.Equal(TrainingStore.GenericCandidatePlaybookKey, injection.PlaybookSkill!.TemplateKey);
+        Assert.Contains("scope", injection.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("sub-list", injection.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("parent", injection.Text, StringComparison.OrdinalIgnoreCase);
+
+        var outcome = TrainingIntegration.BuildCandidatePlaybookOutcome();
+        var outcomeText = string.Join("\n",
+            outcome.Preconditions.Concat(outcome.ActionSteps.Select(s => s.Tool + " " + s.ArgumentsTemplate + " " + s.Verify))
+                .Concat(outcome.Gotchas));
+        Assert.Contains("scope=replace|push", outcomeText);
+        Assert.Contains("per-site", outcomeText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("sub-list", outcomeText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("exhausted sub-list returns to the parent", outcomeText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("never retry a failed, blocked, or skipped candidate", outcomeText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("siteA", outcomeText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("bookmark", outcomeText.Replace("bookmarks,", ""), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void VerifiedSuccessWithoutFailureTransition_DoesNotPromotePlaybook()
     {
         using var dir = new TestDirectory();

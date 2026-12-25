@@ -146,6 +146,210 @@ public sealed class TaskCandidateLoopTests : IDisposable
     }
 
     [Fact]
+    public void PushTaskCandidates_StacksParent_AndReplaceResetClearIt()
+    {
+        // No active parent yet: push is refused without mutating state.
+        Assert.False(PcTools.PushTaskCandidates(new[] { "orphan" }));
+        Assert.Equal(0, PcTools.TaskCandidateDepth);
+        Assert.False(PcTools.HasTaskCandidates);
+
+        PcTools.SetTaskCandidates(new[] { "parentA", "parentB" });
+        Assert.True(PcTools.MarkActiveTaskCandidateSucceeded("done"));
+        Assert.Equal(-1, PcTools.ActiveTaskCandidateIndex);
+        Assert.False(PcTools.PushTaskCandidates(new[] { "orphan" }));
+        Assert.Equal(1, PcTools.TaskCandidateDepth);
+        Assert.Equal(2, PcTools.SnapshotTaskCandidates().Length);
+
+        // Push under an active parent stacks the parent and activates the pushed first entry.
+        PcTools.SetTaskCandidates(new[] { "parentA", "parentB" });
+        Assert.True(PcTools.MarkActiveTaskCandidate(PcTools.TaskCandidateStatus.Failed, "try b") is not null);
+        Assert.Equal(1, PcTools.ActiveTaskCandidateIndex);
+        Assert.True(PcTools.PushTaskCandidates(new[] { "childA", "childB" }));
+        Assert.Equal(2, PcTools.TaskCandidateDepth);
+        Assert.Equal(0, PcTools.ActiveTaskCandidateIndex);
+        Assert.Equal("childA", PcTools.GetActiveTaskCandidate()!.Label);
+        Assert.Equal(new[] { "childA", "childB" }, PcTools.SnapshotTaskCandidates().Select(e => e.Label).ToArray());
+
+        // Empty, duplicate-only and whitespace pushes return false without changing state.
+        Assert.False(PcTools.PushTaskCandidates(Array.Empty<string>()));
+        Assert.False(PcTools.PushTaskCandidates(new[] { "   ", "" }));
+        Assert.False(PcTools.PushTaskCandidates(new[] { "childA", "CHILDA" }));
+        Assert.Equal(2, PcTools.TaskCandidateDepth);
+        Assert.Equal(new[] { "childA", "childB" }, PcTools.SnapshotTaskCandidates().Select(e => e.Label).ToArray());
+
+        // Replace clears pushed parents.
+        PcTools.SetTaskCandidates(new[] { "fresh" });
+        Assert.Equal(1, PcTools.TaskCandidateDepth);
+        Assert.Equal("fresh", PcTools.GetActiveTaskCandidate()!.Label);
+
+        // Reset clears parents too.
+        Assert.True(PcTools.PushTaskCandidates(new[] { "nested" }));
+        Assert.Equal(2, PcTools.TaskCandidateDepth);
+        PcTools.ResetTaskCandidateLoop();
+        Assert.Equal(0, PcTools.TaskCandidateDepth);
+        Assert.False(PcTools.HasTaskCandidates);
+    }
+
+    [Fact]
+    public void ExhaustedSubList_ReturnsToParentAndMarksItFailed()
+    {
+        PcTools.SetTaskCandidates(new[] { "siteA", "siteB" });
+        Assert.Equal(1, PcTools.TaskCandidateDepth);
+        Assert.True(PcTools.PushTaskCandidates(new[] { "r1", "r2" }));
+        Assert.Equal(2, PcTools.TaskCandidateDepth);
+        Assert.Equal("siteA", PcTools.GetActiveParentTaskCandidateLabel());
+        Assert.Equal("r1", PcTools.GetActiveTaskCandidate()!.Label);
+
+        var next = PcTools.MarkActiveTaskCandidate(PcTools.TaskCandidateStatus.Failed, "no match");
+        Assert.Equal("r2", next!.Label);
+        Assert.Equal(2, PcTools.TaskCandidateDepth);
+        Assert.Equal(1, PcTools.ActiveTaskCandidateIndex);
+
+        next = PcTools.MarkActiveTaskCandidate(PcTools.TaskCandidateStatus.Failed, "no match 2");
+        Assert.Equal("siteB", next!.Label);
+        Assert.Equal(1, PcTools.TaskCandidateDepth);
+        Assert.Null(PcTools.GetActiveParentTaskCandidateLabel());
+        Assert.Equal(1, PcTools.ActiveTaskCandidateIndex);
+        var parentEntries = PcTools.SnapshotTaskCandidates();
+        Assert.Equal(new[] { "siteA", "siteB" }, parentEntries.Select(e => e.Label).ToArray());
+        Assert.Equal(PcTools.TaskCandidateStatus.Failed, parentEntries[0].Status);
+        Assert.Equal(1, parentEntries[0].Attempts);
+        Assert.Contains("all 2 options", parentEntries[0].Note);
+        Assert.Contains("no match 2", parentEntries[0].Note);
+        Assert.True(parentEntries[0].Note.Length <= 80);
+        Assert.Equal(PcTools.TaskCandidateStatus.Active, parentEntries[1].Status);
+
+        next = PcTools.MarkActiveTaskCandidate(PcTools.TaskCandidateStatus.Failed, "no siteB");
+        Assert.Null(next);
+        Assert.Equal(-1, PcTools.ActiveTaskCandidateIndex);
+        Assert.Equal(1, PcTools.TaskCandidateDepth);
+        Assert.True(PcTools.IsTaskCandidateLoopExhausted);
+    }
+
+    [Fact]
+    public async Task SetCandidates_PushScope_StartsSubList_AndExhaustionReturnsToParent()
+    {
+        using var server = new EngineServerManager();
+        var controller = new ChatController(
+            new SettingsService(), server, new ResourceStore(), () => "test-model", () => null, _ => { });
+
+        // push without an active parent is rejected.
+        var noParent = await controller.ExecuteToolAsync(
+            new ToolCall("p0", "set_candidates", JsonSerializer.Serialize(new
+            {
+                scope = "push",
+                candidates = new[] { "r1", "r2" }
+            })),
+            CancellationToken.None);
+        Assert.Contains("no active candidate list to push under", noParent.Text);
+        Assert.False(PcTools.HasTaskCandidates);
+
+        var set = await controller.ExecuteToolAsync(
+            new ToolCall("p1", "set_candidates", JsonSerializer.Serialize(new
+            {
+                candidates = new[] { "siteA", "siteB" }
+            })),
+            CancellationToken.None);
+        Assert.Contains("Active candidate #1/2: siteA", set.Text);
+        Assert.Equal(1, PcTools.TaskCandidateDepth);
+
+        // Push result options under site A.
+        var push = await controller.ExecuteToolAsync(
+            new ToolCall("p2", "set_candidates", JsonSerializer.Serialize(new
+            {
+                scope = "push",
+                candidates = new[] { "r1", "r2" }
+            })),
+            CancellationToken.None);
+        Assert.Contains("Sub-list started under 'siteA'", push.Text);
+        Assert.Contains("Active candidate #1/2: r1", push.Text);
+        Assert.Equal(2, PcTools.TaskCandidateDepth);
+        Assert.Equal("r1", PcTools.GetActiveTaskCandidate()!.Label);
+
+        // Failing r1 advances within the sub-list without returning to the parent.
+        var failOne = await controller.ExecuteToolAsync(
+            new ToolCall("p3", "candidate_result", JsonSerializer.Serialize(new { status = "failed", note = "no r1" })),
+            CancellationToken.None);
+        Assert.Contains("Active candidate #2/2: r2", failOne.Text);
+        Assert.DoesNotContain("returned to the parent list", failOne.Text);
+
+        // Failing the last sub-candidate pops to site B and reports the transition.
+        var failTwo = await controller.ExecuteToolAsync(
+            new ToolCall("p4", "candidate_result", JsonSerializer.Serialize(new { status = "failed", note = "no r2" })),
+            CancellationToken.None);
+        Assert.Contains(
+            "All options in the finished sub-list were tried; its parent candidate 'siteA' was marked failed and the loop returned to the parent list.",
+            failTwo.Text);
+        Assert.Contains("Active candidate #2/2: siteB", failTwo.Text);
+        Assert.Equal(1, PcTools.TaskCandidateDepth);
+        Assert.Equal("siteB", PcTools.GetActiveTaskCandidate()!.Label);
+
+        // Push under site B, then replace clears the previous parent stack.
+        var pushB = await controller.ExecuteToolAsync(
+            new ToolCall("p5", "set_candidates", JsonSerializer.Serialize(new
+            {
+                scope = "push",
+                candidates = new[] { "x1" }
+            })),
+            CancellationToken.None);
+        Assert.Contains("Sub-list started under 'siteB'", pushB.Text);
+        Assert.Equal(2, PcTools.TaskCandidateDepth);
+
+        var replace = await controller.ExecuteToolAsync(
+            new ToolCall("p6", "set_candidates", JsonSerializer.Serialize(new
+            {
+                scope = "replace",
+                candidates = new[] { "fresh1", "fresh2" }
+            })),
+            CancellationToken.None);
+        Assert.Contains("Active candidate #1/2: fresh1", replace.Text);
+        Assert.Equal(1, PcTools.TaskCandidateDepth);
+        Assert.Equal(new[] { "fresh1", "fresh2" }, PcTools.SnapshotTaskCandidates().Select(e => e.Label).ToArray());
+
+        // Unknown scope is rejected before mutating state.
+        var before = PcTools.SnapshotTaskCandidates().Select(e => e.Label).ToArray();
+        var unknown = await controller.ExecuteToolAsync(
+            new ToolCall("p7", "set_candidates", JsonSerializer.Serialize(new
+            {
+                scope = "bogus",
+                candidates = new[] { "hacked" }
+            })),
+            CancellationToken.None);
+        Assert.Equal("Error: unknown candidate scope 'bogus' (use replace or push).", unknown.Text);
+        Assert.Equal(before, PcTools.SnapshotTaskCandidates().Select(e => e.Label).ToArray());
+        Assert.Equal(1, PcTools.TaskCandidateDepth);
+        Assert.Equal("fresh1", PcTools.GetActiveTaskCandidate()!.Label);
+    }
+
+    [Fact]
+    public void ChildSuccess_CompletesWithoutPoppingToParent()
+    {
+        PcTools.SetTaskCandidates(new[] { "siteA", "siteB" });
+        Assert.True(PcTools.PushTaskCandidates(new[] { "r1", "r2" }));
+
+        var next = PcTools.MarkActiveTaskCandidate(PcTools.TaskCandidateStatus.Succeeded, "found it");
+        Assert.Null(next);
+        Assert.Equal(2, PcTools.TaskCandidateDepth);
+        Assert.Equal(-1, PcTools.ActiveTaskCandidateIndex);
+        Assert.Equal(new[] { "r1", "r2" }, PcTools.SnapshotTaskCandidates().Select(e => e.Label).ToArray());
+        Assert.True(PcTools.IsTaskCandidateLoopComplete);
+    }
+
+    [Fact]
+    public void NestedCandidateLedger_IncludesParentContext_AndStaysBounded()
+    {
+        PcTools.SetTaskCandidates(Enumerable.Range(1, 12).Select(i => $"parent-site-{i}-" + new string('p', 60)));
+        Assert.True(PcTools.PushTaskCandidates(Enumerable.Range(1, 12).Select(i => $"child-result-{i}-" + new string('c', 60))));
+        PcTools.MarkActiveTaskCandidate(PcTools.TaskCandidateStatus.Failed, new string('n', 100));
+
+        var ledger = PcTools.DescribeTaskCandidateLedger();
+        Assert.Contains("Parent candidates", ledger);
+        Assert.Contains("Parent candidates: #1/12 (active)", ledger);
+        Assert.True(ledger.Length <= 560, $"ledger length {ledger.Length} exceeds 560");
+        Assert.Contains("Candidate #2/12 (active)", ledger);
+    }
+
+    [Fact]
     public void CandidateLoop_CapsSizeLabelHintTargetNoteAndLedger()
     {
         var labels = new List<string> { "  ", "Site A", "site a", new string('x', 100) };

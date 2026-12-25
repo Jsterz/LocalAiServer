@@ -117,6 +117,18 @@ public sealed class BrowserPromptContractTests
     }
 
     [Fact]
+    public void CandidateSubListScope_IsAdvertised_WithPushAndParentReturn()
+    {
+        var hint = Hint();
+        var tools = Tools();
+
+        Assert.Contains("\"scope\"", tools);
+        Assert.Contains("push", tools, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("scope='push'", hint);
+        Assert.Contains("returns to the parent list", hint, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void TaskPageHistory_ListsTriedPagesInOrderAndMarksRepeats()
     {
         var attempts = new List<PcTools.TaskPageAttempt>

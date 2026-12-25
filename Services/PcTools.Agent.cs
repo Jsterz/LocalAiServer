@@ -25,6 +25,7 @@ public static partial class PcTools
     // only a window the launch itself brought forward is adopted. Forgotten when a new task
     // starts (kept for an explicit continue of a paused/failed task) and on Clear.
     private static IntPtr _taskBrowserHandle;
+    private static IntPtr _taskTargetHandle;
     private static string? _taskBrowserProcess;
     private static bool _taskTabOwned;
     private static Uri? _taskTabUri;
@@ -82,6 +83,7 @@ public static partial class PcTools
     // new task starts or Clear is pressed; kept for an explicit continue of a paused/failed task.
     private static readonly System.Collections.Generic.List<TaskCandidateEntry> TaskCandidates = new();
     private static readonly object TaskCandidateLoopLock = new();
+    private static readonly System.Collections.Generic.List<(TaskCandidateEntry[] Entries, int ActiveIndex)> TaskCandidateParents = new();
     private static int _activeTaskCandidateIndex = -1;
     private const int MaxTaskCandidates = 12;
     private const int MaxTaskCandidateLabelChars = 60;
@@ -121,6 +123,24 @@ public static partial class PcTools
     /// </summary>
     internal static void SetTaskCandidates(IEnumerable<TaskCandidateItem>? candidates)
     {
+        var entries = ValidateTaskCandidateItems(candidates);
+
+        lock (TaskCandidateLoopLock)
+        {
+            TaskCandidateParents.Clear();
+            TaskCandidates.Clear();
+            TaskCandidates.AddRange(entries);
+            _activeTaskCandidateIndex = -1;
+            if (TaskCandidates.Count > 0)
+            {
+                TaskCandidates[0] = TaskCandidates[0] with { Status = TaskCandidateStatus.Active };
+                _activeTaskCandidateIndex = 0;
+            }
+        }
+    }
+
+    private static List<TaskCandidateEntry> ValidateTaskCandidateItems(IEnumerable<TaskCandidateItem>? candidates)
+    {
         var entries = new List<TaskCandidateEntry>();
         if (candidates is not null)
         {
@@ -139,17 +159,59 @@ public static partial class PcTools
                     0));
             }
         }
+        return entries;
+    }
+
+    /// <summary>
+    /// Pushes a nested candidate list on top of the current active list, remembering the
+    /// parent entries and active index so the caller can return to them afterwards. Returns
+    /// false without mutating state when the current list has no active candidate or the
+    /// new labels validate to empty.
+    /// </summary>
+    internal static bool PushTaskCandidates(IEnumerable<string>? labels)
+    {
+        var entries = ValidateTaskCandidateItems(labels?.Select(label => new TaskCandidateItem(label ?? "")));
+        if (entries.Count == 0) return false;
 
         lock (TaskCandidateLoopLock)
         {
+            if (_activeTaskCandidateIndex < 0 || _activeTaskCandidateIndex >= TaskCandidates.Count) return false;
+            var parentLabels = TaskCandidates.Select(e => e.Label).ToList();
+            entries = entries
+                .Where(e => !parentLabels.Any(label => string.Equals(label, e.Label, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+            if (entries.Count == 0) return false;
+            TaskCandidateParents.Add((TaskCandidates.ToArray(), _activeTaskCandidateIndex));
             TaskCandidates.Clear();
             TaskCandidates.AddRange(entries);
-            _activeTaskCandidateIndex = -1;
-            if (TaskCandidates.Count > 0)
+            TaskCandidates[0] = TaskCandidates[0] with { Status = TaskCandidateStatus.Active };
+            _activeTaskCandidateIndex = 0;
+            return true;
+        }
+    }
+
+    /// <summary>Nesting depth of the candidate loop: 0 when empty, else 1 + pushed parent frames.</summary>
+    internal static int TaskCandidateDepth
+    {
+        get
+        {
+            lock (TaskCandidateLoopLock)
             {
-                TaskCandidates[0] = TaskCandidates[0] with { Status = TaskCandidateStatus.Active };
-                _activeTaskCandidateIndex = 0;
+                if (TaskCandidates.Count == 0) return 0;
+                return 1 + TaskCandidateParents.Count;
             }
+        }
+    }
+
+    /// <summary>Label of the active candidate saved in the nearest parent frame, or null when no parent is stacked.</summary>
+    internal static string? GetActiveParentTaskCandidateLabel()
+    {
+        lock (TaskCandidateLoopLock)
+        {
+            if (TaskCandidateParents.Count == 0) return null;
+            var frame = TaskCandidateParents[^1];
+            if (frame.ActiveIndex < 0 || frame.ActiveIndex >= frame.Entries.Length) return null;
+            return frame.Entries[frame.ActiveIndex].Label;
         }
     }
 
@@ -246,7 +308,34 @@ public static partial class PcTools
                 _activeTaskCandidateIndex = -1;
                 return null;
             }
-            return AdvanceToNextPendingCandidateLocked();
+
+            var next = AdvanceToNextPendingCandidateLocked();
+            while (next is null && TaskCandidateParents.Count > 0)
+            {
+                var finishedCount = TaskCandidates.Count;
+                var frame = TaskCandidateParents[^1];
+                TaskCandidateParents.RemoveAt(TaskCandidateParents.Count - 1);
+                TaskCandidates.Clear();
+                TaskCandidates.AddRange(frame.Entries);
+                _activeTaskCandidateIndex = frame.ActiveIndex;
+
+                if (_activeTaskCandidateIndex >= 0 && _activeTaskCandidateIndex < TaskCandidates.Count)
+                {
+                    var parent = TaskCandidates[_activeTaskCandidateIndex];
+                    var cleanedNote = CleanTaskCandidateText(note, MaxTaskCandidateNoteChars);
+                    var combined = $"all {finishedCount} options tried";
+                    if (cleanedNote.Length > 0) combined += "; " + cleanedNote;
+                    TaskCandidates[_activeTaskCandidateIndex] = parent with
+                    {
+                        Status = TaskCandidateStatus.Failed,
+                        Note = CleanTaskCandidateText(combined, MaxTaskCandidateNoteChars),
+                        Attempts = parent.Attempts + 1
+                    };
+                }
+
+                next = AdvanceToNextPendingCandidateLocked();
+            }
+            return next;
         }
     }
 
@@ -287,6 +376,7 @@ public static partial class PcTools
     {
         lock (TaskCandidateLoopLock)
         {
+            TaskCandidateParents.Clear();
             TaskCandidates.Clear();
             _activeTaskCandidateIndex = -1;
         }
@@ -325,19 +415,90 @@ public static partial class PcTools
     {
         TaskCandidateEntry[] entries;
         int activeIndex;
+        (TaskCandidateEntry[] Entries, int ActiveIndex)[] parents;
         lock (TaskCandidateLoopLock)
         {
             if (TaskCandidates.Count == 0) return "";
             entries = TaskCandidates.ToArray();
             activeIndex = _activeTaskCandidateIndex;
+            parents = TaskCandidateParents.ToArray();
         }
-        return FormatTaskCandidateLedger(entries, activeIndex);
+        if (parents.Length == 0) return FormatTaskCandidateLedger(entries, activeIndex);
+
+        var parentLine = FormatTaskCandidateParentContext(parents[^1]);
+        var separator = "\n";
+        var remaining = MaxTaskCandidateLedgerChars - parentLine.Length - separator.Length;
+        if (remaining <= 0)
+        {
+            return parentLine.Length <= MaxTaskCandidateLedgerChars
+                ? parentLine
+                : parentLine[..(MaxTaskCandidateLedgerChars - 3)] + "...";
+        }
+        return parentLine + separator + FormatTaskCandidateLedger(entries, activeIndex, remaining);
+    }
+
+    private const int MaxTaskCandidateParentLineChars = 220;
+
+    private static string FormatTaskCandidateParentContext(
+        (TaskCandidateEntry[] Entries, int ActiveIndex) frame)
+    {
+        var entries = frame.Entries;
+        var total = entries.Length;
+        var activeIndex = frame.ActiveIndex;
+        string header;
+        if (activeIndex >= 0 && activeIndex < total)
+        {
+            header = $"#{activeIndex + 1}/{total} (active): {entries[activeIndex].Label}";
+        }
+        else if (entries.Any(e => e.Status == TaskCandidateStatus.Succeeded))
+        {
+            header = $"complete ({total}/{total})";
+        }
+        else
+        {
+            header = $"exhausted ({total}/{total})";
+        }
+
+        const string prefix = "Parent candidates: ";
+        var parts = new List<string>();
+        for (var i = 0; i < total; i++)
+        {
+            if (i == activeIndex) continue;
+            var entry = entries[i];
+            var part = $"#{i + 1} {entry.Label} {TaskCandidateStatusText(entry.Status)}";
+            if (entry.Note.Length > 0) part += ": " + entry.Note;
+            if (entry.Attempts > 1) part += $" (x{entry.Attempts})";
+            parts.Add(part);
+        }
+
+        var suffix = parts.Count == 0 ? "" : " | " + string.Join(" | ", parts);
+        var full = prefix + header + suffix;
+        if (full.Length <= MaxTaskCandidateParentLineChars) return full;
+
+        var kept = new List<string>();
+        var budget = MaxTaskCandidateParentLineChars - prefix.Length - header.Length;
+        foreach (var part in parts)
+        {
+            if (budget - part.Length - 3 < 0) break;
+            kept.Add(part);
+            budget -= part.Length + 3;
+        }
+        if (kept.Count < parts.Count) kept.Add("…");
+        var bounded = prefix + header + (kept.Count == 0 ? "" : " | " + string.Join(" | ", kept));
+        return bounded.Length <= MaxTaskCandidateParentLineChars
+            ? bounded
+            : bounded[..(MaxTaskCandidateParentLineChars - 3)] + "...";
     }
 
     /// <summary>Formats the candidate ledger bounded to <see cref="MaxTaskCandidateLedgerChars"/>.</summary>
-    internal static string FormatTaskCandidateLedger(IReadOnlyList<TaskCandidateEntry> entries, int activeIndex)
+    internal static string FormatTaskCandidateLedger(IReadOnlyList<TaskCandidateEntry> entries, int activeIndex) =>
+        FormatTaskCandidateLedger(entries, activeIndex, MaxTaskCandidateLedgerChars);
+
+    /// <summary>Formats the candidate ledger bounded to <paramref name="maxChars"/> characters.</summary>
+    internal static string FormatTaskCandidateLedger(
+        IReadOnlyList<TaskCandidateEntry> entries, int activeIndex, int maxChars)
     {
-        if (entries.Count == 0) return "";
+        if (entries.Count == 0 || maxChars <= 0) return "";
         var total = entries.Count;
         string header;
         if (activeIndex >= 0 && activeIndex < total)
@@ -367,11 +528,11 @@ public static partial class PcTools
 
         var suffix = parts.Count == 0 ? "" : " | " + string.Join(" | ", parts);
         var full = prefix + header + suffix;
-        if (full.Length <= MaxTaskCandidateLedgerChars) return full;
+        if (full.Length <= maxChars) return full;
 
         // Keep the header (active candidate) and the earliest entries; drop the middle.
         var kept = new List<string>();
-        var budget = MaxTaskCandidateLedgerChars - prefix.Length - header.Length;
+        var budget = maxChars - prefix.Length - header.Length;
         foreach (var part in parts)
         {
             if (budget - part.Length - 3 < 0) break;
@@ -380,9 +541,10 @@ public static partial class PcTools
         }
         if (kept.Count < parts.Count) kept.Add("…");
         var bounded = prefix + header + (kept.Count == 0 ? "" : " | " + string.Join(" | ", kept));
-        return bounded.Length <= MaxTaskCandidateLedgerChars
-            ? bounded
-            : bounded[..(MaxTaskCandidateLedgerChars - 3)] + "...";
+        if (bounded.Length <= maxChars) return bounded;
+        return maxChars > 3
+            ? bounded[..(maxChars - 3)] + "..."
+            : bounded[..maxChars];
     }
 
     // Submitted site searches during this task, keyed by normalized host. The model kept
@@ -557,6 +719,7 @@ public static partial class PcTools
         // cannot re-adopt the tab that was just forgotten.
         _taskTabEpoch++;
         _taskBrowserHandle = IntPtr.Zero;
+        _taskTargetHandle = IntPtr.Zero;
         _taskBrowserProcess = null;
         _taskTabOwned = false;
         _taskTabUri = null;
@@ -1034,6 +1197,26 @@ public static partial class PcTools
         _taskTabOwned && _taskBrowserHandle != IntPtr.Zero &&
         WindowTools.FindWindowByHandle(_taskBrowserHandle) is not null;
 
+    /// <summary>Remembers the live window the current task is targeting (e.g. a launched app window).</summary>
+    internal static void NoteTaskTargetWindow(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return;
+        if (WindowTools.FindWindowByHandle(handle) is null) return;
+        _taskTargetHandle = handle;
+    }
+
+    /// <summary>
+    /// The window the task is working in: its own browser tab window when live, else the
+    /// remembered task target window when still live, else the current foreground window.
+    /// </summary>
+    internal static IntPtr ResolveTaskWindowHandle()
+    {
+        if (HasLiveTaskTab() && _taskBrowserHandle != IntPtr.Zero) return _taskBrowserHandle;
+        if (_taskTargetHandle != IntPtr.Zero && WindowTools.FindWindowByHandle(_taskTargetHandle) is not null)
+            return _taskTargetHandle;
+        return WindowTools.ForegroundHandle();
+    }
+
     /// <summary>
     /// The browser window/tab an action is observed through: the task's own browser
     /// window when it exists (never an unrelated foreground window), else the explicit
@@ -1050,11 +1233,18 @@ public static partial class PcTools
         _taskTabRuntimeId is { Length: > 0 } id ? string.Join(".", id) : null;
 
     /// <summary>Associates a newly captured screenshot/action view with region, crop, window, epoch and selected tab.</summary>
-    internal static BrowserViewRecord RegisterScreenshotView(string? region, ScreenshotCrop? crop, System.Drawing.Rectangle bounds, string? parentViewId = null)
+    internal static BrowserViewRecord RegisterScreenshotView(
+        string? region, ScreenshotCrop? crop, System.Drawing.Rectangle bounds, string? parentViewId = null,
+        bool windowScoped = false, IntPtr windowHandle = default,
+        System.Drawing.Rectangle? windowAnchorBounds = null)
     {
-        var hwnd = _taskTabOwned && _taskBrowserHandle != IntPtr.Zero ? _taskBrowserHandle : IntPtr.Zero;
+        var taskHwnd = _taskTabOwned && _taskBrowserHandle != IntPtr.Zero ? _taskBrowserHandle : IntPtr.Zero;
+        var hwnd = windowHandle != IntPtr.Zero ? windowHandle : taskHwnd;
+        var tabIdentity = hwnd != IntPtr.Zero && hwnd == _taskBrowserHandle && _taskTabOwned
+            ? CurrentTaskTabIdentityForViews()
+            : null;
         return Views.Register(region, crop, bounds, hwnd, _taskTabEpoch,
-            hwnd != IntPtr.Zero ? CurrentTaskTabIdentityForViews() : null, parentViewId);
+            tabIdentity, parentViewId, windowScoped, windowAnchorBounds);
     }
 
     /// <summary>
@@ -1115,8 +1305,23 @@ public static partial class PcTools
         return BrowserViewGeometry.BoundsMatch(view.Bounds, currentViewBounds);
     }
 
+    internal static bool WindowGeometryMatches(
+        BrowserViewRecord view, System.Drawing.Rectangle? currentWindowRect,
+        bool minimized, System.Drawing.Rectangle virtualScreen)
+    {
+        var anchor = view.WindowAnchorBounds ?? view.Bounds;
+        return !minimized && currentWindowRect is { } rect &&
+            WindowTools.ClipToVirtualScreen(rect, virtualScreen) == anchor;
+    }
+
     private static bool ViewGeometryStillMatches(BrowserViewRecord view)
     {
+        if (view.WindowScoped)
+        {
+            return WindowGeometryMatches(view, WindowTools.TryGetWindowRect(view.WindowHandle),
+                WindowTools.IsWindowMinimized(view.WindowHandle),
+                System.Windows.Forms.SystemInformation.VirtualScreen);
+        }
         var monitorBounds = GetScreenBounds(view.Region);
         var currentViewBounds = view.Crop?.ToBounds(monitorBounds) ?? monitorBounds;
         return ViewGeometryStillMatches(view, monitorBounds, currentViewBounds);
@@ -1145,13 +1350,44 @@ public static partial class PcTools
     /// <summary>Resolves a click/scroll normalized point through the current view identity (rejecting stale/ambiguous views).</summary>
     internal static bool TryResolveViewPoint(
         string? viewId, string? explicitRegion, ScreenshotCrop? explicitCrop,
-        double x, double y, out int px, out int py, out BrowserViewRecord view, out string error)
+        double x, double y, out int px, out int py, out BrowserViewRecord view,
+        out System.Drawing.Rectangle effectiveBounds, out string error)
     {
+        effectiveBounds = System.Drawing.Rectangle.Empty;
         var currentHandle = _taskTabOwned ? _taskBrowserHandle : IntPtr.Zero;
         if (!Views.TryMapPoint(viewId, explicitRegion, explicitCrop, _taskTabEpoch, currentHandle,
                 CurrentTaskTabIdentityForViews(), x, y, out px, out py, out view, out error))
         {
             return false;
+        }
+        effectiveBounds = view.Bounds;
+        if (view.WindowScoped && view.WindowHandle != IntPtr.Zero)
+        {
+            // Window-scoped views follow the window: re-map the relative position onto
+            // the window's current on-screen rectangle instead of refusing on movement.
+            var rect = WindowTools.TryGetWindowRect(view.WindowHandle);
+            if (rect is null)
+            {
+                error = $"Error: the window for view_id \"{view.ViewId}\" was closed since the screenshot; take a fresh screenshot of the window you want.";
+                return false;
+            }
+            if (WindowTools.IsWindowMinimized(view.WindowHandle))
+            {
+                var target = WindowTools.DescribeTarget(view.WindowHandle);
+                var what = target is null ? "the window is minimized" : WindowTools.DescribeTargetForModel(target);
+                error = $"Error: the window for view_id \"{view.ViewId}\" is minimized and cannot be clicked until restored: {what}. Call activate_window, then take a fresh window screenshot.";
+                return false;
+            }
+            var currentVisible = WindowTools.ClipToVirtualScreen(rect.Value);
+            if (currentVisible.Width <= 0 || currentVisible.Height <= 0)
+            {
+                error = $"Error: the window for view_id \"{view.ViewId}\" is off-screen or hidden; restore or move it into a monitor and take a fresh window screenshot.";
+                return false;
+            }
+            var anchor = view.WindowAnchorBounds ?? view.Bounds;
+            effectiveBounds = BrowserViewGeometry.MapWindowViewBounds(anchor, view.Bounds, currentVisible);
+            (px, py) = MapNormalizedToScreen(x, y, effectiveBounds);
+            return true;
         }
         // Revalidate the stored screenshot-time bounds against the current geometry
         // (monitor/window layout changes): conflict checks and dispatch must use the same
@@ -1274,12 +1510,19 @@ public static partial class PcTools
             RealBrowserUiBackend.Instance, intendedHandle, cancellationToken);
         if (restoreError is not null) return restoreError;
 
-        var current = WindowTools.ForegroundHandle();
-        if (intendedHandle != IntPtr.Zero && current != intendedHandle)
+        if (intendedHandle != IntPtr.Zero && WindowTools.ForegroundHandle() != intendedHandle)
         {
-            return "Refused: the intended input window is not the foreground window after confirmation " +
-                   "(input would go to the chat/owner window). No text or keys were sent. Activate the intended window and retry.";
+            WindowTools.ActivateWindowByHandle(intendedHandle);
+            await Task.Delay(150, cancellationToken);
+            if (WindowTools.ForegroundHandle() != intendedHandle)
+            {
+                return "Refused: the intended input window \"" + WindowTools.TitleByHandle(intendedHandle) +
+                       "\" is not the foreground window after confirmation (foreground is \"" +
+                       WindowTools.ForegroundTitle() + "\"). No text or keys were sent. Activate the intended window and retry.";
+            }
         }
+
+        var current = WindowTools.ForegroundHandle();
         return skipBrowserConflict ? null : await InputTargetConflictAsync(current, cancellationToken);
     }
 
@@ -1293,6 +1536,16 @@ public static partial class PcTools
         var pointWindow = WindowTools.FindWindowAtPoint(x, y);
         if (pointWindow is not null) return pointWindow.Handle;
         return ResolveIntendedInputHandle(WindowTools.ForegroundHandle());
+    }
+
+    internal static IntPtr ResolvePointInputHandle(BrowserViewRecord? view, int x, int y)
+    {
+        if (view is { } v && v.WindowHandle != IntPtr.Zero &&
+            WindowTools.FindWindowByHandle(v.WindowHandle) is not null)
+        {
+            return v.WindowHandle;
+        }
+        return ResolvePointInputHandle(x, y);
     }
 
     /// <summary>Target window for video_fullscreen: the named window, or the intended active/task window.</summary>
@@ -1383,6 +1636,7 @@ public static partial class PcTools
                 windowHandle, TimeSpan.FromSeconds(2), cancellationToken);
             var identityError = BrowserTabGuard.SelectedTabError(tabs, _taskTabRuntimeId);
             if (identityError is not null) return identityError;
+            return null;
         }
 
         var address = await BrowserPageInfo.TryGetAddressBarAsync(
@@ -1459,8 +1713,10 @@ public static partial class PcTools
         // never substituted for an observed one. A blocked/extension page, a page on a host
         // the task never loaded, or an unchanged address cannot update it either. Same-host
         // redirects inside the (selected-tab-verified) task tab can update the observed URI.
+        var trustedSelectedTab = _taskTabRuntimeId is { Length: > 0 };
         var update = BrowserTaskAddressPolicy.Apply(
-            _taskTabUri, address, title, IsBlockedTaskPageAttempt, IsTaskPageAddress);
+            _taskTabUri, address, title, IsBlockedTaskPageAttempt, IsTaskPageAddress,
+            trustSelectedTab: trustedSelectedTab);
         if (!update.AcceptedAsTaskPage || update.UpdatedUri is null) return;
 
         if (recordPageAttempt && update.ShouldRecordPageAttempt) RecordTaskPageAttempt(title, update.UpdatedUri);
@@ -2122,26 +2378,17 @@ public static partial class PcTools
                 knownBrowserAddressBefore: knownBrowserAddressBefore);
         }
 
-        string? image = null;
-        string? viewId = null;
-        string shotNote;
-        try
-        {
-            var shot = await TakeScreenshotAsync(located.Region);
-            image = shot.ImageDataUri;
-            viewId = shot.ViewId;
-            shotNote = $"A screenshot of that monitor is attached (view_id=\"{viewId}\" - pass it with click_at/scroll_at aimed from it) - verify the app/page from it before acting.";
-        }
-        catch (Exception ex)
-        {
-            shotNote = $"Taking a screenshot of that monitor failed ({ex.Message}).";
-        }
-
+        NoteTaskTargetWindow(located.Handle);
+        var winShot = await CaptureWindowViewAsync(null, null, null, cancellationToken, explicitHandle: located.Handle);
         var intro = isNew
             ? $"Located new window \"{located.Title}\" ({located.ProcessName}) on {located.Monitor}."
             : $"No new window appeared within 4 seconds; located the existing \"{located.Title}\" ({located.ProcessName}) window on {located.Monitor}.";
-        var text = $"{launchedText}\n{intro} {activation} {shotNote} Coordinates from that screenshot use region=\"{located.Region}\". This shows only that monitor.";
-        return (new ToolResult(text, image, ViewId: viewId), located.Region);
+        var targetDesc = WindowTools.DescribeTarget(located.Handle) is { } target
+            ? " " + WindowTools.DescribeTargetForModel(target)
+            : "";
+        var text = $"{launchedText}\n{intro}{targetDesc} {activation} {winShot.Text}";
+        var region = string.IsNullOrEmpty(winShot.Region) ? located.Region : winShot.Region;
+        return (new ToolResult(text, winShot.ImageDataUri, ViewId: winShot.ViewId), region);
     }
 
     /// <summary>
@@ -2336,22 +2583,12 @@ public static partial class PcTools
                  "do not treat this site as verified)."
         };
 
-        string? image = null;
-        string? viewId = null;
-        string shotNote;
+        NoteTaskTargetWindow(located.Handle);
         var mediaWatch = System.Diagnostics.Stopwatch.StartNew();
-        try
-        {
-            var shot = await TakeScreenshotAsync(located.Region);
-            image = shot.ImageDataUri;
-            viewId = shot.ViewId;
-            shotNote = $"A screenshot of that monitor is attached (view_id=\"{viewId}\" - pass it with click_at/scroll_at aimed from it) - verify the app/page from it before acting.";
-        }
-        catch (Exception ex)
-        {
-            shotNote = $"Taking a screenshot of that monitor failed ({ex.Message}).";
-        }
+        var winShot = await CaptureWindowViewAsync(null, null, null, cancellationToken, explicitHandle: located.Handle);
         mediaWatch.Stop();
+        var image = winShot.ImageDataUri;
+        var viewId = winShot.ViewId;
         VisionLog?.Invoke($"[app] open_url settle settle_ms={settleMs}, media_ms={mediaWatch.ElapsedMilliseconds}");
 
         // Preamble: a reused tab reports the in-place navigation only when the address bar
@@ -2372,7 +2609,7 @@ public static partial class PcTools
                 : isNew
                     ? $"Opened the task's tab in new window \"{located.Title}\" ({located.ProcessName}) on {located.Monitor}."
                     : $"Opened the task's tab in the running \"{located.Title}\" ({located.ProcessName}) window on {located.Monitor} (the user's existing tab was not used).";
-        var text = $"{preamble}{(intro.Length > 0 ? "\n" + intro : "")} {activation} {verification} {shotNote} Coordinates from that screenshot use region=\"{located.Region}\". This shows only that monitor.";
+        var text = $"{preamble}{(intro.Length > 0 ? "\n" + intro : "")} {activation} {verification} {winShot.Text}";
 
         // Navigation is verified from readable before/after FULL URIs in this tab (a
         // same-host path/query change counts even when the title is unchanged). Title or
@@ -2405,7 +2642,7 @@ public static partial class PcTools
             NavigationVerified: navigationVerified,
             Dispatched: true,
             TargetHwnd: located.Handle.ToInt64()),
-            located.Region);
+            winShot.Region);
     }
 
     /// <summary>Process (window process name) to reuse for new_window=false, or null when the browser is unknown.</summary>
@@ -2651,6 +2888,19 @@ public static partial class PcTools
             : history.Length == 0 ? ledger
             : ledger + "\n" + history;
         return prefix + "\n\n" + text;
+    }
+
+    /// <summary>
+    /// Idempotent wrapper around <see cref="PrependTaskPageHistory"/>: leaves text that
+    /// already carries either task ledger unchanged so a result decorated by the browser
+    /// path (ChatController.WithStatusAndPageHistory) is not decorated twice.
+    /// </summary>
+    internal static string PrependTaskPageHistoryIfMissing(string text)
+    {
+        if (text.Contains("Task candidates (", StringComparison.Ordinal) ||
+            text.Contains("Task page history (", StringComparison.Ordinal))
+            return text;
+        return PrependTaskPageHistory(text);
     }
 
     /// <summary>

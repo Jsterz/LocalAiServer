@@ -24,6 +24,12 @@ public static partial class PcTools
     private const int MaxFindFolders = 5000;
     private const int MaxListEntries = 100;
     private const int MaxReadChars = 8000;
+    internal const double MonitorChangeThreshold = 0.005;
+    internal const double WindowChangeThreshold = 0.002;
+    internal const int WindowFingerprintSide = 160;
+
+    internal static bool IsSignificantChange(double fraction, bool windowScoped) =>
+        fraction > (windowScoped ? WindowChangeThreshold : MonitorChangeThreshold);
 
     private static readonly HashSet<string> SkippedFolders = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -953,7 +959,8 @@ public static partial class PcTools
 
     internal sealed record SettlePollResult(
         TimeSpan Elapsed, bool SettledEarly, bool? SawChange, bool Navigated, string? TitleAfter,
-        BrowserPageInfo.BrowserLoadState LoadState, int LoadingExtensions);
+        BrowserPageInfo.BrowserLoadState LoadState, int LoadingExtensions,
+        double? ChangedFraction = null);
 
     /// <summary>
     /// Browser window whose loading state a wait/settle poll checks: the explicit
@@ -1193,6 +1200,49 @@ public static partial class PcTools
         }
     }
 
+    internal static ScreenFingerprint? CaptureRectFingerprint(Rectangle bounds)
+    {
+        bounds = WindowTools.ClipToVirtualScreen(bounds);
+        if (bounds.Width <= 0 || bounds.Height <= 0) return null;
+
+        using var full = new Bitmap(bounds.Width, bounds.Height);
+        using (var g = Graphics.FromImage(full))
+        {
+            g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+        }
+
+        var longest = Math.Max(bounds.Width, bounds.Height);
+        var scale = (double)WindowFingerprintSide / longest;
+        var thumbW = Math.Max(1, (int)Math.Round(bounds.Width * scale));
+        var thumbH = Math.Max(1, (int)Math.Round(bounds.Height * scale));
+
+        using var thumb = new Bitmap(thumbW, thumbH);
+        using (var g = Graphics.FromImage(thumb))
+        {
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+            g.DrawImage(full, 0, 0, thumbW, thumbH);
+        }
+
+        var data = thumb.LockBits(new Rectangle(0, 0, thumb.Width, thumb.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var bytes = new byte[data.Stride * data.Height];
+            Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+            return new ScreenFingerprint(bytes, data.Stride, thumb.Width, thumb.Height);
+        }
+        finally
+        {
+            thumb.UnlockBits(data);
+        }
+    }
+
+    internal static ScreenFingerprint? CaptureWindowFingerprint(IntPtr handle)
+    {
+        var t = WindowTools.DescribeTarget(handle);
+        if (t is null || t.Minimized) return null;
+        return CaptureRectFingerprint(WindowTools.ClipToVirtualScreen(t.Bounds));
+    }
+
     /// <summary>
     /// Load-aware settle poll: polls about once per second until the screen settles, the
     /// time allowance runs out, or (when given) the screen has not changed at all for
@@ -1212,11 +1262,13 @@ public static partial class PcTools
         CancellationToken cancellationToken,
         Func<CancellationToken, Task<BrowserPageInfo.BrowserLoadState>>? loadProbe = null,
         Func<CancellationToken, Task<double?>>? changeProbe = null,
-        TimeSpan? pollInterval = null)
+        TimeSpan? pollInterval = null,
+        IntPtr windowHandle = default)
     {
         var stopwatch = Stopwatch.StartNew();
         var budget = new LoadWaitBudget(baseWait, maxExtension);
         var interval = pollInterval is { } pi && pi > TimeSpan.Zero ? pi : LoadPollInterval;
+        var windowScoped = windowHandle != IntPtr.Zero;
         var loadHandle = BrowserLoadCheckHandle(targetHandle);
         string TargetTitle() => targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
 
@@ -1225,13 +1277,21 @@ public static partial class PcTools
         {
             try
             {
-                previous = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
+                previous = await Task.Run(() => windowScoped
+                    ? CaptureWindowFingerprint(windowHandle)
+                    : CaptureScreenFingerprint(region), cancellationToken);
             }
             catch (OperationCanceledException) { throw; }
             catch { previous = null; }
         }
         var canObserve = changeProbe is not null || previous is not null;
         bool? sawChange = null;
+        double? maxFraction = null;
+        void TrackFraction(double? fraction)
+        {
+            if (!windowScoped || fraction is null) return;
+            maxFraction = maxFraction is { } m ? Math.Max(m, fraction.Value) : fraction.Value;
+        }
         var stablePolls = 0;
         var navigated = false;
         TimeSpan? navigatedAt = null;
@@ -1253,15 +1313,19 @@ public static partial class PcTools
                 {
                     canObserve = false;
                 }
-                else if (fraction.Value > 0.005)
-                {
-                    sawChange = true;
-                    stablePolls = 0;
-                }
                 else
                 {
-                    sawChange ??= false;
-                    stablePolls++;
+                    TrackFraction(fraction);
+                    if (IsSignificantChange(fraction.Value, windowScoped))
+                    {
+                        sawChange = true;
+                        stablePolls = 0;
+                    }
+                    else
+                    {
+                        sawChange ??= false;
+                        stablePolls++;
+                    }
                 }
             }
             else if (canObserve)
@@ -1269,7 +1333,9 @@ public static partial class PcTools
                 ScreenFingerprint? current;
                 try
                 {
-                    current = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken);
+                    current = await Task.Run(() => windowScoped
+                        ? CaptureWindowFingerprint(windowHandle)
+                        : CaptureScreenFingerprint(region), cancellationToken);
                 }
                 catch (OperationCanceledException) { throw; }
                 catch { current = null; }
@@ -1282,9 +1348,10 @@ public static partial class PcTools
                 {
                     var fraction = previous!.Value.ChangeFraction(current.Value);
                     previous = current;
+                    TrackFraction(fraction);
                     // >0.5% of pixels changing significantly: page loads/layout shifts clear
                     // this easily, while a blinking caret, clock or taskbar widget stays below it.
-                    if (fraction > 0.005)
+                    if (IsSignificantChange(fraction, windowScoped))
                     {
                         sawChange = true;
                         stablePolls = 0;
@@ -1344,19 +1411,19 @@ public static partial class PcTools
                     stablePolls >= requiredStable && sinceNavigation >= minSinceNavigation)
                 {
                     return new SettlePollResult(elapsed, true, sawChange, navigated, titleAfter,
-                        loadState, budget.LoadingExtensions);
+                        loadState, budget.LoadingExtensions, windowScoped ? maxFraction : null);
                 }
                 if (canObserve && sawChange != true && !navigated &&
                     unchangedExitAfter is { } limit && elapsed >= limit)
                 {
                     return new SettlePollResult(elapsed, true, sawChange, navigated, titleAfter,
-                        loadState, budget.LoadingExtensions);
+                        loadState, budget.LoadingExtensions, windowScoped ? maxFraction : null);
                 }
                 if (loadState == BrowserPageInfo.BrowserLoadState.Loaded &&
                     sawChange != true && stablePolls >= 2 && elapsed >= minWait)
                 {
                     return new SettlePollResult(elapsed, true, false, navigated, titleAfter,
-                        loadState, budget.LoadingExtensions);
+                        loadState, budget.LoadingExtensions, windowScoped ? maxFraction : null);
                 }
             }
 
@@ -1367,7 +1434,7 @@ public static partial class PcTools
                 {
                     // Extended up to the hard cap and still loading: report unsettled.
                     return new SettlePollResult(elapsed, false, sawChange, navigated, titleAfter,
-                        loadState, budget.LoadingExtensions);
+                        loadState, budget.LoadingExtensions, windowScoped ? maxFraction : null);
                 }
                 // Loading just finished at the deadline: allow one confirmation poll so the
                 // settled frame is observed instead of reporting a freshly changed screen.
@@ -1378,7 +1445,7 @@ public static partial class PcTools
                     continue;
                 }
                 return new SettlePollResult(elapsed, false, sawChange, navigated, titleAfter,
-                    loadState, budget.LoadingExtensions);
+                    loadState, budget.LoadingExtensions, windowScoped ? maxFraction : null);
             }
         }
     }
@@ -1396,10 +1463,12 @@ public static partial class PcTools
     private static async Task<ToolResult> SettleAndScreenshotAsync(
         string resultText, string? region, ScreenFingerprint? baseline, CancellationToken cancellationToken,
         string? titleBefore = null, bool navigationPossible = false, bool reportNoChange = true,
-        ToolResult? semantics = null, IntPtr targetHandle = default, string? addressBefore = null)
+        ToolResult? semantics = null, IntPtr targetHandle = default, string? addressBefore = null,
+        IntPtr windowHandle = default, (int X, int Y)? pointer = null)
     {
         var note = "";
         bool? sawChange = null;
+        double? changedFraction = null;
         var settledEarly = false;
         var navigated = false;
         string? titleAfter = titleBefore;
@@ -1415,10 +1484,12 @@ public static partial class PcTools
                 var poll = await PollPageAsync(
                     region, SettleMotionWindow, SettleMaxExtension,
                     minWait: SettleMinWait, unchangedExitAfter: SettleMotionWindow,
-                    baseline, watchTitle: true, titleBefore, targetHandle, cancellationToken);
+                    baseline, watchTitle: true, titleBefore, targetHandle, cancellationToken,
+                    windowHandle: windowHandle);
                 elapsed = poll.Elapsed;
                 settledEarly = poll.SettledEarly;
                 sawChange = poll.SawChange;
+                changedFraction = poll.ChangedFraction;
                 navigated = poll.Navigated;
                 titleAfter = poll.TitleAfter;
                 loadState = poll.LoadState;
@@ -1444,16 +1515,18 @@ public static partial class PcTools
                 var poll = await PollPageAsync(
                     region, SettleMotionWindow, SettleMaxExtension,
                     minWait: SettleMinWait, unchangedExitAfter: SettleMotionWindow,
-                    baseline, watchTitle: false, titleBefore: null, targetHandle, cancellationToken);
+                    baseline, watchTitle: false, titleBefore: null, targetHandle, cancellationToken,
+                    windowHandle: windowHandle);
                 elapsed = poll.Elapsed;
                 settledEarly = poll.SettledEarly;
                 sawChange = poll.SawChange;
+                changedFraction = poll.ChangedFraction;
                 loadState = poll.LoadState;
                 loadingExtensions = poll.LoadingExtensions;
             }
 
             note = ActionChangeNote(sawChange, settledEarly, elapsed, navigated, titleAfter, reportNoChange,
-                navigationVerified, loadState, loadingExtensions);
+                navigationVerified, loadState, loadingExtensions, changedFraction);
         }
         catch (OperationCanceledException) { throw; }
         catch
@@ -1472,10 +1545,31 @@ public static partial class PcTools
         var mediaWatch = Stopwatch.StartNew();
         try
         {
-            var shot = await TakeScreenshotAsync(region);
-            image = shot.ImageDataUri;
-            viewId = shot.ViewId;
-            shotNote = $"A screenshot of the screen after the action is attached (view_id=\"{viewId}\"; pass it with mouse_move/click_at/scroll_at aimed from this image), so you can verify the result from it.";
+            if (windowHandle != IntPtr.Zero)
+            {
+                var windowShot = await CaptureWindowViewAsync(null, null, null, cancellationToken, explicitHandle: windowHandle, pointerMarker: pointer);
+                if (windowShot.ImageDataUri is not null)
+                {
+                    image = windowShot.ImageDataUri;
+                    viewId = windowShot.ViewId;
+                    shotNote = $"A screenshot of the window after the action is attached (view_id=\"{viewId}\"; pass it with mouse_move/click_at/scroll_at aimed from this image), so you can verify the result from it.";
+                    if (pointer is { } windowPointer && windowShot.Bounds.Contains(windowPointer.X, windowPointer.Y))
+                        shotNote += $" A red target ring in the image marks the pointer at screen ({windowPointer.X},{windowPointer.Y}); check the ring sits on the target before acting again.";
+                }
+                else
+                {
+                    shotNote = windowShot.Text;
+                }
+            }
+            else
+            {
+                var shot = await TakeScreenshotAsync(region, pointerMarker: pointer);
+                image = shot.ImageDataUri;
+                viewId = shot.ViewId;
+                shotNote = $"A screenshot of the screen after the action is attached (view_id=\"{viewId}\"; pass it with mouse_move/click_at/scroll_at aimed from this image), so you can verify the result from it.";
+                if (pointer is { } screenPointer && shot.ImageDataUri is not null && shot.ViewBounds.Contains(screenPointer.X, screenPointer.Y))
+                    shotNote += $" A red target ring in the image marks the pointer at screen ({screenPointer.X},{screenPointer.Y}); check the ring sits on the target before acting again.";
+            }
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
@@ -1526,11 +1620,21 @@ public static partial class PcTools
     }
 
     /// <summary>Human/model-facing summary of what a settle poll observed after an action.</summary>
+    internal static string FormatWindowChangeNote(double? changedFraction, bool? sawChange)
+    {
+        if (changedFraction is null) return "";
+        if (changedFraction > 0)
+            return $" Changed {changedFraction.Value * 100:0.0}% of the window's pixels.";
+        if (changedFraction == 0 && sawChange == false)
+            return " The window did not visibly change after this action: if you expected a change, take a zoomed screenshot of the target (view_id + crop_*) and check the coordinates before acting again.";
+        return "";
+    }
+
     private static string ActionChangeNote(
         bool? sawChange, bool settledEarly, TimeSpan elapsed, bool navigated, string? titleAfter,
         bool reportNoChange, bool? navigationVerified = null,
         BrowserPageInfo.BrowserLoadState loadState = BrowserPageInfo.BrowserLoadState.Unknown,
-        int loadingExtensions = 0)
+        int loadingExtensions = 0, double? changedFraction = null)
     {
         var seconds = $"{elapsed.TotalSeconds:0.#}";
         var loading = loadState == BrowserPageInfo.BrowserLoadState.Loading;
@@ -1572,7 +1676,7 @@ public static partial class PcTools
                 ? " (no visible pixel change after this action - changed=false is only a hint and does not prove failure; verify target-specific evidence before repeating it)."
                 : "";
         }
-        return core + loadSuffix;
+        return core + loadSuffix + (reportNoChange ? FormatWindowChangeNote(changedFraction, sawChange) : "");
     }
 
     /// <summary>
@@ -1832,6 +1936,9 @@ public static partial class PcTools
         return crop?.ToBounds(bounds) ?? bounds;
     }
 
+    /// <summary>The monitor region name ("primary"/"secondary"/…) a screen rectangle lies on, if any.</summary>
+    internal static string? RegionForBounds(System.Drawing.Rectangle bounds) => DisplayLayout.FindAt(bounds)?.MonitorNumber.ToString();
+
     /// <summary>Short label for a crop, for tool results/logs: "crop 750,100 250x120".</summary>
     public static string DescribeCrop(ScreenshotCrop crop) =>
         $"crop {crop.X:0},{crop.Y:0} {crop.Width:0}x{crop.Height:0}";
@@ -1842,8 +1949,8 @@ public static partial class PcTools
     /// longest side); without one the full monitor is downscaled to fit 1280px as before.
     /// </summary>
     public static Task<(string Text, string ImageDataUri, int Width, int Height, Rectangle ViewBounds, ScreenshotCrop? Crop, string ViewId, int NativeWidth, int NativeHeight, long EncodeMs)>
-        TakeScreenshotAsync(string? region, ScreenshotCrop? crop = null) =>
-        CaptureScreenshotAsync(region, crop, null);
+        TakeScreenshotAsync(string? region, ScreenshotCrop? crop = null, (int X, int Y)? pointerMarker = null) =>
+        CaptureScreenshotAsync(region, crop, null, pointerMarker);
 
     /// <summary>
     /// Captures the native monitor bitmap once, then produces either the overview
@@ -1853,7 +1960,7 @@ public static partial class PcTools
     /// bounds (chained zoom); the composed crop stays monitor-relative for geometry checks.
     /// </summary>
     internal static async Task<(string Text, string ImageDataUri, int Width, int Height, Rectangle ViewBounds, ScreenshotCrop? Crop, string ViewId, int NativeWidth, int NativeHeight, long EncodeMs)>
-        CaptureScreenshotAsync(string? region, ScreenshotCrop? crop, BrowserViewRecord? parent) =>
+        CaptureScreenshotAsync(string? region, ScreenshotCrop? crop, BrowserViewRecord? parent, (int X, int Y)? pointerMarker = null) =>
         await Task.Run(() =>
         {
             var effectiveRegion = parent is { } parentView
@@ -1932,6 +2039,12 @@ public static partial class PcTools
 
             try
             {
+                DrawNormalizedGrid(source);
+                if (pointerMarker is { } pointerMarkerPoint &&
+                    MapScreenPointToImage(viewBounds, source.Width, source.Height, pointerMarkerPoint.X, pointerMarkerPoint.Y) is { } mappedPointer)
+                {
+                    DrawPointerMarker(source, mappedPointer.X, mappedPointer.Y);
+                }
                 using var stream = new MemoryStream();
                 var encoder = ImageCodecInfo.GetImageEncoders().First(e => string.Equals(e.MimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase));
                 var parameters = new EncoderParameters(1);
@@ -1951,7 +2064,8 @@ public static partial class PcTools
                 string text;
                 var viewHint =
                     $" view_id=\"{view.ViewId}\": pass this exact view_id with mouse_move/click_at/scroll_at aimed from this image; " +
-                    "coordinates are normalized 0-1000 across this view (0,0 top-left). A newer screenshot/action image makes this view_id stale and it is rejected.";
+                    "coordinates are normalized 0-1000 across this view (0,0 top-left). A newer screenshot/action image makes this view_id stale and it is rejected. " +
+                    "The image carries a labelled 10x10 grid: lines mark normalized 100-900 (x labels along the top, y labels down the left).";
                 if (isCrop)
                 {
                     var zoom = effectiveCrop ?? ScreenshotCrop.FromBounds(monitorBounds, viewBounds);
@@ -1984,13 +2098,175 @@ public static partial class PcTools
                 cropped?.Dispose();
             }
         });
+
+    /// <summary>Result of a window-scoped screenshot: image (when captured) plus window metadata.</summary>
+    internal sealed record WindowCapture(
+        string Text, string? ImageDataUri, int Width, int Height, string? ViewId, string Region,
+        Rectangle Bounds, IntPtr WindowHandle, string Title, string Monitor, bool Minimized,
+        int NativeWidth, int NativeHeight, long EncodeMs);
+
+    /// <summary>
+    /// Plans the visible window rect and the captured view rect for a window screenshot.
+    /// A parent view chains the crop relative to the parent's bounds; otherwise the crop is
+    /// normalized over the window rect. Both are intersected with the on-screen window.
+    /// </summary>
+    internal static bool TryPlanWindowView(
+        Rectangle windowRect, Rectangle virtualScreen, ScreenshotCrop? crop, Rectangle? parentBounds,
+        out Rectangle visibleWindow, out Rectangle viewBounds, out string error)
+    {
+        visibleWindow = WindowTools.ClipToVirtualScreen(windowRect, virtualScreen);
+        viewBounds = Rectangle.Empty;
+        error = "";
+        if (visibleWindow.Width <= 0 || visibleWindow.Height <= 0)
+        {
+            error = "the window is off-screen";
+            return false;
+        }
+        if (parentBounds is { } pb)
+        {
+            viewBounds = crop is { } c ? c.ToBounds(pb) : pb;
+            viewBounds.Intersect(visibleWindow);
+        }
+        else if (crop is { } c2)
+        {
+            viewBounds = c2.ToBounds(windowRect);
+            viewBounds.Intersect(visibleWindow);
+        }
+        else
+        {
+            viewBounds = visibleWindow;
+        }
+        if (viewBounds.Width <= 0 || viewBounds.Height <= 0)
+        {
+            error = "the requested crop is outside the visible window";
+            return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Captures a window's on-screen rectangle (or a crop of it) as a window-scoped view:
+    /// coordinates are normalized 0-1000 across the returned image and the view is anchored
+    /// to the window's visible screen rect so it is refused when the window moves/resizes.
+    /// Minimized, off-screen, missing or bad-crop windows return text only (no image).
+    /// </summary>
+    internal static async Task<WindowCapture> CaptureWindowViewAsync(
+        string? windowSpec, ScreenshotCrop? crop, BrowserViewRecord? parent,
+        CancellationToken cancellationToken = default, IntPtr explicitHandle = default,
+        (int X, int Y)? pointerMarker = null)
+    {
+        var spec = windowSpec?.Trim();
+        IntPtr handle;
+        if (explicitHandle != IntPtr.Zero)
+            handle = explicitHandle;
+        else if (parent is { WindowScoped: true } pw)
+            handle = pw.WindowHandle;
+        else if (string.IsNullOrEmpty(spec) ||
+                 spec.Equals("task", StringComparison.OrdinalIgnoreCase) ||
+                 spec.Equals("target", StringComparison.OrdinalIgnoreCase))
+            handle = ResolveTaskWindowHandle();
+        else if (spec.Equals("active", StringComparison.OrdinalIgnoreCase) ||
+                 spec.Equals("foreground", StringComparison.OrdinalIgnoreCase))
+            handle = WindowTools.ForegroundHandle();
+        else
+            handle = WindowTools.FindWindow(spec)?.Handle ?? IntPtr.Zero;
+
+        var target = WindowTools.DescribeTarget(handle);
+        if (target is null)
+        {
+            return new WindowCapture(
+                $"Error: window \"{windowSpec}\" was not found (it may be closed). Use list_windows to see open windows.",
+                null, 0, 0, null, "", Rectangle.Empty, handle, "", "", false, 0, 0, 0);
+        }
+        if (target.Minimized)
+        {
+            var restore = target.RestoreBounds;
+            return new WindowCapture(
+                $"Window \"{target.Title}\" ({target.ProcessName}) is minimized on {target.Monitor}; it restores at {restore.X},{restore.Y} {restore.Width}x{restore.Height}. It cannot be scanned while minimized: call activate_window \"{target.Title}\", then screenshot window=\"task\".",
+                null, 0, 0, null, target.Region, Rectangle.Empty, handle, target.Title, target.Monitor, true, 0, 0, 0);
+        }
+        if (!TryPlanWindowView(target.Bounds, SystemInformation.VirtualScreen, crop, parent?.Bounds,
+                out var visibleWindow, out var bounds, out var planError))
+        {
+            return new WindowCapture(
+                $"Window \"{target.Title}\": {planError}.",
+                null, 0, 0, null, target.Region, Rectangle.Empty, handle, target.Title, target.Monitor, false, 0, 0, 0);
+        }
+
+        return await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var cap = VisionOverviewMaxSide;
+            var nativeFull = VisionNativeFullMonitor;
+            var nativeW = Math.Max(1, bounds.Width);
+            var nativeH = Math.Max(1, bounds.Height);
+            Bitmap? resized = null;
+            try
+            {
+                using var native = new Bitmap(nativeW, nativeH);
+                using (var graphics = Graphics.FromImage(native))
+                {
+                    graphics.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+                }
+                var isCrop = crop is not null || parent is not null;
+                var size = isCrop
+                    ? ComputeCropSize(nativeW, nativeH, cap)
+                    : ComputeOverviewSize(nativeW, nativeH, cap, nativeFull);
+                Bitmap source;
+                if (size.Width != nativeW || size.Height != nativeH)
+                {
+                    resized = new Bitmap(size.Width, size.Height);
+                    using var g = Graphics.FromImage(resized);
+                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.Bilinear;
+                    g.DrawImage(native, 0, 0, resized.Width, resized.Height);
+                    source = resized;
+                }
+                else
+                {
+                    source = native;
+                }
+                DrawNormalizedGrid(source);
+                if (pointerMarker is { } pointerMarkerPoint &&
+                    MapScreenPointToImage(bounds, source.Width, source.Height, pointerMarkerPoint.X, pointerMarkerPoint.Y) is { } mappedPointer)
+                {
+                    DrawPointerMarker(source, mappedPointer.X, mappedPointer.Y);
+                }
+                using var stream = new MemoryStream();
+                var encoder = ImageCodecInfo.GetImageEncoders().First(e => string.Equals(e.MimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase));
+                var parameters = new EncoderParameters(1);
+                parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 65L);
+                var encodeWatch = System.Diagnostics.Stopwatch.StartNew();
+                source.Save(stream, encoder, parameters);
+                encodeWatch.Stop();
+                var encodeMs = encodeWatch.ElapsedMilliseconds;
+                var dataUri = "data:image/jpeg;base64," + Convert.ToBase64String(stream.ToArray());
+                ImageCostRegistry.Register(dataUri, source.Width, source.Height);
+                var view = RegisterScreenshotView(target.Region, crop, bounds, parent?.ViewId,
+                    windowScoped: true, windowHandle: handle, windowAnchorBounds: visibleWindow);
+                var sb = new StringBuilder();
+                sb.Append($"Screenshot of window \"{target.Title}\" ({target.ProcessName}) on {target.Monitor}: window at screen ({target.Bounds.Left},{target.Bounds.Top}) size {target.Bounds.Width}x{target.Bounds.Height}, visible {visibleWindow.Width}x{visibleWindow.Height}, shown {source.Width}x{source.Height} (native {nativeW}x{nativeH}). view_id=\"{view.ViewId}\": pass this exact view_id with mouse_move/click_at/scroll_at aimed from this image; coordinates are normalized 0-1000 across this window image (0,0 = window top-left). The image carries a labelled 10x10 grid: lines mark normalized 100-900 (x labels along the top, y labels down the left). A newer screenshot/action image makes this view_id stale and it is rejected. If the window is moved, resized or maximized (even onto another monitor) after this screenshot, clicks/scrolls aimed from this view_id are automatically re-mapped onto the window's new position, so the same relative spot (button) is still hit and the result names the window's current monitor. If the window is minimized or closed the action is refused - restore it and take a fresh window screenshot.");
+                var zoom = crop is not null || parent is not null
+                    ? ScreenshotCrop.FromBounds(target.Bounds, bounds)
+                    : (ScreenshotCrop?)null;
+                if (zoom is { } z)
+                    sb.Append($" Zoomed window view: crop_x={z.X:0}, crop_y={z.Y:0}, crop_width={z.Width:0}, crop_height={z.Height:0} of the window (omit crop_* when you pass this view_id).");
+                return new WindowCapture(sb.ToString(), dataUri, source.Width, source.Height, view.ViewId,
+                    target.Region, bounds, handle, target.Title, target.Monitor, false, nativeW, nativeH, encodeMs);
+            }
+            finally
+            {
+                resized?.Dispose();
+            }
+        });
+    }
+
     /// <summary>
     /// Moves the cursor to a normalized point in the view WITHOUT clicking, then returns a
     /// settled screenshot with a fresh view_id so the model can inspect the placement and
     /// use that view_id for click_at. Placement is read back; failure returns the actual
     /// error and reports Dispatched=false.
     /// </summary>
-    public static async Task<ToolResult> MoveCursorAsync(double x, double y, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null)
+    public static async Task<ToolResult> MoveCursorAsync(double x, double y, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null, IntPtr observedWindow = default)
     {
         if (double.IsNaN(x) || double.IsNaN(y) || x < 0 || x > 1000 || y < 0 || y > 1000)
         {
@@ -1998,14 +2274,10 @@ public static partial class PcTools
                 Dispatched: false, InputApplied: false);
         }
 
-        var bounds = GetViewBounds(region, crop);
-        if (storedViewBounds is { } storedBounds &&
-            !BrowserViewGeometry.BoundsMatch(storedBounds, bounds))
+        if (!BrowserViewGeometry.TryResolveDispatchBounds(storedViewBounds, GetViewBounds(region, crop), observedWindow != IntPtr.Zero, out var bounds, out var boundsError))
         {
-            return new ToolResult(BrowserViewGeometry.GeometryChangedError(null),
-                Dispatched: false, InputApplied: false);
+            return new ToolResult(boundsError, Dispatched: false, InputApplied: false);
         }
-        if (storedViewBounds is { } pinnedBounds) bounds = pinnedBounds;
         var (px, py) = MapNormalizedToScreen(x, y, bounds);
         var targetHandle = ResolveActionTargetHandle(WindowTools.FindWindowAtPoint(px, py)?.Handle ?? IntPtr.Zero);
 
@@ -2037,10 +2309,11 @@ public static partial class PcTools
 
         return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken,
             navigationPossible: false, reportNoChange: false,
-            semantics: new ToolResult("", InputApplied: true, Dispatched: true), targetHandle: targetHandle);
+            semantics: new ToolResult("", InputApplied: true, Dispatched: true), targetHandle: targetHandle,
+            pointer: (px, py));
     }
 
-    public static async Task<ToolResult> ClickAtAsync(double x, double y, string? button, bool doubleClick, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null)
+    public static async Task<ToolResult> ClickAtAsync(double x, double y, string? button, bool doubleClick, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null, IntPtr observedWindow = default)
     {
         if (double.IsNaN(x) || double.IsNaN(y) || x < 0 || x > 1000 || y < 0 || y > 1000)
         {
@@ -2048,16 +2321,12 @@ public static partial class PcTools
                 Dispatched: false, InputApplied: false);
         }
 
-        var bounds = GetViewBounds(region, crop);
-        if (storedViewBounds is { } storedBounds &&
-            !BrowserViewGeometry.BoundsMatch(storedBounds, bounds))
-        {
-            return new ToolResult(BrowserViewGeometry.GeometryChangedError(null),
-                Dispatched: false, InputApplied: false);
-        }
         // Dispatch maps through the exact same bounds validated/resolved for the view and
         // checked by the target/chrome guards (never a recomputed different region).
-        if (storedViewBounds is { } pinnedBounds) bounds = pinnedBounds;
+        if (!BrowserViewGeometry.TryResolveDispatchBounds(storedViewBounds, GetViewBounds(region, crop), observedWindow != IntPtr.Zero, out var bounds, out var boundsError))
+        {
+            return new ToolResult(boundsError, Dispatched: false, InputApplied: false);
+        }
         var (px, py) = MapNormalizedToScreen(x, y, bounds);
 
         var btn = (button ?? "").Trim().ToLowerInvariant();
@@ -2069,13 +2338,25 @@ public static partial class PcTools
         // whatever happened to be foreground: a foreground switch is not navigation.
         var pointWindow = WindowTools.FindWindowAtPoint(px, py)?.Handle ?? IntPtr.Zero;
         var targetHandle = ResolveActionTargetHandle(pointWindow);
+        var observeHandle = observedWindow != IntPtr.Zero && WindowTools.FindWindowByHandle(observedWindow) is not null
+            ? observedWindow
+            : pointWindow != IntPtr.Zero && WindowTools.FindWindowByHandle(pointWindow) is not null
+                ? pointWindow
+                : targetHandle != IntPtr.Zero && WindowTools.FindWindowByHandle(targetHandle) is not null
+                    ? targetHandle
+                    : IntPtr.Zero;
         var titleBefore = targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
         var addressBefore = await ReadTargetAddressAsync(targetHandle, cancellationToken);
 
         // Baseline frame before the click, so the settle poll below can tell the
         // click's effect (a change, then stillness) from a screen that never moved.
         ScreenFingerprint? baseline = null;
-        try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+        try
+        {
+            baseline = await Task.Run(() => observeHandle != IntPtr.Zero
+                ? CaptureWindowFingerprint(observeHandle)
+                : CaptureScreenFingerprint(region), cancellationToken);
+        }
         catch (OperationCanceledException) { throw; }
         catch { /* settling just falls back to the timed poll */ }
 
@@ -2110,7 +2391,8 @@ public static partial class PcTools
         // screenshot, which also clears any zoom the click was aimed from).
         var clickSemantics = new ToolResult("", InputApplied: true, Dispatched: true);
         return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken, titleBefore,
-            navigationPossible: true, semantics: clickSemantics, targetHandle: targetHandle, addressBefore: addressBefore);
+            navigationPossible: true, semantics: clickSemantics, targetHandle: targetHandle, addressBefore: addressBefore,
+            windowHandle: observeHandle, pointer: (px, py));
     }
 
     public static string TypeText(string? text)
@@ -2235,7 +2517,7 @@ public static partial class PcTools
         var titleBefore = targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
         var addressBeforeAction = await ReadTargetAddressAsync(targetHandle, cancellationToken);
         ScreenFingerprint? initialBaseline = null;
-        try { initialBaseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+        try { initialBaseline = await Task.Run(() => targetHandle != IntPtr.Zero ? CaptureWindowFingerprint(targetHandle) : CaptureScreenFingerprint(region), cancellationToken); }
         catch (OperationCanceledException) { throw; }
         catch { /* settle falls back to the timed poll */ }
 
@@ -2262,7 +2544,7 @@ public static partial class PcTools
                 shortcutText, region, initialBaseline, cancellationToken, titleBefore,
                 navigationPossible: IsNavigationKey(shortcut), reportNoChange: false,
                 semantics: new ToolResult("", InputApplied: true, Dispatched: true), targetHandle: targetHandle,
-                addressBefore: addressBeforeAction);
+                addressBefore: addressBeforeAction, windowHandle: targetHandle);
         }
 
         // Backward-compatible target="any" for non-browser apps keeps the original direct
@@ -2291,7 +2573,7 @@ public static partial class PcTools
             var legacyText = $"Typed {(text ?? "").Length} characters.";
             if (submit)
             {
-                try { initialBaseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+                try { initialBaseline = await Task.Run(() => targetHandle != IntPtr.Zero ? CaptureWindowFingerprint(targetHandle) : CaptureScreenFingerprint(region), cancellationToken); }
                 catch (OperationCanceledException) { throw; }
                 catch { /* settle falls back */ }
                 var enterResult = KeyPressDetailed("enter");
@@ -2318,7 +2600,8 @@ public static partial class PcTools
             return await SettleAndScreenshotAsync(
                 legacyText, region, initialBaseline, cancellationToken, titleBefore,
                 navigationPossible: false, reportNoChange: false,
-                semantics: legacySemantics, targetHandle: targetHandle, addressBefore: addressBeforeAction);
+                semantics: legacySemantics, targetHandle: targetHandle, addressBefore: addressBeforeAction,
+                windowHandle: targetHandle);
         }
 
         // Browser/site typing runs through the fail-safe flow: target validation before
@@ -2330,7 +2613,7 @@ public static partial class PcTools
         var autoFocused = target != BrowserTypingTarget.AddressBar &&
                           await TryAutoFocusPageFieldAsync(targetHandle, cancellationToken);
         var flow = await BrowserTypingFlow.TypeAndMaybeSubmitAsync(
-            RealBrowserUiBackend.Instance, ScreenBaselineFrameProvider.Instance,
+            RealBrowserUiBackend.Instance, new ScreenBaselineFrameProvider(targetHandle),
             targetHandle, text ?? "", region, target, submit, cancellationToken);
         var semantics = new ToolResult("",
             InputApplied: flow.InputApplied,
@@ -2369,7 +2652,8 @@ public static partial class PcTools
             resultText, region, settleBaseline, cancellationToken, titleBefore,
             navigationPossible: navigationPossible,
             reportNoChange: submit ? !navigationPossible : false,
-            semantics: semantics, targetHandle: targetHandle, addressBefore: addressBeforeAction);
+            semantics: semantics, targetHandle: targetHandle, addressBefore: addressBeforeAction,
+            windowHandle: targetHandle);
     }
 
     /// <summary>True for explicit key notation like "ctrl+a", "ctrl+shift+t" or "alt+Tab" (not plain words).</summary>
@@ -2524,7 +2808,7 @@ public static partial class PcTools
         var titleBefore = targetHandle != IntPtr.Zero ? WindowTools.TitleByHandle(targetHandle) : "";
         var addressBeforeAction = await ReadTargetAddressAsync(targetHandle, cancellationToken);
         ScreenFingerprint? baseline = null;
-        try { baseline = await Task.Run(() => CaptureScreenFingerprint(region), cancellationToken); }
+        try { baseline = await Task.Run(() => targetHandle != IntPtr.Zero ? CaptureWindowFingerprint(targetHandle) : CaptureScreenFingerprint(region), cancellationToken); }
         catch (OperationCanceledException) { throw; }
         catch { /* settle falls back to the timed poll */ }
 
@@ -2549,12 +2833,12 @@ public static partial class PcTools
                 "or use open_url - this key press alone did not navigate.",
                 region, baseline, cancellationToken, titleBefore,
                 navigationPossible: true, reportNoChange: false, semantics: keySemantics, targetHandle: targetHandle,
-                addressBefore: addressBeforeAction);
+                addressBefore: addressBeforeAction, windowHandle: targetHandle);
         }
 
         return await SettleAndScreenshotAsync(pressed, region, baseline, cancellationToken, titleBefore,
             navigationPossible: true, semantics: keySemantics, targetHandle: targetHandle,
-            addressBefore: addressBeforeAction);
+            addressBefore: addressBeforeAction, windowHandle: targetHandle);
     }
 
     /// <summary>
@@ -2654,7 +2938,7 @@ public static partial class PcTools
         return true;
     }
 
-    public static async Task<ToolResult> ScrollAtAsync(double x, double y, double deltaY, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null)
+    public static async Task<ToolResult> ScrollAtAsync(double x, double y, double deltaY, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null, IntPtr observedWindow = default)
     {
         if (double.IsNaN(x) || double.IsNaN(y) || x < 0 || x > 1000 || y < 0 || y > 1000)
         {
@@ -2668,14 +2952,10 @@ public static partial class PcTools
         }
 
         var steps = (int)Math.Clamp(Math.Round(deltaY), -50, 50);
-        var bounds = GetViewBounds(region, crop);
-        if (storedViewBounds is { } storedBounds &&
-            !BrowserViewGeometry.BoundsMatch(storedBounds, bounds))
+        if (!BrowserViewGeometry.TryResolveDispatchBounds(storedViewBounds, GetViewBounds(region, crop), observedWindow != IntPtr.Zero, out var bounds, out var boundsError))
         {
-            return new ToolResult(BrowserViewGeometry.GeometryChangedError(null),
-                Dispatched: false, InputApplied: false);
+            return new ToolResult(boundsError, Dispatched: false, InputApplied: false);
         }
-        if (storedViewBounds is { } pinnedBounds) bounds = pinnedBounds;
         var (px, py) = MapNormalizedToScreen(x, y, bounds);
         var targetHandle = ResolveActionTargetHandle(WindowTools.FindWindowAtPoint(px, py)?.Handle ?? IntPtr.Zero);
 
@@ -2706,7 +2986,8 @@ public static partial class PcTools
         }
 
         return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken,
-            semantics: new ToolResult("", InputApplied: true, Dispatched: true), targetHandle: targetHandle);
+            semantics: new ToolResult("", InputApplied: true, Dispatched: true), targetHandle: targetHandle,
+            pointer: (px, py));
     }
 
     // Win32 input ----------------------------------------------------------
@@ -2781,28 +3062,38 @@ public static partial class PcTools
     /// <summary>
     /// Places the cursor at the exact screen pixel and reads it back. A failed placement or
     /// readback mismatch returns Placed=false with the actual error; callers must send no
-    /// mouse input in that case (never click at the old cursor position).
+    /// mouse input in that case (never click at the old cursor position). A readback mismatch
+    /// is retried a bounded number of times because a physical mouse move can race the placement.
     /// </summary>
     internal static BrowserCursorPlacement TryPlaceCursorCore(int x, int y)
     {
+        const int maxAttempts = 3;
         try
         {
-            if (!SetCursorPos(x, y))
+            POINT point = default;
+            for (var attempt = 1; attempt <= maxAttempts; attempt++)
             {
-                var error = Marshal.GetLastWin32Error();
-                return new BrowserCursorPlacement(false, x, y, $"SetCursorPos({x},{y}) failed (Win32 error {error})");
+                if (!SetCursorPos(x, y))
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    return new BrowserCursorPlacement(false, x, y, $"SetCursorPos({x},{y}) failed (Win32 error {error})");
+                }
+                if (!GetCursorPos(out point))
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    return new BrowserCursorPlacement(false, x, y, $"GetCursorPos failed (Win32 error {error})");
+                }
+                if (point.X == x && point.Y == y)
+                {
+                    return new BrowserCursorPlacement(true, point.X, point.Y, null);
+                }
+                if (attempt < maxAttempts)
+                {
+                    Thread.Sleep(20);
+                }
             }
-            if (!GetCursorPos(out var point))
-            {
-                var error = Marshal.GetLastWin32Error();
-                return new BrowserCursorPlacement(false, x, y, $"GetCursorPos failed (Win32 error {error})");
-            }
-            if (point.X != x || point.Y != y)
-            {
-                return new BrowserCursorPlacement(false, point.X, point.Y,
-                    $"cursor readback is at ({point.X},{point.Y}) instead of requested ({x},{y})");
-            }
-            return new BrowserCursorPlacement(true, point.X, point.Y, null);
+            return new BrowserCursorPlacement(false, point.X, point.Y,
+                $"cursor readback is at ({point.X},{point.Y}) instead of requested ({x},{y})");
         }
         catch (Exception ex)
         {

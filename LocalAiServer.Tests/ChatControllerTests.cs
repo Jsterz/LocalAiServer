@@ -300,6 +300,56 @@ public sealed class ChatControllerTests
     }
 
     [Fact]
+    public void TrimToLatestCompleteSentences_DropsTrailingIncompleteFragments()
+    {
+        Assert.Equal("", ChatController.TrimToLatestCompleteSentences("Found the website, will now "));
+        Assert.Equal("First done.", ChatController.TrimToLatestCompleteSentences("First done. Found the site, will now "));
+        Assert.Equal("A. B.", ChatController.TrimToLatestCompleteSentences("A. B. C"));
+        Assert.Equal("B. C.", ChatController.TrimToLatestCompleteSentences("A. B. C."));
+        Assert.Equal("B.", ChatController.TrimToLatestCompleteSentences("A. B. C", 1));
+        Assert.Equal("Second one.\n\nThird one.",
+            ChatController.TrimToLatestCompleteSentences("First one.\n\nSecond one.\n\nThird one."));
+        Assert.Equal("First.", ChatController.TrimToLatestCompleteSentences("First.\n\nFound the site, will now "));
+        Assert.Equal("done something.\n\ndoing something...",
+            ChatController.TrimToLatestCompleteSentences("done something.\n\ndoing something..."));
+        Assert.Equal("First.\n\nThird.", ChatController.TrimToLatestCompleteSentences("First.\n\nSecond\n\nThird."));
+        Assert.Equal("Third.", ChatController.TrimToLatestCompleteSentences("First.\n\nSecond\n\nThird.", 1));
+        Assert.Equal("", ChatController.TrimToLatestCompleteSentences("   "));
+        Assert.Equal("", ChatController.TrimToLatestCompleteSentences("no punctuation yet"));
+        Assert.Equal("", ChatController.TrimToLatestCompleteSentences(null));
+    }
+
+    [Fact]
+    public void FormatAssistantDisplayText_ShowsOnlyCompleteSentencesAfterTools()
+    {
+        // Plain chat streams the raw partial text unchanged.
+        Assert.Equal("still streaming", ChatController.FormatAssistantDisplayText(
+            "still streaming", usedTools: false, hasToolBoundary: false, lastToolBoundary: 0, previousText: null));
+
+        // A tool task with a complete sentence shows only complete sentences.
+        Assert.Equal("Let me check the settings.", ChatController.FormatAssistantDisplayText(
+            "Let me check the settings. Opening the panel now",
+            usedTools: true, hasToolBoundary: false, lastToolBoundary: 0, previousText: "Earlier."));
+
+        // A post-tool round with only an incomplete fragment keeps the previous display.
+        Assert.Equal("Earlier.", ChatController.FormatAssistantDisplayText(
+            "Opening the panel now",
+            usedTools: true, hasToolBoundary: true, lastToolBoundary: 0, previousText: "Earlier."));
+
+        // With no tool boundary, an empty complete result must not fall back to previousText.
+        Assert.Equal("", ChatController.FormatAssistantDisplayText(
+            "no punctuation yet", usedTools: true, hasToolBoundary: false, lastToolBoundary: 0,
+            previousText: "Old complete."));
+
+        // Full builder text: after the boundary only the current round's complete sentences show.
+        const string builder = "Let me check the settings.\u001E I opened the panel. Now checking";
+        var boundary = builder.IndexOf('\u001E');
+        Assert.Equal("I opened the panel.", ChatController.FormatAssistantDisplayText(
+            builder, usedTools: true, hasToolBoundary: true, lastToolBoundary: boundary,
+            previousText: "Let me check the settings."));
+    }
+
+    [Fact]
     public void NormalizeDashCharacters_ReplacesEmAndEnDashes()
     {
         Assert.Equal("098abc - the key was shared earlier.",

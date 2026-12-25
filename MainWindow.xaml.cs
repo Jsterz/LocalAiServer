@@ -1156,9 +1156,9 @@ public partial class MainWindow : Window
     private void UpdateWebChatServer()
     {
         var settings = _settingsService.Settings;
-        if (settings.WebChatEnabled && settings.WebChatUseHttps) EnsureLocalCaTrustedOnce();
+        if ((settings.WebChatEnabled || settings.ExternalApiEnabled) && settings.WebChatUseHttps) EnsureLocalCaTrustedOnce();
 
-        if (settings.WebChatEnabled)
+        if (settings.WebChatEnabled || settings.ExternalApiEnabled)
         {
             if (!_webChat.TryStart(settings.WebChatPort, out var error))
             {
@@ -1210,14 +1210,17 @@ public partial class MainWindow : Window
         AllowFirewallBtn.IsEnabled = true;
 
         var url = _webChat.IsRunning ? _webChat.Url : null;
-        if (url is null)
-        {
-            WebChatText.Visibility = Visibility.Collapsed;
-            return;
-        }
+        ExternalApiUrlText.Text = url is null ? "Server not running" : url + "/v1";
 
-        WebChatText.Text = "Network chat: " + url;
-        WebChatText.Visibility = Visibility.Visible;
+        var tokenSet = !string.IsNullOrWhiteSpace(settings.LocalApiToken);
+        ExternalApiStatusText.Text = $"Model: {GetModelNameForChat()} · API key: " +
+            (tokenSet ? "set" : "not set (anyone on the LAN can connect)");
+
+        var parts = new List<string>();
+        if (url is not null && settings.WebChatEnabled) parts.Add("Network chat: " + url);
+        if (url is not null && settings.ExternalApiEnabled) parts.Add("External API: " + url + "/v1");
+        WebChatText.Text = string.Join(" · ", parts);
+        WebChatText.Visibility = parts.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>
@@ -1410,6 +1413,7 @@ public partial class MainWindow : Window
 
     private void ModelCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        UpdateWebChatUi();
         UpdateModelPlaceholder();
         UpdateNoModelBanner();
 
@@ -2919,6 +2923,8 @@ public partial class MainWindow : Window
         AutoCheckUpdatesCheck.IsChecked = settings.AutoCheckUpdatesOnStartup;
         WebChatEnabledCheck.IsChecked = settings.WebChatEnabled;
         WebChatPortBox.Text = settings.WebChatPort.ToString(CultureInfo.InvariantCulture);
+        ExternalApiEnabledCheck.IsChecked = settings.ExternalApiEnabled;
+        LocalApiTokenBox.Text = settings.LocalApiToken ?? "";
 
         _capturingHotkey = false;
         _currentHotkey = settings.QuickChatHotkey ?? "";
@@ -3370,12 +3376,6 @@ public partial class MainWindow : Window
             // refresh the picker so the first installed engine is selected).
             SyncDetectedEngineSelection();
         }
-        if (remote && _server.State is ServerState.Running or ServerState.Starting)
-        {
-            AppendLog("[app] Remote mode selected: stopping the local engine (switch back to Local engine to use it again).");
-            _ = StopServerFromTrayAsync();
-        }
-
         UpdateAiSourceUi();
         UpdateEngineAvailabilityUi();
         _ = RefreshModelsAsync();
@@ -3493,6 +3493,7 @@ public partial class MainWindow : Window
             _settingsService.Save();
             UpdateServerUi();
             _chatController.RefreshAvailability();
+            UpdateWebChatUi();
         }
     }
 
@@ -3543,6 +3544,7 @@ public partial class MainWindow : Window
             }
             _settingsService.Save();
             PopulateRemoteModelCombo(models, settings.RemoteModel);
+            UpdateWebChatUi();
             RemoteStatusText.Text = testOnly
                 ? $"OK: {models.Count} models in {stopwatch.ElapsedMilliseconds} ms."
                 : $"Loaded {models.Count} models.";
@@ -3576,12 +3578,28 @@ public partial class MainWindow : Window
         settings.BypassToolConfirmations = BypassConfirmationsCheck.IsChecked == true;
         settings.AutoCheckUpdatesOnStartup = AutoCheckUpdatesCheck.IsChecked == true;
         settings.WebChatEnabled = WebChatEnabledCheck.IsChecked == true;
+        settings.ExternalApiEnabled = ExternalApiEnabledCheck.IsChecked == true;
 
         _settingsService.Save();
         StartupManager.Apply(settings.RunAtStartup);
         UpdateWebChatServer();
         // Always on top applies immediately.
         UpdateTaskTopmost();
+    }
+
+    private void LocalApiTokenBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_loadingSettings) return;
+
+        var settings = _settingsService.Settings;
+        var token = LocalApiTokenBox.Text.Trim();
+        LocalApiTokenBox.Text = token;
+        if (!string.Equals(settings.LocalApiToken, token, StringComparison.Ordinal))
+        {
+            settings.LocalApiToken = token;
+            _settingsService.Save();
+        }
+        UpdateWebChatUi();
     }
 
     /// <summary>Applies the "Always on top" preference to every app window.</summary>
@@ -4310,6 +4328,7 @@ public partial class MainWindow : Window
         settings.BypassToolConfirmations = defaults.BypassToolConfirmations;
         settings.AutoCheckUpdatesOnStartup = defaults.AutoCheckUpdatesOnStartup;
         settings.WebChatEnabled = defaults.WebChatEnabled;
+        settings.ExternalApiEnabled = defaults.ExternalApiEnabled;
         settings.WebChatLoopbackOnly = defaults.WebChatLoopbackOnly;
         settings.WebChatUseHttps = defaults.WebChatUseHttps;
         settings.LocalApiToken = defaults.LocalApiToken;
@@ -4361,6 +4380,7 @@ public partial class MainWindow : Window
             // key/cert files) so it must be generated and trusted again on next startup.
             // Keep the one-time trust flag set so this session does not immediately re-add it.
             _localCaTrustChecked = true;
+            _webChat.Stop();
             try
             {
                 if (LocalCertificateAuthority.ClearDefaultForCurrentUser(out var caError))
@@ -4383,7 +4403,9 @@ public partial class MainWindow : Window
         RefreshEngineInstallUi();
         _ = RefreshModelsAsync();
         UpdateServerUi();
-        UpdateWebChatServer();
+        // After clearing the trusted CA, do not restart the HTTPS listener/CA in this
+        // session (the trust flag suppresses re-trusting); leave it stopped until next startup.
+        if (clearPermissions) UpdateWebChatUi(); else UpdateWebChatServer();
         _ = Task.Run(() => _resources.ReloadAsync(settings.ResourcesFolder, AppendLog));
         AppendLog(clearPermissions
             ? "[app] Settings restored to defaults and Windows permissions cleared. Restart the server to apply server changes."

@@ -447,6 +447,16 @@ public sealed class WebChatServer : IDisposable
         var clientId = headers.TryGetValue("X-Client-Id", out var cid) ? cid : "";
         var session = AppStatusService.WebSessionSeen(clientId, clientIp, userAgent);
 
+        if (method != "OPTIONS")
+        {
+            var disabledReason = RouteDisabledReason(_settingsProvider(), path);
+            if (disabledReason is not null)
+            {
+                await WriteJsonErrorAsync(stream, 404, disabledReason);
+                return;
+            }
+        }
+
         switch ((method, path.ToLowerInvariant()))
         {
             case ("GET", "/"):
@@ -538,48 +548,84 @@ public sealed class WebChatServer : IDisposable
                     break;
                 }
 
-                if (OpenAiApiHandler.WantsStream(body))
-                {
-                    OpenAiApiHandler.OpenAiResult? streamResult;
-                    try
-                    {
-                        streamResult = await _openAiApi.StreamChatCompletionsAsync(
-                            body, authorization, settingsNow, SafeTarget(), _log,
-                            ct => WriteSseHeadersAsync(stream, ct),
-                            (data, ct) => WriteChunkAsync(stream, data, ct),
-                            serverToken);
-                    }
-                    catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
-                    {
-                        return;
-                    }
-
-                    if (streamResult is not null)
-                    {
-                        await WriteJsonAsync(stream, streamResult.Status, streamResult.Payload);
-                    }
-                    break;
-                }
-
-                OpenAiApiHandler.OpenAiResult result;
+                var gateAcquired = false;
                 try
                 {
-                    result = await _openAiApi.ChatCompletionsAsync(
-                        body, authorization, settingsNow, SafeTarget(), _log, serverToken);
+                    await _generationGate.WaitAsync(serverToken);
+                    gateAcquired = true;
                 }
                 catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
                 {
                     return;
                 }
-                catch (OperationCanceledException ex)
+
+                try
                 {
-                    _log($"[app] OpenAI API model request timed out or was cancelled: {ex.Message}");
-                    await WriteJsonErrorAsync(stream, 504, "Model request timed out or was cancelled.");
+                    if (OpenAiApiHandler.WantsStream(body))
+                    {
+                        OpenAiApiHandler.OpenAiResult? streamResult;
+                        try
+                        {
+                            streamResult = await _openAiApi.StreamChatCompletionsAsync(
+                                body, authorization, settingsNow, SafeTarget(), _log,
+                                ct => WriteSseHeadersAsync(stream, ct),
+                                (data, ct) => WriteChunkAsync(stream, data, ct),
+                                serverToken);
+                        }
+                        catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+
+                        if (streamResult is not null)
+                        {
+                            await WriteJsonAsync(stream, streamResult.Status, streamResult.Payload);
+                        }
+                        else
+                        {
+                            try
+                            {
+                                await WriteFinalChunkAsync(stream, serverToken);
+                            }
+                            catch (IOException)
+                            {
+                                // Client already gone.
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                // Client or server went away.
+                            }
+                        }
+                        break;
+                    }
+
+                    OpenAiApiHandler.OpenAiResult result;
+                    try
+                    {
+                        result = await _openAiApi.ChatCompletionsAsync(
+                            body, authorization, settingsNow, SafeTarget(), _log, serverToken);
+                    }
+                    catch (OperationCanceledException) when (serverToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (OperationCanceledException ex)
+                    {
+                        _log($"[app] OpenAI API model request timed out or was cancelled: {ex.Message}");
+                        await WriteJsonErrorAsync(stream, 504, "Model request timed out or was cancelled.");
+                        break;
+                    }
+
+                    await WriteJsonAsync(stream, result.Status, result.Payload);
                     break;
                 }
-
-                await WriteJsonAsync(stream, result.Status, result.Payload);
-                break;
+                finally
+                {
+                    if (gateAcquired)
+                    {
+                        _generationGate.Release();
+                    }
+                }
             }
 
             case ("OPTIONS", _):
@@ -801,6 +847,30 @@ public sealed class WebChatServer : IDisposable
             AppStatusService.WebGenerationEnded(clientId);
             _generationGate.Release();
         }
+    }
+
+    /// <summary>
+    /// Returns why <paramref name="path"/> is disabled by the current settings, or null when
+    /// the route is allowed (including shared routes such as /ca.cer and /health).
+    /// </summary>
+    internal static string? RouteDisabledReason(AppSettings settings, string path)
+    {
+        var normalized = path.ToLowerInvariant();
+        if (!settings.ExternalApiEnabled && normalized is "/v1/models" or "/v1/chat/completions")
+        {
+            return "External API is disabled.";
+        }
+        if (!settings.WebChatEnabled && normalized is "/" or "/index.html" or "/api/status" or "/api/chat")
+        {
+            return "Network chat is disabled.";
+        }
+        return null;
+    }
+
+    internal static async Task WriteFinalChunkAsync(Stream stream, CancellationToken cancellationToken = default)
+    {
+        await stream.WriteAsync(FinalChunkBytes, cancellationToken);
+        await stream.FlushAsync(cancellationToken);
     }
 
     internal static List<ChatTurn> ParseChatTurns(byte[] body)

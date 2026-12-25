@@ -84,6 +84,11 @@ public sealed class SkillRecord
     public List<string> Gotchas { get; set; } = new();
     public int SuccessCount { get; set; }
     public int FailureCount { get; set; }
+    public int BestExecutionSteps { get; set; }
+    public int BestStreak { get; set; }
+    public bool OneShotReady { get; set; }
+    public int ImprovementCount { get; set; }
+    public DateTime LastImprovedUtc { get; set; }
     public DateTime CreatedUtc { get; set; }
     public DateTime LastVerifiedUtc { get; set; }
     public DateTime LastUsedUtc { get; set; }
@@ -135,9 +140,10 @@ public sealed class TaskOutcome
     public string Category { get; set; } = "";
     public string Environment { get; set; } = "";
     public string SourceEvidence { get; set; } = "";
+    public int ExecutionSteps { get; set; }
 }
 
-public sealed record OutcomeResult(SkillRecord? Skill, ReflectionRecord? Reflection, bool Ignored);
+public sealed record OutcomeResult(SkillRecord? Skill, ReflectionRecord? Reflection, bool Ignored, int PreviousBestSteps = 0, bool BecameOneShot = false);
 
 public sealed record TrainingInjection(SkillRecord? PrimarySkill, IReadOnlyList<ReflectionRecord> Reflections, string Text, SkillRecord? PlaybookSkill = null)
 {
@@ -163,6 +169,7 @@ public sealed class TrainingStore
     public const string SkillsFolderName = "Skills";
     public const string ReflectionsFolderName = "Reflections";
     public const int CurrentTemplateVersion = 1;
+    public const int OneShotStreak = 2;
     public const string GenericCandidatePlaybookKey = "generic.candidate_backtrack";
     private const string GenericCandidatePlaybookCanonical = "generic-candidate-backtrack";
     private const string LegacySkillsFolderName = "skills";
@@ -654,12 +661,16 @@ public sealed class TrainingStore
 
     private static OutcomeDerivation? TryDeriveTemplate(TaskOutcome outcome, List<SkillSlot> providedSlots)
     {
+        var bookmarkSiteTask = HasBookmarkSiteCues(outcome.TaskPattern) ||
+                               HasBookmarkSiteCues(outcome.Title) ||
+                               (outcome.ExampleRequests?.Any(e => HasBookmarkSiteCues(e)) ?? false);
         var siteSource = !string.IsNullOrWhiteSpace(outcome.Site)
             ? outcome.Site
             : !string.IsNullOrWhiteSpace(outcome.Host)
                 ? outcome.Host
                 : outcome.App;
         var siteToken = SiteToken(siteSource);
+        if (bookmarkSiteTask) siteToken = "bookmark_sites";
         if (siteToken.Length == 0) return null;
 
         var textSource = !string.IsNullOrWhiteSpace(outcome.TaskPattern)
@@ -674,6 +685,11 @@ public sealed class TrainingStore
 
         var verbIndex = tokens.FindIndex(t => VerbSet.Contains(t));
         if (verbIndex < 0) return null;
+        if (bookmarkSiteTask)
+        {
+            var playIndex = tokens.FindIndex(t => t is "play" or "watch");
+            if (playIndex >= 0) verbIndex = playIndex;
+        }
         var verb = tokens[verbIndex];
         var content = tokens.Skip(verbIndex + 1)
             .Where(t => !GenericModifiers.Contains(t) && t != siteToken)
@@ -683,7 +699,18 @@ public sealed class TrainingStore
         if (IsFixedConstant(headRaw)) return null;
         var head = Singularize(headRaw);
         if (head.Length < 2) return null;
+        if (bookmarkSiteTask && head is "site" or "sites" or "bookmark" or "bookmarks" or "list" or "folder" or "folders" or "page" or "pages")
+            return null;
         var modifiers = content.Take(content.Count - 1).Where(t => !IsFixedConstant(t)).ToList();
+        if (bookmarkSiteTask)
+        {
+            var bookmarkNoise = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "bookmark", "bookmarks", "site", "sites", "list", "folder", "folders",
+                "play", "watch", "search", "open", "from", "my", "please"
+            };
+            modifiers = modifiers.Where(t => !bookmarkNoise.Contains(t)).ToList();
+        }
 
         var templateKey = $"{siteToken}.{verb}_{head}";
         var derived = new OutcomeDerivation(Slug(templateKey, 140), templateKey, SanitizeSlots(providedSlots), true, true);
@@ -872,6 +899,9 @@ public sealed class TrainingStore
 
         SkillRecord skill;
         string path;
+        var improved = false;
+        var previousBest = 0;
+        var becameOneShot = false;
         if (primary is null)
         {
             skill = new SkillRecord
@@ -896,6 +926,9 @@ public sealed class TrainingStore
                 Gotchas = CleanList(newGotchas, MaxSkillGotchas, 240),
                 SuccessCount = 1,
                 FailureCount = 0,
+                BestExecutionSteps = Math.Max(outcome.ExecutionSteps, 0),
+                BestStreak = outcome.ExecutionSteps > 0 ? 1 : 0,
+                OneShotReady = false,
                 CreatedUtc = now,
                 LastVerifiedUtc = now,
                 LastUsedUtc = now,
@@ -929,9 +962,50 @@ public sealed class TrainingStore
             if (examples.Count > 0) skill.ExampleRequests = CleanList(skill.ExampleRequests.Concat(examples), MaxSkillExamples, 200);
             if (preconditions.Count > 0) skill.Preconditions = preconditions;
             if (slots.Count > 0) skill.Slots = MergeSkillSlots(skill.Slots, slots);
-            if (steps.Count > 0) skill.Steps = steps;
-            if (actionSteps.Count > 0) skill.ActionSteps = MergeActionSteps(skill.ActionSteps, actionSteps);
-            if (verifier.Count > 0) skill.Verifier = verifier;
+            var incomingSteps = Math.Max(outcome.ExecutionSteps, 0);
+            previousBest = skill.BestExecutionSteps;
+            if (incomingSteps > 0)
+            {
+                if (previousBest <= 0)
+                {
+                    skill.BestExecutionSteps = incomingSteps;
+                    if (skill.ActionSteps.Count == 0 && actionSteps.Count > 0) skill.ActionSteps = actionSteps;
+                }
+                else if (incomingSteps < previousBest)
+                {
+                    skill.BestExecutionSteps = incomingSteps;
+                    skill.ImprovementCount = Math.Max(skill.ImprovementCount, 0) + 1;
+                    skill.LastImprovedUtc = now;
+                    improved = true;
+                    if (actionSteps.Count > 0) skill.ActionSteps = actionSteps;
+                    if (steps.Count > 0) skill.Steps = steps;
+                    if (verifier.Count > 0) skill.Verifier = verifier;
+                }
+                else if (skill.ActionSteps.Count == 0 && actionSteps.Count > 0)
+                {
+                    skill.ActionSteps = actionSteps;
+                }
+            }
+            else
+            {
+                if (actionSteps.Count > 0) skill.ActionSteps = MergeActionSteps(skill.ActionSteps, actionSteps);
+                if (steps.Count > 0) skill.Steps = steps;
+                if (verifier.Count > 0) skill.Verifier = verifier;
+            }
+
+            if (incomingSteps > 0 && skill.BestExecutionSteps > 0)
+            {
+                if (incomingSteps < previousBest) skill.BestStreak = 1;
+                else if (incomingSteps == skill.BestExecutionSteps) skill.BestStreak = Math.Max(skill.BestStreak, 0) + 1;
+                else skill.BestStreak = 0;
+            }
+
+            if (!skill.OneShotReady && skill.BestStreak >= TrainingStore.OneShotStreak)
+            {
+                skill.OneShotReady = true;
+                becameOneShot = true;
+            }
+
             if (newGotchas.Count > 0) skill.Gotchas = CleanList(skill.Gotchas.Concat(newGotchas), MaxSkillGotchas, 240);
             if (evidence.Length > 0) skill.SourceEvidence = evidence;
         }
@@ -952,7 +1026,7 @@ public sealed class TrainingStore
             DeleteFile(reflection.Path);
         }
 
-        return new OutcomeResult(skill, null, false);
+        return new OutcomeResult(skill, null, false, improved ? previousBest : 0, becameOneShot);
     }
 
     private static bool MatchesSkillKeyIntentOrTemplate(string reflectionIntent, string intentKey, string templateKey) =>
@@ -977,6 +1051,8 @@ public sealed class TrainingStore
         {
             skill.Record.FailureCount = Math.Max(skill.Record.FailureCount, 0) + 1;
             skill.Record.LastUsedUtc = now;
+            skill.Record.BestStreak = 0;
+            skill.Record.OneShotReady = false;
             WriteRecordAtPath(skill.Path, skill.Record);
             return new OutcomeResult(skill.Record, null, false);
         }
@@ -1126,7 +1202,10 @@ public sealed class TrainingStore
             var verify = CleanNoCoords(step.Verify, 160);
             verify = GeneralizeActionText(verify, slotList);
             if (tool.Length == 0 && args.Length == 0 && verify.Length == 0) continue;
-            if (result.Any(existing =>
+            // Positional steps (coordinates are stripped) may share an empty or partial
+            // template yet remain distinct ordered actions; never dedupe them.
+            var canDedupe = CanDedupeActionStep(tool, step.ArgumentsTemplate);
+            if (canDedupe && result.Any(existing =>
                     existing.Tool.Equals(tool, StringComparison.OrdinalIgnoreCase) &&
                     existing.ArgumentsTemplate.Equals(args, StringComparison.OrdinalIgnoreCase) &&
                     existing.Verify.Equals(verify, StringComparison.OrdinalIgnoreCase)))
@@ -1147,23 +1226,39 @@ public sealed class TrainingStore
         foreach (var step in incoming)
         {
             if (step is null || result.Count >= MaxSkillActionSteps) continue;
-            if (result.Any(existingStep =>
-                    existingStep.Tool.Equals(step.Tool, StringComparison.OrdinalIgnoreCase) &&
-                    existingStep.ArgumentsTemplate.Equals(step.ArgumentsTemplate, StringComparison.OrdinalIgnoreCase) &&
-                    existingStep.Verify.Equals(step.Verify, StringComparison.OrdinalIgnoreCase)))
+            var tool = Clean(step.Tool, 80);
+            var args = CleanNoCoords(step.ArgumentsTemplate, 400);
+            var verify = CleanNoCoords(step.Verify, 160);
+            var canDedupe = CanDedupeActionStep(tool, step.ArgumentsTemplate);
+            if (canDedupe && result.Any(existingStep =>
+                    existingStep.Tool.Equals(tool, StringComparison.OrdinalIgnoreCase) &&
+                    existingStep.ArgumentsTemplate.Equals(args, StringComparison.OrdinalIgnoreCase) &&
+                    existingStep.Verify.Equals(verify, StringComparison.OrdinalIgnoreCase)))
             {
                 continue;
             }
 
             result.Add(new SkillActionStep
             {
-                Tool = Clean(step.Tool, 80),
-                ArgumentsTemplate = CleanNoCoords(step.ArgumentsTemplate, 400),
-                Verify = CleanNoCoords(step.Verify, 160)
+                Tool = tool,
+                ArgumentsTemplate = args,
+                Verify = verify
             });
         }
 
         return result;
+    }
+
+    private static bool CanDedupeActionStep(string? tool, string? rawArguments)
+    {
+        var name = (tool ?? "").Trim().ToLowerInvariant();
+        if (name.EndsWith("_at", StringComparison.Ordinal) || name is "mouse_move" or "move_mouse" or "drag")
+        {
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(rawArguments)) return true;
+        return !(CoordPair.IsMatch(rawArguments) || CoordAxis.IsMatch(rawArguments) || CoordWords.IsMatch(rawArguments));
     }
 
     private static string GeneralizeActionText(string? text, List<SkillSlot> slots)
@@ -1576,6 +1671,15 @@ public sealed class TrainingStore
         {
             var keyLabel = string.IsNullOrWhiteSpace(record.TemplateKey) ? record.IntentKey : record.TemplateKey;
             Append($"Skill: {record.Title} [{keyLabel}]");
+
+            if (record.OneShotReady && record.BestExecutionSteps > 0)
+            {
+                Append($"One-shot routine (verified x{record.SuccessCount}, best {record.BestExecutionSteps} step(s), streak {record.BestStreak}): execute these steps directly in order without re-planning or exploring; verify each step and finish.");
+            }
+            else if (record.BestExecutionSteps > 0)
+            {
+                Append($"Best verified routine: {record.BestExecutionSteps} step(s), improved {record.ImprovementCount} time(s).");
+            }
 
             if (includeSlots)
             {
@@ -2219,21 +2323,53 @@ public sealed class TrainingStore
     public static bool HasCandidateLoopCues(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        var lower = text.ToLowerInvariant();
-        return lower.Contains("from my list", StringComparison.Ordinal) ||
-               lower.Contains("from my bookmarks", StringComparison.Ordinal) ||
-               lower.Contains("my list", StringComparison.Ordinal) ||
-               lower.Contains("my bookmarks", StringComparison.Ordinal) ||
-               lower.Contains("from the list", StringComparison.Ordinal) ||
-               lower.Contains("from list", StringComparison.Ordinal) ||
-               lower.Contains("options", StringComparison.Ordinal) ||
-               lower.Contains(" option ", StringComparison.Ordinal) ||
-               lower.Contains("alternative", StringComparison.Ordinal) ||
-               lower.Contains("try each", StringComparison.Ordinal) ||
-               lower.Contains("one by one", StringComparison.Ordinal) ||
-               lower.Contains("if not", StringComparison.Ordinal) ||
-               lower.Contains("candidates", StringComparison.Ordinal) ||
-               lower.Contains("fallback", StringComparison.Ordinal);
+        var normalized = Regex.Replace(text.ToLowerInvariant().Replace('-', ' ').Replace('_', ' '), @"[^\p{L}\p{Nd}\s]+", " ");
+        normalized = System.Text.RegularExpressions.Regex.Replace(normalized, @"\s+", " ").Trim();
+        var padded = " " + normalized + " ";
+        return padded.Contains(" from my list ", StringComparison.Ordinal) ||
+               padded.Contains(" from my bookmarks ", StringComparison.Ordinal) ||
+               padded.Contains(" my list ", StringComparison.Ordinal) ||
+               padded.Contains(" my bookmarks ", StringComparison.Ordinal) ||
+               padded.Contains(" from the list ", StringComparison.Ordinal) ||
+               padded.Contains(" from list ", StringComparison.Ordinal) ||
+               padded.Contains(" options ", StringComparison.Ordinal) ||
+               padded.Contains(" option ", StringComparison.Ordinal) ||
+               padded.Contains(" alternative ", StringComparison.Ordinal) ||
+               padded.Contains(" alternative", StringComparison.Ordinal) ||
+               padded.Contains(" try each ", StringComparison.Ordinal) ||
+               padded.Contains(" one by one ", StringComparison.Ordinal) ||
+               padded.Contains(" if not ", StringComparison.Ordinal) ||
+               padded.Contains(" candidates ", StringComparison.Ordinal) ||
+               padded.Contains(" fallback ", StringComparison.Ordinal) ||
+               padded.Contains(" bookmark list ", StringComparison.Ordinal) ||
+               padded.Contains(" bookmarks list ", StringComparison.Ordinal) ||
+               padded.Contains(" from my bookmark ", StringComparison.Ordinal) ||
+               padded.Contains(" from bookmarks ", StringComparison.Ordinal) ||
+               padded.Contains(" saved sites ", StringComparison.Ordinal) ||
+               padded.Contains(" one at a time ", StringComparison.Ordinal) ||
+               padded.Contains(" next site ", StringComparison.Ordinal) ||
+               padded.Contains(" next sites ", StringComparison.Ordinal) ||
+               padded.Contains(" each site ", StringComparison.Ordinal) ||
+               padded.Contains(" try next ", StringComparison.Ordinal) ||
+               padded.Contains(" search and play ", StringComparison.Ordinal);
+    }
+
+    public static bool HasBookmarkSiteCues(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var normalized = Regex.Replace(text.ToLowerInvariant().Replace('-', ' ').Replace('_', ' '), @"[^\p{L}\p{Nd}\s]+", " ");
+        normalized = Regex.Replace(normalized, @"\s+", " ").Trim();
+        var padded = " " + normalized + " ";
+        return padded.Contains(" bookmark site ", StringComparison.Ordinal) ||
+               padded.Contains(" bookmark sites ", StringComparison.Ordinal) ||
+               padded.Contains(" bookmark list ", StringComparison.Ordinal) ||
+               padded.Contains(" bookmarks list ", StringComparison.Ordinal) ||
+               padded.Contains(" from my bookmarks ", StringComparison.Ordinal) ||
+               padded.Contains(" from bookmarks ", StringComparison.Ordinal) ||
+               padded.Contains(" saved sites ", StringComparison.Ordinal) ||
+               padded.Contains(" bookmark folder ", StringComparison.Ordinal) ||
+               padded.Contains(" bookmarked site ", StringComparison.Ordinal) ||
+               padded.Contains(" bookmarked sites ", StringComparison.Ordinal);
     }
 
     private static List<string> Tokenize(string? text)

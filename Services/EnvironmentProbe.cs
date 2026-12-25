@@ -25,6 +25,12 @@ public static class EnvironmentProbe
         {
             sb.AppendLine($"- {label}: {value}");
         }
+        var apps = SystemAppMonitor.SummaryForPrompt();
+        if (apps.Length > 0)
+        {
+            sb.AppendLine();
+            sb.Append(apps);
+        }
         return sb.ToString().TrimEnd();
     }
 

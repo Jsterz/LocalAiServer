@@ -18,10 +18,11 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
 | Harness core | `Services/Harness/` (`ITool`, `ToolRegistry`, `PolicyGate`, `ArtifactStore`, `IChatModelClient`; tools in `Services/Harness/Tools/`: `FileTools`, `WebResourceTools`, `SystemTools`, `MacroTools`, `GenerateImageTool`; image providers in `Services/Harness/ImageGen/`: `IImageGenProvider`, `ComfyUiImageProvider`, `OpenAiImageProvider`, `GeminiImageProvider`) |
 | Tool definitions | `Services/ChatClient.cs` (`Registry`; still seeded from `PcToolDefinitions`, `ResourceToolDefinitions`, `WebToolDefinitions`, `BrowserReadToolDefinitions` for non-migrated tools) |
 | Dispatcher + confirmations + network read-only | `Services/ChatController.cs` (`ExecuteToolAsync`, `ConfirmToolAsync`, `ExecuteBrowserReadToolAsync`, `BrowserReadToolNames`) |
-| Task macros | `Services/ToolMacros.cs` (`MacroRegistry`, `ToolMacros`, built-in 16 macros incl. `play_youtube_playlist` alias) |
-| Vision tiers | `Services/PcTools.Vision.cs`, `Services/PcTools.cs`, `Services/PcTools.Agent.cs`, `Services/BrowserAutomation.cs` |
+| Task macros | `Services/ToolMacros.cs` (`MacroRegistry`, `ToolMacros`, built-in 17 macros incl. `list_bookmark_sites` and `play_youtube_playlist` alias) |
+| Vision tiers | `Services/PcTools.Vision.cs`, `Services/PcTools.cs`, `Services/PcTools.Agent.cs`, `Services/BrowserAutomation.cs` (`screenshot motion_seconds` motion check) |
 | Loop/verification guards | `Services/ChatClient.cs` (`StreamRoundsAsync`), `Services/ChatController.cs`, `Services/PcTools.Agent.cs` |
-| Training | `Services/TrainingStore.cs`, `Services/TrainingIntegration.cs` |
+| System app monitor | `Services/SystemAppMonitor.cs` (task-manager window snapshot, per-step change notes) |
+| Training | `Services/TrainingStore.cs`, `Services/TrainingIntegration.cs` (generic `bookmark_sites.*` templates, self-improving best routines via `BestExecutionSteps`/`ImprovementCount`, one-shot readiness via `BestStreak`/`OneShotReady`) |
 | Log condensation | `Services/LogCondenser.cs`, `MainWindow.xaml.cs`, `StatusView.xaml.cs` |
 
 ## Toolset snapshot
@@ -30,13 +31,13 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
   (candidate loop state is plan state; all are always advertised and free).
 - Files/folders: list/find/search/read/info + write/append/edit/copy/move/delete/
   create_directory/download/open (`open_file`).
-- PC/windows/input/media: system/process/display/window tools, screenshots,
+- PC/windows/input/media: system/process/display/window tools, `app_monitor` (live task-manager window snapshot), screenshots,
   mouse/keyboard input, `open_application`, `open_url`, `browser_back/forward`,
   `wait`, `video_fullscreen`, volume/mute/media, `run_command`.
 - Web/resources/knowledge: `web_search`, `web_fetch`, `search_resources`,
   `read_resource`, `list_bookmarks`, `list_history`, `search_training`.
 - Macros: `list_macros` (read-only catalog), `run_macro` (deterministic
-  built-ins: open bookmark/history, play playlist, search and open, news brief,
+  built-ins: `list_bookmark_sites`, open bookmark/history, play playlist, search and open, news brief,
   open settings page, reminder create/list/delete, clipboard copy/read,
   notification show, lock workstation, open recycle bin/downloads/user folder).
   Mutating macros follow first-action confirmation; `reminder_delete`,
@@ -61,6 +62,22 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
    screenshot/scan/action/epoch/tab change. Never request more blocks than
    needed; tight context returns manifest-only with a budget error.
 
+**Window-scoped vision.** `screenshot` accepts a `window` parameter (`task`,
+`active`, or title/substring/number); during a task it defaults to `task` when
+no monitor/region/crop/view_id is given, and `open_url`/`open_application`/
+`activate_window` results include a window screenshot. `CaptureWindowViewAsync`
+captures the window's on-screen rectangle (or a crop of it) and registers a
+`WindowScoped` view anchored by `WindowAnchorBounds`. Window views follow
+moved/resized/maximized windows (including another monitor): coordinates are
+re-mapped onto the window's current screen rect and the result names the
+current monitor; they are refused only when the window is minimized, closed or
+off-screen (with a restore message). Zoom parents (`screenshot` with `view_id`
++ crop) stay strict and refuse changed geometry as stale. Minimized windows are
+reported with the monitor and restore rectangle instead of an image. Change
+detection uses a window-scoped fingerprint (160px side) and a 0.2% significance
+threshold, and click/type results report the changed percent of the window's
+pixels.
+
 - A newer `screenshot`/`screenshot_blocks`/action result makes older `view_id`s
   stale; stale/unknown views and conflicting `crop_*`/`region` are refused.
 - Only the latest screenshot/scan message stays in history; all images are
@@ -82,12 +99,17 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
   Resources/Web tools; file-based reads are restricted to configured Models,
   Engines, Resources and Training folders. Mutating tools, `run_macro` and
   `list_macros` are never offered/executed there.
-- Browser task-tab guard (only the task's own tab), own-window guard, chrome
-  guard, address-bar refusal, guessed search/filter URL refusal for both
-  `open_url` and `web_fetch` (`GuessedSearchUrlConflict`), observed-URL
-  provenance on task-visited hosts (`ObservedTaskUrlConflict`: per-task observed
-  URLs only), loading gate, stale view/crop conflicts, and confirmation
-  revalidation (`RestoreAndRevalidate`) run in `ChatController`/`PcTools.Agent`.
+- Browser task-tab guard (only the task's own tab): input identity is the task
+  window handle plus the selected-tab UIA runtime id, so in-tab navigation
+  (search results, links, redirects) is allowed while the selected tab is
+  verified; the task-URI policy is a fallback when no runtime id was captured
+  and re-anchors after in-tab navigation when the selected tab is verified.
+  Own-window guard, chrome guard, address-bar refusal, guessed search/filter
+  URL refusal for both `open_url` and `web_fetch` (`GuessedSearchUrlConflict`),
+  observed-URL provenance on task-visited hosts (`ObservedTaskUrlConflict`:
+  per-task observed URLs only), loading gate, stale view/crop conflicts, window
+  view geometry refusals, and confirmation revalidation
+  (`RestoreAndRevalidate`) run in `ChatController`/`PcTools.Agent`.
 
 ## Loop circuit-breaker and guards
 
@@ -105,7 +127,15 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
   or call `candidate_result(status='failed')` to advance), and
   exhausted-candidate blocking that refuses further navigation/`web_fetch`
   ("all candidates exhausted — do not retry, report what was tried") until
-  `set_candidates` starts a new list.
+  `set_candidates` starts a new list. When trying a site's search results/
+  options, `set_candidates` accepts optional `scope='push'` to create a nested
+  sub-list with the current list as its parent; an exhausted sub-list returns
+  to the parent list automatically (the default replaces the current list).
+  The idempotent task-memory prefix (candidate ledger + task page history) is
+  prepended to every successful tool result so it survives truncation and
+  compaction; every tool result also ends with the per-step app monitor change
+  note "App monitor changes since your last step" on window move/resize/
+  minimize/maximize/close or active-window change.
 - Stall warning at `StallWarningThreshold = 3` consecutive failed/refused
   calls with no progress; stall stop at `StallStopThreshold = 5`
   (`LastReplyStalled`) and keeps its compact continuation summary.
@@ -127,11 +157,20 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
   from the real action trace (macro steps preferred), merged by template key
   (`SuccessCount`, examples), noise-filtered, draft/established TTL 14/30 days,
   GC caps `MaxSkills=200`/`MaxReflections=300`, injection capped at 1500 chars.
+- Generic `bookmark_sites.*` templates (e.g. `bookmark_sites.play_episode`)
+  learn bookmark-site search/play tasks; verified fewer-step successes replace
+  the best routine and increment `ImprovementCount` (`BestExecutionSteps`), and
+  repeated best streaks set `OneShotReady` (`BestStreak`) so injection leads
+  with a direct one-shot routine.
 - Generic candidate playbook (`generic.candidate_backtrack`): promoted only on
   verified success after a failed/blocked/skipped `candidate_result` transition
   followed by success (failures/timeouts never promote); merged by template
-  key; retrieved via `HasCandidateLoopCues` list/fallback cues alongside at
-  most one site-specific skill; the baseline candidate playbook is included in
+  key; `scope='push'` keeps a nested sub-list under its parent with automatic
+  parent return on exhaustion (parent restored on exhaustion); the idempotent
+  task-memory prefix (candidate ledger + task page history) is prepended to
+  every successful tool result; retrieved via `HasCandidateLoopCues`
+  list/fallback cues (including "from my bookmark list") alongside at most one
+  site-specific skill; the baseline candidate playbook is included in
   `BuildToolHint`.
 - `LogCondenser` condenses UI/export logs (~512-char lines, progress/repeat
   collapsing) while keeping errors/refusals/outcomes/training/confirmations;

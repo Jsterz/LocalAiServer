@@ -183,7 +183,8 @@ internal static class BrowserTaskAddressPolicy
     internal static TaskAddressUpdate Apply(
         Uri? currentTaskUri, string? address, string? title,
         Func<Uri, string, bool> isBlockedPage,
-        Func<Uri, bool> isTaskPageAddress)
+        Func<Uri, bool> isTaskPageAddress,
+        bool trustSelectedTab = false)
     {
         var observed = BrowserUrlVerifier.ParseObservedUri(address);
         if (observed is null)
@@ -198,7 +199,7 @@ internal static class BrowserTaskAddressPolicy
             return new TaskAddressUpdate(currentTaskUri, true, false, false, false);
         }
 
-        if (!isTaskPageAddress(observed))
+        if (!trustSelectedTab && !isTaskPageAddress(observed))
         {
             return new TaskAddressUpdate(currentTaskUri, true, false, false, false);
         }
@@ -803,23 +804,40 @@ internal static class BrowserTargetRevalidation
         IBrowserUiBackend backend, IntPtr intendedHandle, CancellationToken cancellationToken = default)
     {
         if (intendedHandle == IntPtr.Zero) return null;
-        var foreground = await backend.GetForegroundAsync(cancellationToken);
-        if (foreground == intendedHandle) return null;
 
-        var activated = await backend.ActivateWindowAsync(intendedHandle, cancellationToken);
-        if (!activated)
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            return "Refused: the confirmation dialog left focus on another window (such as the chat/owner window), and the intended browser window " +
-                   "could not be reactivated. No text or keys were sent. Activate the task browser window (activate_window) and retry.";
+            var foreground = await backend.GetForegroundAsync(cancellationToken);
+            if (foreground == intendedHandle) return null;
+
+            await backend.ActivateWindowAsync(intendedHandle, cancellationToken);
+            await Task.Delay(120, cancellationToken);
+
+            foreground = await backend.GetForegroundAsync(cancellationToken);
+            if (foreground == intendedHandle) return null;
         }
 
-        foreground = await backend.GetForegroundAsync(cancellationToken);
-        if (foreground != intendedHandle)
+        var intendedTitle = await TitleOrUnknownAsync(backend, intendedHandle, cancellationToken);
+        var actualForeground = await backend.GetForegroundAsync(cancellationToken);
+        var actualTitle = await TitleOrUnknownAsync(backend, actualForeground, cancellationToken);
+        return $"Refused: the intended input window \"{intendedTitle}\" could not be restored to the foreground after confirmation " +
+               $"(foreground is \"{actualTitle}\" / unknown). No text or keys were sent. " +
+               "Activate the task window (activate_window) and retry.";
+    }
+
+    private static async Task<string> TitleOrUnknownAsync(
+        IBrowserUiBackend backend, IntPtr handle, CancellationToken cancellationToken)
+    {
+        if (handle == IntPtr.Zero) return "unknown";
+        try
         {
-            return "Refused: the intended input window could not be restored to the foreground after confirmation " +
-                   "(input would go to the chat/owner window). No text or keys were sent. Activate the task browser window and retry.";
+            var title = await backend.GetTitleAsync(handle, cancellationToken);
+            return string.IsNullOrWhiteSpace(title) ? "unknown" : title;
         }
-        return null;
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return "unknown";
+        }
     }
 }
 
@@ -886,9 +904,14 @@ internal sealed class RealBrowserUiBackend : IBrowserUiBackend
 internal sealed class ScreenBaselineFrameProvider : IFrameProvider
 {
     internal static readonly ScreenBaselineFrameProvider Instance = new();
+    private readonly IntPtr windowHandle;
+
+    internal ScreenBaselineFrameProvider(IntPtr windowHandle = default) => this.windowHandle = windowHandle;
 
     public Task<object?> CaptureBaselineAsync(string? region, CancellationToken cancellationToken) =>
-        Task.Run<object?>(() => PcTools.CaptureScreenBaselineFrame(region), cancellationToken);
+        Task.Run<object?>(() => windowHandle != IntPtr.Zero
+            ? PcTools.CaptureWindowFingerprint(windowHandle)
+            : PcTools.CaptureScreenBaselineFrame(region), cancellationToken);
 }
 
 // ---------------------------------------------------------------------------------
@@ -914,6 +937,15 @@ internal readonly record struct BrowserViewRecord(
     /// (a block is a tiled sub-rectangle, not a crop round-trip).
     /// </summary>
     public Rectangle? MonitorBounds { get; init; }
+
+    /// <summary>True when this view targets a full window rather than a task tab.</summary>
+    public bool WindowScoped { get; init; }
+
+    /// <summary>
+    /// Full/clipped window rect at capture time for a window-scoped view; Bounds may be a
+    /// cropped child rect of that window.
+    /// </summary>
+    public Rectangle? WindowAnchorBounds { get; init; }
 }
 
 /// <summary>One block view to register in a multi-view screenshot_blocks group.</summary>
@@ -942,7 +974,8 @@ internal sealed class BrowserViewRegistry
 
     internal BrowserViewRecord Register(
         string? region, PcTools.ScreenshotCrop? crop, Rectangle bounds,
-        IntPtr windowHandle, int taskEpoch, string? tabIdentity, string? parentViewId = null)
+        IntPtr windowHandle, int taskEpoch, string? tabIdentity, string? parentViewId = null,
+        bool windowScoped = false, Rectangle? windowAnchorBounds = null)
     {
         lock (_gate)
         {
@@ -950,7 +983,9 @@ internal sealed class BrowserViewRegistry
                 "v" + _nextView++, NormalizeRegion(region), crop, bounds,
                 windowHandle, taskEpoch, tabIdentity, _nextView - 1)
             {
-                ParentViewId = parentViewId
+                ParentViewId = parentViewId,
+                WindowScoped = windowScoped,
+                WindowAnchorBounds = windowAnchorBounds
             };
             _current = record;
             _group = null;
@@ -1061,7 +1096,8 @@ internal sealed class BrowserViewRegistry
                 : "Error: that view belongs to an earlier task; take a fresh screenshot before clicking/scrolling.";
             return false;
         }
-        if (current.WindowHandle != IntPtr.Zero && currentTaskHandle != IntPtr.Zero &&
+        if (!current.WindowScoped &&
+            current.WindowHandle != IntPtr.Zero && currentTaskHandle != IntPtr.Zero &&
             current.WindowHandle != currentTaskHandle)
         {
             error = "Error: that view belongs to a different browser window/task tab; take a fresh screenshot of the intended page.";
@@ -1323,6 +1359,12 @@ internal static class BrowserTabGuard
         {
             return new BrowserTabGuardResult(false, selectedError, false, false, null);
         }
+        // A verified selected tab is authoritative: the task's own tab is active, so input is
+        // allowed regardless of the address bar (including unreadable addresses or navigations).
+        if (expectedRuntimeId is { Length: > 0 })
+        {
+            return new BrowserTabGuardResult(true, null, true, false, null);
+        }
         var selectedVerified = expectedRuntimeId is { Length: > 0 };
 
         // Unknown/unreadable address never authorizes input: require a readable address.
@@ -1383,6 +1425,51 @@ internal static class BrowserTabGuard
 internal static class BrowserViewGeometry
 {
     internal static bool BoundsMatch(Rectangle stored, Rectangle current) => stored == current;
+
+    internal static Rectangle MapWindowViewBounds(Rectangle anchor, Rectangle viewBounds, Rectangle currentWindow)
+    {
+        if (currentWindow == anchor || anchor.Width <= 0 || anchor.Height <= 0)
+            return viewBounds;
+
+        var sx = currentWindow.Width / (double)anchor.Width;
+        var sy = currentWindow.Height / (double)anchor.Height;
+        var left = currentWindow.Left + (int)Math.Round((viewBounds.Left - anchor.Left) * sx);
+        var top = currentWindow.Top + (int)Math.Round((viewBounds.Top - anchor.Top) * sy);
+        var width = Math.Max(1, (int)Math.Round(viewBounds.Width * sx));
+        var height = Math.Max(1, (int)Math.Round(viewBounds.Height * sy));
+
+        left = Math.Min(Math.Max(left, currentWindow.Left), currentWindow.Right - 1);
+        top = Math.Min(Math.Max(top, currentWindow.Top), currentWindow.Bottom - 1);
+        width = Math.Min(width, currentWindow.Right - left);
+        height = Math.Min(height, currentWindow.Bottom - top);
+
+        return new Rectangle(left, top, width, height);
+    }
+
+    internal static bool TryResolveDispatchBounds(Rectangle? storedViewBounds, Rectangle regionBounds, bool windowScoped, out Rectangle bounds, out string error)
+    {
+        if (storedViewBounds is null)
+        {
+            bounds = regionBounds;
+            error = "";
+            return true;
+        }
+        if (windowScoped)
+        {
+            bounds = storedViewBounds.Value;
+            error = "";
+            return true;
+        }
+        if (BoundsMatch(storedViewBounds.Value, regionBounds))
+        {
+            bounds = storedViewBounds.Value;
+            error = "";
+            return true;
+        }
+        bounds = regionBounds;
+        error = GeometryChangedError(null);
+        return false;
+    }
 
     internal static string GeometryChangedError(string? viewId)
     {
