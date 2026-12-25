@@ -41,6 +41,9 @@ public partial class MainWindow : Window
     private readonly DownloadHealthService _healthService;
     private readonly ResourceStore _resources = new();
     private readonly ChatController _chatController;
+    private SelfTrainingRunner? _selfTrainingRunner;
+    private SelfTrainingExecutor? _selfTrainingExecutor;
+    private CancellationTokenSource? _selfTrainingCts;
     private readonly WebChatServer _webChat;
     private readonly QuickChatWindow _quickChat;
     private readonly StatusView _statusView;
@@ -196,6 +199,7 @@ public partial class MainWindow : Window
             trainingStore: (System.Windows.Application.Current as App)?.TrainingStore,
             systemLogExportProvider: BuildSystemLogExportForCommand);
         MainChatView.Controller = _chatController;
+        _chatController.SelfTrainingCommand += OnSelfTrainingCommand;
         ChatView.ArtifactsRoot = SettingsService.ResolveRuntimePath(_settingsService.Settings.ArtifactsFolder);
 
         // Network chat on the LAN (page served while the app is open).
@@ -3872,6 +3876,76 @@ public partial class MainWindow : Window
         }
 
         UpdateTrainingStatus(folder);
+    }
+
+    private async void SelfTrainingStart_Click(object sender, RoutedEventArgs e) => await StartSelfTrainingAsync();
+
+    private void SelfTrainingStop_Click(object sender, RoutedEventArgs e) => StopSelfTraining();
+
+    private async Task StartSelfTrainingAsync()
+    {
+        if (_selfTrainingRunner is { IsRunning: true }) return;
+
+        var store = (System.Windows.Application.Current as App)?.TrainingStore;
+        var trainingRoot = SettingsService.EnsureTrainingFolder(_settingsService.Settings.TrainingFolder);
+        var executor = new SelfTrainingExecutor(_settingsService, _server, store, modelNameForChat: GetModelNameForChat, log: AppendLog);
+        var progress = new SelfTrainingProgressStore(trainingRoot, AppendLog);
+        var runner = new SelfTrainingRunner(store, progress, executor.RunDrillAsync, AppendLog);
+        _selfTrainingExecutor = executor;
+        _selfTrainingRunner = runner;
+        _selfTrainingCts = new CancellationTokenSource();
+
+        SelfTrainingStartBtn.IsEnabled = false;
+        SelfTrainingStopBtn.IsEnabled = true;
+        SelfTrainingStatusText.Text = "Running...";
+        AppendLog("[app] self-training: start");
+        try
+        {
+            var summary = await runner.RunAsync(
+                TrainingCurriculum.DefaultDrills,
+                SelfTrainingSkipMasteredCheck.IsChecked == true,
+                SelfTrainingAllowChangesCheck.IsChecked == true,
+                _selfTrainingCts.Token);
+            SelfTrainingStatusText.Text = summary.Describe();
+        }
+        catch (Exception ex)
+        {
+            AppendLog("[app] self-training failed: " + ex.Message);
+            SelfTrainingStatusText.Text = "Failed: " + ex.Message;
+        }
+        finally
+        {
+            SelfTrainingStartBtn.IsEnabled = true;
+            SelfTrainingStopBtn.IsEnabled = false;
+            _selfTrainingCts?.Dispose();
+            _selfTrainingCts = null;
+        }
+    }
+
+    private void StopSelfTraining()
+    {
+        if (_selfTrainingRunner is not { IsRunning: true }) return;
+        AppendLog("[app] self-training: stop requested");
+        _selfTrainingCts?.Cancel();
+        _selfTrainingExecutor?.Stop();
+    }
+
+    private void OnSelfTrainingCommand(string command)
+    {
+        switch (command.Trim().ToLowerInvariant())
+        {
+            case "start":
+                _ = StartSelfTrainingAsync();
+                break;
+            case "stop":
+                StopSelfTraining();
+                _chatController.AddInfoMessage("Self-training stop requested.");
+                break;
+            default:
+                var skills = (System.Windows.Application.Current as App)?.TrainingStore?.ReadSkills().Count ?? 0;
+                _chatController.AddInfoMessage($"Self-training is {(_selfTrainingRunner is { IsRunning: true } ? "running" : "idle")}: {TrainingCurriculum.DefaultDrills.Count} generic drills, {skills} learned skill(s). Use /train start or /train stop.");
+                break;
+        }
     }
 
     private void ClearTrainingFolder_Click(object sender, RoutedEventArgs e)

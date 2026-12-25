@@ -401,6 +401,52 @@ public static partial class PcTools
         }
     }
 
+    /// <summary>
+    /// Computes the image-space rectangle of the browser chrome band (tabs/address/bookmarks)
+    /// at the top of a window screenshot. The band always starts at the top of the returned image
+    /// (or at the visible window's top when the crop starts above the window).
+    /// </summary>
+    internal static Rectangle ComputeChromeBandImageRect(Rectangle visibleWindow, Rectangle imageBounds,
+        int imageWidth, int imageHeight, int? contentTopScreen)
+    {
+        if (imageBounds.Width <= 0 || imageBounds.Height <= 0) return Rectangle.Empty;
+        var bandBottom = contentTopScreen ?? (visibleWindow.Top + Math.Min(visibleWindow.Height * 18 / 100, 160));
+        if (bandBottom <= imageBounds.Top) return Rectangle.Empty;
+        bandBottom = Math.Min(bandBottom, imageBounds.Bottom);
+        var bandStart = Math.Max(imageBounds.Top, visibleWindow.Top);
+        var startPx = (int)Math.Round(Math.Max(0, bandStart - imageBounds.Top) * (double)imageHeight / imageBounds.Height);
+        startPx = Math.Clamp(startPx, 0, imageHeight);
+        var heightPx = (int)Math.Round((bandBottom - bandStart) * (double)imageHeight / imageBounds.Height);
+        heightPx = Math.Clamp(heightPx, 0, imageHeight);
+        if (heightPx < 6) return Rectangle.Empty;
+        return new Rectangle(0, startPx, imageWidth, heightPx);
+    }
+
+    /// <summary>Overlays a red-hatched band (with a warning label when large enough) over browser chrome.</summary>
+    internal static void DrawChromeBand(Bitmap bitmap, Rectangle bandPixels)
+    {
+        var rect = Rectangle.Intersect(bandPixels, new Rectangle(0, 0, bitmap.Width, bitmap.Height));
+        if (rect.Height < 4 || rect.Width < 1) return;
+        using var g = Graphics.FromImage(bitmap);
+        g.SmoothingMode = SmoothingMode.None;
+        using var hatch = new HatchBrush(HatchStyle.ForwardDiagonal,
+            Color.FromArgb(210, 225, 70, 70), Color.FromArgb(80, 0, 0, 0));
+        g.FillRectangle(hatch, rect);
+        if (rect.Height < 16 || rect.Width < 170) return;
+        var fontSize = Math.Clamp(rect.Height / 3f, 10f, 13f);
+        using var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var textBack = new SolidBrush(Color.FromArgb(160, 0, 0, 0));
+        using var textBrush = new SolidBrush(Color.White);
+        const string text = "browser controls - not clickable";
+        var size = g.MeasureString(text, font);
+        var x = rect.Left + 4;
+        var y = rect.Top + 4;
+        var w = Math.Min((int)Math.Ceiling(size.Width) + 1, Math.Max(0, rect.Right - 4 - x));
+        var h = Math.Min((int)Math.Ceiling(size.Height) + 1, Math.Max(0, rect.Bottom - 4 - y));
+        if (w > 0 && h > 0) g.FillRectangle(textBack, x, y, w, h);
+        g.DrawString(text, font, textBrush, x, y);
+    }
+
     private static ScreenshotScan EmptyBlockScan(string region, Rectangle monitorBounds, string text) =>
         new(region, monitorBounds, text, Array.Empty<ScreenBlock>(), Array.Empty<BlockImage>(), 0, false, "");
 

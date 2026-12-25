@@ -31,7 +31,8 @@ public static class ChatCommands
         new ChatCommandInfo("macros", "/macros",
             "List the built-in task macros with argument hints.", false),
         new ChatCommandInfo("macro", "/macro <name> [json]",
-            "Run a built-in task macro directly, e.g. /macro play_playlist {\"name\":\"anime\",\"site\":\"youtube\"} (desktop/quick chat only; normal confirmations apply).", false)
+            "Run a built-in task macro directly, e.g. /macro play_playlist {\"name\":\"anime\",\"site\":\"youtube\"} (desktop/quick chat only; normal confirmations apply).", false),
+        new ChatCommandInfo("train", "/train [status|start|stop]", "Run the generic self-training drills (desktop chat only): start, stop or show status.", false)
     };
 
     public static IReadOnlyDictionary<string, string> Aliases { get; } =

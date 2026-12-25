@@ -550,6 +550,23 @@
                                                Margin="12,0,0,0"
                                                Text="0 skills, 0 reflections" />
                                 </Grid>
+                                <TextBlock Text="Self-training" Style="{StaticResource FieldLabel}" Margin="2,14,0,5" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="SelfTrainingStartBtn" Content="Start" Style="{StaticResource BaseButton}" Click="SelfTrainingStart_Click" />
+                                    <Button x:Name="SelfTrainingStopBtn" Grid.Column="1" Content="Stop" Style="{StaticResource BaseButton}" Margin="8,0,0,0" IsEnabled="False" Click="SelfTrainingStop_Click" />
+                                    <TextBlock x:Name="SelfTrainingStatusText" Grid.Column="2" Style="{StaticResource FieldLabel}" VerticalAlignment="Center" Margin="12,0,0,0" Text="Idle - 0 drills learned" />
+                                </Grid>
+                                <CheckBox x:Name="SelfTrainingSkipMasteredCheck" IsChecked="True" Margin="0,8,0,0">
+                                    <TextBlock Text="Skip mastered skills" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
+                                <CheckBox x:Name="SelfTrainingAllowChangesCheck" IsChecked="False" Margin="0,4,0,0">
+                                    <TextBlock Text="Allow change-making drills (writes files, reminders, clipboard)" Foreground="{DynamicResource LabelBrush}" TextWrapping="Wrap" />
+                                </CheckBox>
                             </StackPanel>
                         </Border>
 

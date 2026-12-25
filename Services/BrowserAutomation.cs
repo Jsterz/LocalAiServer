@@ -793,6 +793,75 @@ internal static class BrowserTypingFlow
     }
 }
 
+internal enum AddressBarFallbackOutcome
+{
+    Ready,
+    NotExact,
+    KeysFailed
+}
+
+/// <summary>
+/// Select-all + type into the focused address bar, read the bar back and allow one
+/// bounded retype before Enter is ever pressed. A partial/stale bar value is never
+/// submitted blindly.
+/// </summary>
+internal static class BrowserAddressBarFallback
+{
+    internal static async Task<(AddressBarFallbackOutcome Outcome, string Message)> TypeUrlAndVerifyAsync(
+        IBrowserUiBackend backend, IntPtr hwnd, Uri requestedUri, string url, CancellationToken cancellationToken)
+    {
+        var selectAll = await backend.PressKeyAsync("ctrl+a", cancellationToken);
+        if (!selectAll.Dispatched || selectAll.InsertedEvents < selectAll.TotalEvents)
+        {
+            return (AddressBarFallbackOutcome.KeysFailed,
+                "select-all (Ctrl+A) in the address bar could not be sent");
+        }
+
+        var typed = await backend.TypeTextAsync(url, cancellationToken);
+        if (!typed.Dispatched || typed.InsertedEvents < typed.TotalEvents || typed.TotalEvents == 0)
+        {
+            return (AddressBarFallbackOutcome.KeysFailed,
+                "typing the URL into the address bar failed");
+        }
+
+        var shown = await backend.GetAddressBarAsync(hwnd, cancellationToken);
+        if (BrowserUrlVerifier.Observe(shown, requestedUri).IsExact)
+        {
+            return (AddressBarFallbackOutcome.Ready, "");
+        }
+
+        // One bounded repair: select all again and retype once.
+        selectAll = await backend.PressKeyAsync("ctrl+a", cancellationToken);
+        if (!selectAll.Dispatched || selectAll.InsertedEvents < selectAll.TotalEvents)
+        {
+            return (AddressBarFallbackOutcome.KeysFailed,
+                "select-all (Ctrl+A) in the address bar could not be sent");
+        }
+
+        typed = await backend.TypeTextAsync(url, cancellationToken);
+        if (!typed.Dispatched || typed.InsertedEvents < typed.TotalEvents || typed.TotalEvents == 0)
+        {
+            return (AddressBarFallbackOutcome.KeysFailed,
+                "typing the URL into the address bar failed");
+        }
+
+        shown = await backend.GetAddressBarAsync(hwnd, cancellationToken);
+        if (BrowserUrlVerifier.Observe(shown, requestedUri).IsExact)
+        {
+            return (AddressBarFallbackOutcome.Ready, "");
+        }
+
+        return (AddressBarFallbackOutcome.NotExact,
+            $"the address bar showed \"{Shorten(shown, 120)}\" instead of the exact requested URL {requestedUri} even after select-all and retyping");
+    }
+
+    private static string Shorten(string? value, int max)
+    {
+        var text = (value ?? "").Replace("\"", "'").Trim();
+        return text.Length <= max ? text : text[..(max - 3)] + "...";
+    }
+}
+
 /// <summary>
 /// Captures/reactivates the intended browser target after a confirmation dialog and
 /// revalidates that the target window owns the foreground before any input is sent, so

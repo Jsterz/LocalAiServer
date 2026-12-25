@@ -1846,6 +1846,7 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
         var candidateGuardIndex = -1;
         var candidateGuardLabel = "";
         var currentCandidateHost = "";
+        var lastOpenedCandidateHost = "";
         var candidateIdleSteps = 0;
         var candidateStallGuardIndex = -1;
         var candidateStallGuardLabel = "";
@@ -2458,6 +2459,21 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                     continue;
                 }
 
+                // Candidate-site guard: refuse page actions on the previous candidate's
+                // site while a different candidate is active, until the task tab is
+                // opened to the active candidate's target site.
+                var siteConflict = CandidateSiteConflict(
+                    call.Name, call.Arguments, lastOpenedCandidateHost,
+                    PcTools.ActiveTaskCandidateIndex, PcTools.SnapshotTaskCandidates().Length);
+                if (siteConflict is not null)
+                {
+                    if (NoteBlockedCall(call, siteConflict))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+
                 // Candidate stall guard: refuse browser actions / web_fetch on an
                 // active candidate once too many idle steps passed since the last
                 // verified progress, so the model verifies or advances instead.
@@ -2599,6 +2615,10 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                         {
                             var openedCandidateHost = NormalizeUrlHost(GetStringArg(call.Arguments ?? "", "url"));
                             if (openedCandidateHost.Length > 0) currentCandidateHost = openedCandidateHost;
+                            if (!IsErrorText(result.Text) && result.Dispatched != false && result.NavigationVerified != false)
+                            {
+                                lastOpenedCandidateHost = openedCandidateHost;
+                            }
                         }
                         if (activeCandidateNow is not null &&
                             TryGetCandidateRetrievalHost(call, currentCandidateHost, out var triedHost) &&
@@ -2939,7 +2959,8 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
                 }
 
                 var stepNumber = (int)Math.Round(step);
-                if (planStatuses.TryGetValue(stepNumber, out var previous) && previous == status)
+                if (planStatuses.TryGetValue(stepNumber, out var previous) &&
+                    (previous == status || previous == "failed"))
                 {
                     return false;
                 }
@@ -3240,6 +3261,32 @@ public sealed class ChatClient : Harness.IChatModelClient, IDisposable
             default:
                 return false;
         }
+    }
+
+    internal static string? CandidateSiteConflict(string? toolName, string? argumentsJson, string? lastOpenedHost, int activeIndex, int total)
+    {
+        if (string.IsNullOrWhiteSpace(lastOpenedHost)) return null;
+        if (toolName is not ("click_at" or "type_text" or "scroll_at" or "browser_back" or "browser_forward" or "key_press"))
+        {
+            return null;
+        }
+
+        var active = PcTools.GetActiveTaskCandidate();
+        if (active is null || string.IsNullOrWhiteSpace(active.Target)) return null;
+        var targetHost = NormalizeUrlHost(active.Target);
+        if (targetHost.Length == 0) return null;
+        var lastHost = NormalizeUrlHost(lastOpenedHost);
+        if (lastHost.Length == 0) lastHost = NormalizeHost(lastOpenedHost);
+        if (targetHost.Equals(lastHost, StringComparison.OrdinalIgnoreCase)) return null;
+
+        if (toolName == "key_press")
+        {
+            var keys = GetStringArg(argumentsJson ?? "", "keys").Replace(" ", "").ToLowerInvariant();
+            if (keys is "ctrl+w" or "ctrl+t") return null;
+        }
+
+        return $"Error: active candidate #{activeIndex + 1}/{total} ({active.Label}) is at {active.Target}, but the task tab was last opened to {lastOpenedHost} (a previous candidate's site). " +
+               $"Call open_url with {{\"url\":\"{active.Target}\"}} first to load the active candidate's site, or call candidate_result(status='skipped', note=...) to move on.";
     }
 
     private static string NormalizeUrlHost(string? url)

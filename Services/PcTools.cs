@@ -1939,6 +1939,27 @@ public static partial class PcTools
     /// <summary>The monitor region name ("primary"/"secondary"/…) a screen rectangle lies on, if any.</summary>
     internal static string? RegionForBounds(System.Drawing.Rectangle bounds) => DisplayLayout.FindAt(bounds)?.MonitorNumber.ToString();
 
+    /// <summary>Reads the real cursor position in screen pixels, falling back to the intended point.</summary>
+    internal static (int X, int Y) ReadCursorScreenPosition(int fallbackX, int fallbackY)
+    {
+        try { if (GetCursorPos(out var p)) return (p.X, p.Y); }
+        catch { }
+        return (fallbackX, fallbackY);
+    }
+
+    /// <summary>
+    /// The zoomed crop rectangle (screen pixels) centred on the click point, clamped inside
+    /// <paramref name="bounds"/> and capped at 360x240.
+    /// </summary>
+    internal static Rectangle ComputeClickZoomRect(Rectangle bounds, int x, int y)
+    {
+        var w = Math.Min(360, Math.Max(1, bounds.Width));
+        var h = Math.Min(240, Math.Max(1, bounds.Height));
+        var left = Math.Clamp(x - w / 2, bounds.Left, Math.Max(bounds.Left, bounds.Right - w));
+        var top = Math.Clamp(y - h / 2, bounds.Top, Math.Max(bounds.Top, bounds.Bottom - h));
+        return new Rectangle(left, top, w, h);
+    }
+
     /// <summary>Short label for a crop, for tool results/logs: "crop 750,100 250x120".</summary>
     public static string DescribeCrop(ScreenshotCrop crop) =>
         $"crop {crop.X:0},{crop.Y:0} {crop.Width:0}x{crop.Height:0}";
@@ -2193,6 +2214,25 @@ public static partial class PcTools
                 null, 0, 0, null, target.Region, Rectangle.Empty, handle, target.Title, target.Monitor, false, 0, 0, 0);
         }
 
+        int? contentTopScreen = null;
+        if (IsBrowserProcess(target.ProcessName))
+        {
+            try
+            {
+                var cb = await BrowserPageInfo.TryGetPageContentBoundsAsync(
+                    handle, TimeSpan.FromMilliseconds(900), cancellationToken);
+                contentTopScreen = cb?.Top;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                // UIA read is best-effort; fall back to the default band height.
+            }
+        }
+
         return await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -2226,6 +2266,13 @@ public static partial class PcTools
                     source = native;
                 }
                 DrawNormalizedGrid(source);
+                Rectangle chromeBand = Rectangle.Empty;
+                if (contentTopScreen is not null || IsBrowserProcess(target.ProcessName))
+                {
+                    chromeBand = ComputeChromeBandImageRect(visibleWindow, bounds, source.Width, source.Height, contentTopScreen);
+                    if (chromeBand.Height > 0)
+                        DrawChromeBand(source, chromeBand);
+                }
                 if (pointerMarker is { } pointerMarkerPoint &&
                     MapScreenPointToImage(bounds, source.Width, source.Height, pointerMarkerPoint.X, pointerMarkerPoint.Y) is { } mappedPointer)
                 {
@@ -2244,7 +2291,7 @@ public static partial class PcTools
                 var view = RegisterScreenshotView(target.Region, crop, bounds, parent?.ViewId,
                     windowScoped: true, windowHandle: handle, windowAnchorBounds: visibleWindow);
                 var sb = new StringBuilder();
-                sb.Append($"Screenshot of window \"{target.Title}\" ({target.ProcessName}) on {target.Monitor}: window at screen ({target.Bounds.Left},{target.Bounds.Top}) size {target.Bounds.Width}x{target.Bounds.Height}, visible {visibleWindow.Width}x{visibleWindow.Height}, shown {source.Width}x{source.Height} (native {nativeW}x{nativeH}). view_id=\"{view.ViewId}\": pass this exact view_id with mouse_move/click_at/scroll_at aimed from this image; coordinates are normalized 0-1000 across this window image (0,0 = window top-left). The image carries a labelled 10x10 grid: lines mark normalized 100-900 (x labels along the top, y labels down the left). A newer screenshot/action image makes this view_id stale and it is rejected. If the window is moved, resized or maximized (even onto another monitor) after this screenshot, clicks/scrolls aimed from this view_id are automatically re-mapped onto the window's new position, so the same relative spot (button) is still hit and the result names the window's current monitor. If the window is minimized or closed the action is refused - restore it and take a fresh window screenshot.");
+                sb.Append($"Screenshot of window \"{target.Title}\" ({target.ProcessName}) on {target.Monitor}: window at screen ({target.Bounds.Left},{target.Bounds.Top}) size {target.Bounds.Width}x{target.Bounds.Height}, visible {visibleWindow.Width}x{visibleWindow.Height}, shown {source.Width}x{source.Height} (native {nativeW}x{nativeH}).{(chromeBand.Height > 0 ? $" Browser controls: the red-hatched band at the top of this image (normalized y 0-{chromeBand.Bottom * 1000 / source.Height}) is the browser's own tabs/address bar/bookmarks bar and is NOT clickable; aim at page content below it." : "")} view_id=\"{view.ViewId}\": pass this exact view_id with mouse_move/click_at/scroll_at aimed from this image; coordinates are normalized 0-1000 across this window image (0,0 = window top-left). The image carries a labelled 10x10 grid: lines mark normalized 100-900 (x labels along the top, y labels down the left). A newer screenshot/action image makes this view_id stale and it is rejected. If the window is moved, resized or maximized (even onto another monitor) after this screenshot, clicks/scrolls aimed from this view_id are automatically re-mapped onto the window's new position, so the same relative spot (button) is still hit and the result names the window's current monitor. If the window is minimized or closed the action is refused - restore it and take a fresh window screenshot.");
                 var zoom = crop is not null || parent is not null
                     ? ScreenshotCrop.FromBounds(target.Bounds, bounds)
                     : (ScreenshotCrop?)null;
@@ -2307,10 +2354,11 @@ public static partial class PcTools
             InputLock.End();
         }
 
+        var actualPointer = ReadCursorScreenPosition(px, py);
         return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken,
             navigationPossible: false, reportNoChange: false,
             semantics: new ToolResult("", InputApplied: true, Dispatched: true), targetHandle: targetHandle,
-            pointer: (px, py));
+            pointer: actualPointer);
     }
 
     public static async Task<ToolResult> ClickAtAsync(double x, double y, string? button, bool doubleClick, string? region, CancellationToken cancellationToken = default, ScreenshotCrop? crop = null, System.Drawing.Rectangle? storedViewBounds = null, IntPtr observedWindow = default)
@@ -2365,6 +2413,7 @@ public static partial class PcTools
         // movement cannot steal the click, then released immediately. The user
         // keeps control for the rest of the task (thinking, screenshots, waits).
         string result;
+        (int X, int Y) actualPointer = (px, py);
         InputLock.Begin();
         try
         {
@@ -2377,6 +2426,7 @@ public static partial class PcTools
                     TargetHwnd: targetHandle != IntPtr.Zero ? targetHandle.ToInt64() : null);
             }
 
+            actualPointer = ReadCursorScreenPosition(px, py);
             result = $"Clicked {btn} at screen ({px},{py}) [normalized {x:0},{y:0}] on the {RegionLabel(region)} screen" +
                      (crop is { } zoom ? $" inside the zoomed view ({DescribeCrop(zoom)})." : ".");
         }
@@ -2390,9 +2440,31 @@ public static partial class PcTools
         // A click may navigate, so settle with the navigation-aware poll (full-monitor
         // screenshot, which also clears any zoom the click was aimed from).
         var clickSemantics = new ToolResult("", InputApplied: true, Dispatched: true);
-        return await SettleAndScreenshotAsync(result, region, baseline, cancellationToken, titleBefore,
+        var outcome = await SettleAndScreenshotAsync(result, region, baseline, cancellationToken, titleBefore,
             navigationPossible: true, semantics: clickSemantics, targetHandle: targetHandle, addressBefore: addressBefore,
-            windowHandle: observeHandle, pointer: (px, py));
+            windowHandle: observeHandle, pointer: actualPointer);
+        if (outcome.ScreenChanged == false && outcome.Navigated != true && outcome.InputApplied == true && outcome.Dispatched == true && outcome.SubmitBlocked != true)
+        {
+            try
+            {
+                var landedRegion = RegionForBounds(bounds) ?? region;
+                var mon = GetViewBounds(landedRegion, null);
+                var zoomRect = ComputeClickZoomRect(mon, actualPointer.X, actualPointer.Y);
+                var zoomCrop = ScreenshotCrop.FromBounds(mon, zoomRect);
+                var zoom = await TakeScreenshotAsync(landedRegion, zoomCrop, pointerMarker: actualPointer);
+                if (zoom.ImageDataUri is not null)
+                {
+                    outcome = outcome with
+                    {
+                        ImageDataUri = zoom.ImageDataUri, ViewId = zoom.ViewId, ImageWidth = zoom.Width, ImageHeight = zoom.Height,
+                        Text = outcome.Text + $" No visible change at the clicked point: the attached zoomed view (view_id=\"{zoom.ViewId}\") is centered on the pointer (red ring); check the red ring sits on the intended control and re-aim from this view, or use a different approach instead of repeating the click."
+                    };
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { /* keep the settle result when the zoom capture fails */ }
+        }
+        return outcome;
     }
 
     public static string TypeText(string? text)

@@ -3394,15 +3394,22 @@ public static partial class PcTools
                         "the browser lost focus before the URL could be typed"));
                 }
 
-                var typed = TypeText(url);
-                if (typed.StartsWith("Error", StringComparison.Ordinal))
+                var fallback = await BrowserAddressBarFallback.TypeUrlAndVerifyAsync(
+                    RealBrowserUiBackend.Instance, hwnd, requestedUri, url, cancellationToken);
+                if (fallback.Outcome == AddressBarFallbackOutcome.NotExact &&
+                    WindowTools.ForegroundHandle() == hwnd)
                 {
-                    return Done(UnverifiedReuseResult(target, url, activation,
-                        "typing the URL into the address bar failed"));
+                    // Discard the bad address-bar edit so the previous page stays.
+                    KeyPress("escape");
+                }
+
+                if (fallback.Outcome != AddressBarFallbackOutcome.Ready)
+                {
+                    return Done(UnverifiedReuseResult(target, url, activation, fallback.Message));
                 }
 
                 await Task.Delay(100, cancellationToken);
-                // Recapture now that the typed URL (and any autocomplete dropdown) is on screen,
+                // Recapture now that the verified URL (and any autocomplete dropdown) is on screen,
                 // so the settle poll measures the page load rather than the typing.
                 try
                 {
@@ -3410,20 +3417,6 @@ public static partial class PcTools
                 }
                 catch (OperationCanceledException) { throw; }
                 catch { /* keep the earlier baseline */ }
-
-                // Read the bar back before Enter: a stale same-host path/query or a search
-                // term means Enter would submit something else. The readback must match the
-                // requested FULL normalized URI exactly; an unreadable bar never gets Enter.
-                var landed = await BrowserPageInfo.TryGetAddressBarAsync(
-                    hwnd, TimeSpan.FromMilliseconds(800), cancellationToken);
-                var readback = BrowserUrlVerifier.Observe(landed, requestedUri);
-                if (!readback.IsExact)
-                {
-                    var reason = readback.Class == BrowserAddressClass.Unknown
-                        ? "the address bar could not be read back, so Enter was not pressed"
-                        : $"the address bar shows \"{(landed ?? "").Replace("\"", "'")}\" instead of the exact requested URL {requestedUri}, so Enter was not pressed";
-                    return Done(UnverifiedReuseResult(target, url, activation, reason));
-                }
             }
             else
             {
@@ -3509,7 +3502,8 @@ public static partial class PcTools
     {
         return new ToolResult(
             $"{activation}\nTried to navigate the task's {target.ProcessName} tab to {url}, but {problem}. " +
-            "No new tab was opened; check the page/a screenshot before retrying (a retry reuses the same tab instead of adding one).",
+            "No new tab was opened; check the page/a screenshot before retrying (a retry reuses the same tab instead of adding one). " +
+            "The task tab's page did NOT change: do not act as if the URL loaded; either retry open_url once or mark the active candidate failed with candidate_result.",
             Dispatched: false, NavigationVerified: false);
     }
 

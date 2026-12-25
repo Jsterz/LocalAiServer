@@ -349,6 +349,14 @@ public sealed class ChatController : INotifyPropertyChanged
     /// <summary>Run agent actions without Allow/Deny confirmations (Settings → General). Read live; off by default.</summary>
     public bool BypassToolConfirmations => _settingsService.Settings.BypassToolConfirmations;
 
+    /// <summary>When set (self-training mode), non-destructive actions auto-approve and destructive/always-ask ones are refused.</summary>
+    internal bool SelfTrainingAutoApprove { get; set; }
+
+    /// <summary>Outcome of the last tool-using task reply (true only for verified success); null otherwise or for non-tool replies.</summary>
+    internal bool? LastTaskSucceeded { get; private set; }
+
+    private static readonly string[] SelfTrainingRefusedActions = { "Run command", "Delete file", "Lock workstation", "Delete reminder", "Move window", "Set window state", "Set volume", "Set mute", "Media control", "Video fullscreen" };
+
     /// <summary>Re-raises availability properties after the AI source / remote profile changes in Settings.</summary>
     public void RefreshAvailability()
     {
@@ -383,6 +391,9 @@ public sealed class ChatController : INotifyPropertyChanged
     /// <summary>Raised whenever a view should scroll its message list to the end.</summary>
     public event Action? ScrollRequested;
 
+    /// <summary>Raised by the desktop chat window to handle /train status|start|stop.</summary>
+    public event Action<string>? SelfTrainingCommand;
+
     public event PropertyChangedEventHandler? PropertyChanged;
 
     private void OnPropertyChanged(string name) =>
@@ -405,6 +416,7 @@ public sealed class ChatController : INotifyPropertyChanged
         _replyUsedTools = false;
         _planTouchedThisReply = false;
         ResetTaskTrainingEvidence();
+        LastTaskSucceeded = null;
 
         var text = DraftText.Trim();
         if (text.Length == 0 && Attachments.Count == 0) return;
@@ -711,6 +723,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     : incompleteTask ? "paused"
                     : wasStopped ? "stopped"
                     : "succeeded";
+                LastTaskSucceeded = outcome == "succeeded";
                 taskRecord = BuildTaskOutcomeRecord(assistant, text, outcome);
                 var (candDone, candTotal, candAttempts) = PcTools.GetTaskCandidateProgress();
                 _log($"[app] task outcome: {outcome}; verified actions={_taskVerifiedActionCount}; final verification={(_taskFinalVerificationPassed ? "passed" : "not passed")}; plan={_planStatuses.Values.Count(s => s == "done")}/{_planSteps.Count}; candidates={candDone}/{candTotal}; candidate attempts={candAttempts}");
@@ -908,6 +921,24 @@ public sealed class ChatController : INotifyPropertyChanged
                 case "macro":
                     await RunMacroFromCommandAsync(args);
                     break;
+                case "train":
+                {
+                    var arg = (args ?? "").Trim().ToLowerInvariant();
+                    if (arg is not ("" or "start" or "stop" or "status"))
+                    {
+                        AddSystemMessage("Usage: /train [status|start|stop]");
+                        break;
+                    }
+                    if (SelfTrainingCommand is null)
+                    {
+                        AddInfoMessage("Self-training is only available in the desktop chat window.");
+                        break;
+                    }
+                    var normalized = arg.Length == 0 ? "status" : arg;
+                    _log($"[app] command /train {normalized}");
+                    SelfTrainingCommand(normalized);
+                    break;
+                }
             }
         }
         catch (Exception ex)
@@ -1361,6 +1392,30 @@ public sealed class ChatController : INotifyPropertyChanged
     /// is not hard-failed (see HasUnfinishedTouchedPlan / the incomplete branch in SendAsync).
     /// Must be called before the per-reply plan state and deadline are cleared.
     /// </summary>
+    /// <summary>
+    /// Guidance for the next action after a plan step is marked failed: the lowest step that is
+    /// neither done nor failed, else the active task candidate, else a request to report the outcome.
+    /// </summary>
+    private string NextPlanStepHint()
+    {
+        for (var k = 1; k <= _planSteps.Count; k++)
+        {
+            if (!_planStatuses.TryGetValue(k, out var stepStatus) || stepStatus is not ("done" or "failed"))
+            {
+                return $"Continue with step {k}: {_planSteps[k - 1]}";
+            }
+        }
+
+        if (PcTools.GetActiveTaskCandidate() is { } cand)
+        {
+            return cand.Target is { Length: > 0 } t
+                ? $"All plan steps are finished; continue with the active candidate: {cand.Label} (open_url {{\"url\":\"{t}\"}} first)"
+                : $"All plan steps are finished; continue with the active candidate: {cand.Label}";
+        }
+
+        return "All plan steps are finished: report the verified outcome";
+    }
+
     private bool TaskFailedHard(ChatMessage assistant)
     {
         if (assistant.IsError) return true;
@@ -1932,6 +1987,23 @@ public sealed class ChatController : INotifyPropertyChanged
             images.Add(new ToolImage(image.ImageDataUri, image.Width, image.Height, image.ImageTokens));
         }
         return new ToolResult(scan.Text, Images: images);
+    }
+
+    /// <summary>
+    /// Attaches a fresh task-window screenshot to a browser-chrome refusal so the model can aim
+    /// at page content instead. Falls back to text only when no screenshot was captured.
+    /// </summary>
+    internal static ToolResult AttachChromeRefusalView(string conflict, PcTools.WindowCapture shot)
+    {
+        if (shot.ImageDataUri is null) return new ToolResult(conflict);
+        return new ToolResult(conflict) with
+        {
+            Text = conflict + "\nThe input was NOT sent. The screenshot of the task window is attached: aim at page content below the red-hatched browser-controls band (if shown) with view_id=\"" + shot.ViewId + "\".",
+            ImageDataUri = shot.ImageDataUri,
+            ViewId = shot.ViewId,
+            ImageWidth = shot.Width,
+            ImageHeight = shot.Height,
+        };
     }
 
     /// <summary>
@@ -2792,7 +2864,8 @@ public sealed class ChatController : INotifyPropertyChanged
                     if (moveChromeConflict is not null)
                     {
                         _log($"[app] mouse_move refused: browser chrome at screen ({px},{py})");
-                        return WithStatus("mouse_move", moveChromeConflict, "⚠ mouse_move: refused — browser chrome");
+                        var refusalShot = await PcTools.CaptureWindowViewAsync(null, null, null, cancellationToken);
+                        return WithStatus("mouse_move", AttachChromeRefusalView(moveChromeConflict, refusalShot), "⚠ mouse_move: refused — browser chrome");
                     }
 
                     var detail =
@@ -2923,7 +2996,8 @@ public sealed class ChatController : INotifyPropertyChanged
                     if (chromeConflict is not null)
                     {
                         _log($"[app] click_at refused: browser chrome at screen ({px},{py})");
-                        return WithStatus("click_at", chromeConflict, "✗ click_at: refused — browser chrome");
+                        var refusalShot = await PcTools.CaptureWindowViewAsync(null, null, null, cancellationToken);
+                        return WithStatus("click_at", AttachChromeRefusalView(chromeConflict, refusalShot), "✗ click_at: refused — browser chrome");
                     }
 
                     var detail =
@@ -3416,15 +3490,29 @@ public sealed class ChatController : INotifyPropertyChanged
                         return $"Error: unknown plan status '{status}' (use in_progress, done, failed or blocked).";
                     }
                     if (status == "in progress") status = "in_progress";
+                    if (status != "failed" &&
+                        _planStatuses.TryGetValue(stepNumber, out var currentStatus) &&
+                        currentStatus == "failed")
+                    {
+                        _log($"[app] update_plan refused: step {stepNumber} is already failed");
+                        return $"Error: step {stepNumber} is already failed and cannot be reopened. Call set_plan with the revised remaining steps to try a different approach, or continue with the next step.";
+                    }
                     _planStatuses[stepNumber] = status;
                     if (note.Length > 0) _planNotes[stepNumber] = note;
                     _log($"[app] update_plan: step {stepNumber} -> {status}" +
                          (note.Length > 0 ? $" ({note})" : ""));
                     _planTouchedThisReply = true;
                     RenderPlanActivity();
-                    return status == "blocked"
-                        ? $"Step {stepNumber} marked blocked. Explain the blocker to the user and ask how to proceed; do not guess past it."
-                        : $"Step {stepNumber} marked {status}. Continue with the next step.";
+                    if (status == "blocked")
+                    {
+                        return $"Step {stepNumber} marked blocked. Explain the blocker to the user and ask how to proceed; do not guess past it.";
+                    }
+                    if (status == "failed")
+                    {
+                        var hint = NextPlanStepHint();
+                        return $"Step {stepNumber} marked failed. {(hint.EndsWith('.') ? hint : hint + ".")}";
+                    }
+                    return $"Step {stepNumber} marked {status}. Continue with the next step.";
                 }
                 case "set_candidates":
                 {
@@ -3455,7 +3543,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     }
                     else
                     {
-                        PcTools.SetTaskCandidates(labels);
+                        PcTools.SetTaskCandidates(labels.Select(ToTaskCandidateItem).ToList());
                     }
                     var entries = PcTools.SnapshotTaskCandidates();
                     var active = PcTools.GetActiveTaskCandidate();
@@ -3469,6 +3557,7 @@ public sealed class ChatController : INotifyPropertyChanged
                     return $"{ledger}\nActive candidate #1/{entries.Length}: {active.Label}" +
                            (string.IsNullOrEmpty(active.Hint) ? "" : $" ({active.Hint})") +
                            (string.IsNullOrEmpty(active.Target) ? "" : $" [target: {active.Target}]") +
+                           (string.IsNullOrEmpty(active.Target) ? "" : $"\nFirst action: call open_url with {{\"url\":\"{active.Target}\"}} to load this candidate's site before searching or clicking.") +
                            "\nWork on this candidate only: try it, verify from the result whether it succeeded, then call " +
                            "candidate_result(status='success', note=...) if it worked, or candidate_result(status='failed', note=...) " +
                            "to advance to the next candidate. Do not retry a candidate that failed." +
@@ -3546,6 +3635,7 @@ public sealed class ChatController : INotifyPropertyChanged
                            $"Active candidate #{nextNumber}/{totalAfter}: {next.Label}" +
                            (string.IsNullOrEmpty(next.Hint) ? "" : $" ({next.Hint})") +
                            (string.IsNullOrEmpty(next.Target) ? "" : $" [target: {next.Target}]") +
+                           (string.IsNullOrEmpty(next.Target) ? "" : $"\nNext required action: call open_url with {{\"url\":\"{next.Target}\"}} now to load candidate #{nextNumber}; do not keep using the previous candidate's page.") +
                            "\nTry this candidate now; do not retry finished candidates. Verify success or call candidate_result again.";
                 }
                 case "activate_window":
@@ -3858,6 +3948,17 @@ public sealed class ChatController : INotifyPropertyChanged
             return true;
         }
 
+        if (SelfTrainingAutoApprove)
+        {
+            if (!alwaysAsk && !SelfTrainingRefusedActions.Contains(action, StringComparer.Ordinal))
+            {
+                _log($"[app] {action} auto-approved (self-training mode)");
+                return true;
+            }
+            _log($"[app] {action} refused (self-training mode: action not allowed)");
+            return false;
+        }
+
         // One approval covers the rest of this task: the first action the user
         // approves in a reply auto-approves the remaining actions of that reply
         // (until it finishes or the agent no-progress timeout stops it). A denial approves
@@ -3952,6 +4053,32 @@ public sealed class ChatController : INotifyPropertyChanged
 
     private static string Truncate(string text, int maxChars) =>
         text.Length <= maxChars ? text : text[..maxChars] + "\n…[truncated]";
+
+    /// <summary>Finds the first http/https URL in a candidate label, trimmed of trailing punctuation.</summary>
+    internal static string ExtractCandidateTarget(string? label)
+    {
+        if (string.IsNullOrEmpty(label)) return "";
+        var start = -1;
+        foreach (var prefix in new[] { "https://", "http://" })
+        {
+            var index = label.IndexOf(prefix, StringComparison.OrdinalIgnoreCase);
+            if (index >= 0 && (start < 0 || index < start)) start = index;
+        }
+        if (start < 0) return "";
+        var end = start;
+        while (end < label.Length && !char.IsWhiteSpace(label[end]) &&
+               label[end] is not (')' or ']' or '>' or '"' or '\'' or ','))
+        {
+            end++;
+        }
+        return label[start..end].TrimEnd('.', ';', ':');
+    }
+
+    internal static PcTools.TaskCandidateItem ToTaskCandidateItem(string label)
+    {
+        var target = ExtractCandidateTarget(label);
+        return new PcTools.TaskCandidateItem(label.Trim(), null, target.Length > 0 ? target : null);
+    }
 
     private static string GetStringArg(string json, string name)
     {

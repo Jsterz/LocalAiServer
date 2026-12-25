@@ -23,6 +23,7 @@ model, macros, vision tiers, guardrails, training and coverage matrix:
 | Loop/verification guards | `Services/ChatClient.cs` (`StreamRoundsAsync`), `Services/ChatController.cs`, `Services/PcTools.Agent.cs` |
 | System app monitor | `Services/SystemAppMonitor.cs` (task-manager window snapshot, per-step change notes) |
 | Training | `Services/TrainingStore.cs`, `Services/TrainingIntegration.cs` (generic `bookmark_sites.*` templates, self-improving best routines via `BestExecutionSteps`/`ImprovementCount`, one-shot readiness via `BestStreak`/`OneShotReady`) |
+| Self-training | `Services/TrainingCurriculum.cs` (15 generic drills), `SelfTrainingRunner.cs`, `SelfTrainingControllerExecutor.cs` (SelfTrainingExecutor), `SelfTrainingProgress.cs` |
 | Log condensation | `Services/LogCondenser.cs`, `MainWindow.xaml.cs`, `StatusView.xaml.cs` |
 
 ## Toolset snapshot
@@ -172,6 +173,7 @@ pixels.
   list/fallback cues (including "from my bookmark list") alongside at most one
   site-specific skill; the baseline candidate playbook is included in
   `BuildToolHint`.
+- Self-training mode runs `TrainingCurriculum.DefaultDrills` through a private `ChatController` (`SelfTrainingExecutor`, scoped `SelfTrainingAutoApprove`, `/train [status|start|stop]`, Settings -> Self-training Start/Stop); progress in `<Training>/SelfTraining/progress.json`; stops after 2 consecutive failures; learned skills land in the same generic store.
 - `LogCondenser` condenses UI/export logs (~512-char lines, progress/repeat
   collapsing) while keeping errors/refusals/outcomes/training/confirmations;
   typed text and clipboard contents are never logged.
