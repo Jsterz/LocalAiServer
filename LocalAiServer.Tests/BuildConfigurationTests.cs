@@ -224,11 +224,11 @@ public sealed class BuildConfigurationTests
     }
 
     [Fact]
-    public void Version_Is040()
+    public void Version_Is050()
     {
         var versions = Project.Root!.Elements("PropertyGroup").Elements("Version").ToList();
         var version = Assert.Single(versions);
-        Assert.Equal("0.4.0", ((string?)version)?.Trim());
+        Assert.Equal("0.5.0", ((string?)version)?.Trim());
     }
 
     [Fact]
